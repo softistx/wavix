@@ -146,3 +146,6 @@ framework-free state machine under the hook, for other UI libraries.
 See also [`@softistx/wavix-client`](../wavix-client/README.md) (the browser
 session the hooks drive) and [`@softistx/wavix-server`](../wavix-server/README.md)
 (minting tokens on your API).
+
+`@softistx/wavix-client` has `zod` and `@zod/mini` as peer dependencies; install
+them beside it.
