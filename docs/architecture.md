@@ -129,7 +129,7 @@ library can mint or read it. Header: `{ alg: "EdDSA", typ: "wavix+jwt", kid }`.
 | `room` | the room                                                                |
 | `pubs` | broadcast paths the holder may publish (relative to the room), e.g. `["u-42"]`; `*` is one segment, `**` any run |
 | `subs` | broadcast paths the holder may subscribe to, e.g. `["agent/*"]` |
-| `lim`  | optional limits: `maxKbps` (carried, not enforced in v0), `maxSeconds` (session length, default 7200) |
+| `lim`  | optional limits: `maxKbps` (media rate the session may publish, enforced by the relay, lowered by the operator's ceiling), `maxSeconds` (session length, default 7200) |
 
 `pubs` and `subs` name **broadcasts**, not tracks, because the relay authorizes
 per broadcast: a broadcast carries `audio`, `catalog` and `events` tracks, so
@@ -321,6 +321,7 @@ named with the house telemetry conventions; TypeScript packages use
 `@softistx/telemetry`.
 
 - Relay: `wavix_relay_sessions{transport}`, `wavix_relay_auth_refused_total{reason}`,
+  `wavix_relay_limit_refused_total{reason}`, `wavix_relay_sessions_ended_total{reason}`,
   `wavix_relay_bytes_total{direction}`, `wavix_relay_objects_dropped_total`.
 - Agent: `wavix_agent_sessions`, `wavix_agent_stage_ms{stage}` (histogram per
   stage of section 9), `wavix_agent_first_audio_ms`, `wavix_agent_barge_in_total`,
