@@ -144,3 +144,117 @@ impl Clock for ManualClock {
         self.0.load(Ordering::SeqCst)
     }
 }
+
+/// A speech-to-text that never hears anything.
+pub struct SilentStt;
+
+impl crate::stt::SpeechToText for SilentStt {
+    fn push(&mut self, _: &[f32]) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn finish(&mut self) -> anyhow::Result<String> {
+        Ok(String::new())
+    }
+
+    fn reset(&mut self) {}
+}
+
+/// A speech-to-text that hears `partial` after 0.5 s of audio and `done` at
+/// the end of every turn, whatever the audio.
+pub struct ScriptedStt {
+    pub partial: &'static str,
+    pub done: &'static str,
+    heard: usize,
+    sent: bool,
+}
+
+impl ScriptedStt {
+    pub fn new(partial: &'static str, done: &'static str) -> Self {
+        Self {
+            partial,
+            done,
+            heard: 0,
+            sent: false,
+        }
+    }
+}
+
+impl crate::stt::SpeechToText for ScriptedStt {
+    fn push(&mut self, samples: &[f32]) -> anyhow::Result<Option<String>> {
+        self.heard += samples.len();
+        if self.heard >= 8_000 && !self.sent {
+            self.sent = true;
+            return Ok(Some(self.partial.to_string()));
+        }
+        Ok(None)
+    }
+
+    fn finish(&mut self) -> anyhow::Result<String> {
+        self.reset();
+        Ok(self.done.to_string())
+    }
+
+    fn reset(&mut self) {
+        self.heard = 0;
+        self.sent = false;
+    }
+}
+
+/// A factory of [`ScriptedStt`].
+pub struct ScriptedSttFactory(pub &'static str, pub &'static str);
+
+impl crate::manager::SttFactory for ScriptedSttFactory {
+    fn make(&self, _: &str) -> anyhow::Result<Box<dyn crate::stt::SpeechToText>> {
+        Ok(Box::new(ScriptedStt::new(self.0, self.1)))
+    }
+}
+
+/// A brain that answers every turn with the same events, and remembers what
+/// it was asked. With `hang`, the answer never ends (a reply in flight).
+#[derive(Clone, Default)]
+pub struct ScriptedBrain {
+    pub events: Vec<crate::brain::BrainEvent>,
+    pub hang: bool,
+    pub asked: std::sync::Arc<std::sync::Mutex<Vec<crate::brain::BrainRequest>>>,
+    pub dropped: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+struct Guard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl crate::brain::Brain for ScriptedBrain {
+    fn turn(&self, request: crate::brain::BrainRequest) -> crate::brain::BrainStream {
+        self.asked.lock().expect("asked").push(request);
+        let (tx, rx) = tokio::sync::mpsc::channel(self.events.len() + 1);
+        let events = self.events.clone();
+        let hang = self.hang;
+        let guard = Guard(self.dropped.clone());
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            for event in events {
+                let _ = tx.send(event).await;
+            }
+            if hang {
+                std::future::pending::<()>().await;
+            }
+        });
+        crate::brain::BrainStream::new(rx, Some(task))
+    }
+}
+
+/// The directory holding one brain, by name.
+pub fn one_brain(
+    name: &str,
+    brain: impl crate::brain::Brain,
+) -> std::sync::Arc<dyn crate::brain::BrainDirectory> {
+    let mut map: std::collections::HashMap<String, std::sync::Arc<dyn crate::brain::Brain>> =
+        std::collections::HashMap::new();
+    map.insert(name.to_string(), std::sync::Arc::new(brain));
+    std::sync::Arc::new(map)
+}

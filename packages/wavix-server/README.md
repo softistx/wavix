@@ -34,6 +34,23 @@ const tokens = await minter.mintForTransports({
 // -> { webtransport: "...", websocket: "..." }; hand both to Session.connect({ token: tokens })
 ```
 
+## The brain port
+
+The agent POSTs each turn to the application's brain and reads a
+`text/event-stream` answer: `delta` events (`{ "text" }`), then `done`, or
+`error` (`{ "code" }`). The package ships the request and event types and a
+fake brain for tests and demos:
+
+```ts
+import { createFakeBrain } from "@softistx/wavix-server";
+
+const brain = createFakeBrain({ bearer: "…", reply: "Hello, how can I help?" });
+Bun.serve({ port: 8788, fetch: (request) => brain.handle(request) });
+```
+
+Without `reply` it echoes what it heard; `errorCode` makes every turn fail
+with that code; `brain.requests` and `brain.aborted` tell what it received.
+
 ## Key file
 
 A JSON JWK `{ "kty": "OKP", "crv": "Ed25519", "d": "...", "x": "..." }` with

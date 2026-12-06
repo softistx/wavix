@@ -16,3 +16,29 @@
 checks its SHA-256 (`2623a2953f6ff3d2c1e61740c6cdb7168133479b267dfef114a4a3cc5bdd788f`).
 The specs that need it skip with a message when it is absent; the specs on the
 fake `Vad` and the loudness gate always run.
+
+## Speech-to-text clips
+
+`stt/en.wav` and `stt/fr.wav` (16 kHz mono 16-bit PCM, about 6 s each) are
+synthetic speech: the sentences in `stt/en.txt` and `stt/fr.txt` read by the
+espeak-ng synthesizer, with 0.4 s of silence at each end. No recording of a
+person is involved. `scripts/gen-stt-fixtures.py` regenerates them (it needs
+`espeak-ng` on the PATH). espeak-ng is a GPL synthesizer; the audio it renders
+is not a derivative of its code, and the two sentences are our own wording.
+The clips are about 200 KB each.
+
+Measured with Parakeet TDT 0.6B v3 int8 (Apple M-series, release build, laptop
+under load): WER 0.000 on both final transcripts, a real-time factor of about
+0.06 to 0.15. The specs bound the final WER at 0.10: espeak voices are clean
+and regular, so this is an honest ceiling for these clips, not a claim about
+human speech.
+
+## The Parakeet model (not committed)
+
+`scripts/fetch-models.sh` downloads `parakeet-tdt-0.6b-v3/` into the gitignored
+`models/` folder: the int8 ONNX export of NVIDIA's `parakeet-tdt-0.6b-v3` by
+istupakov (`istupakov/parakeet-tdt-0.6b-v3-onnx`, revision
+`8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce`), licence CC BY 4.0. Attribution:
+NVIDIA (model), istupakov (ONNX export). Each file is pinned by SHA-256 in the
+script. The specs that need it skip with a message when it is absent; the specs
+on a fake `SpeechToText` always run.

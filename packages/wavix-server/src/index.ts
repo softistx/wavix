@@ -1,4 +1,15 @@
 export {
+  type BrainEvent,
+  type BrainHandler,
+  type BrainInterruption,
+  type BrainRequest,
+  brainRequestProblem,
+  createFakeBrain,
+  type FakeBrain,
+  type FakeBrainOptions,
+  sseFrame,
+} from "./brain";
+export {
   type Claims,
   type Limits,
   MAX_LIFETIME_SECONDS,

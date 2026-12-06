@@ -3,6 +3,8 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use crate::brain::BrainConfig;
+
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:7451";
 pub const DEFAULT_MAX_SESSIONS: usize = 4;
 
@@ -18,12 +20,16 @@ pub struct Config {
     pub models_dir: Option<PathBuf>,
     pub insecure_tls: bool,
     pub anonymous: bool,
+    /// The brains a session may name, with the file of each one's bearer.
+    pub brains: Vec<BrainConfig>,
 }
 
 const USAGE: &str = "usage: wavix-agent --secret-file <path> --allow-relay <host[:port]>... \
-[--listen <addr>] [--max-sessions <n>] [--models-dir <dir>] [--insecure-tls] [--anonymous]\n\
+--brain <name>=<url>... [--brain-secret <name>=<file>...] [--listen <addr>] \
+[--max-sessions <n>] [--models-dir <dir>] [--insecure-tls] [--anonymous]\n\
 environment: WAVIX_AGENT_SECRET_FILE, WAVIX_AGENT_LISTEN, WAVIX_AGENT_MAX_SESSIONS, \
-WAVIX_AGENT_ALLOW_RELAY (comma separated), WAVIX_AGENT_MODELS_DIR";
+WAVIX_AGENT_ALLOW_RELAY, WAVIX_AGENT_BRAINS, WAVIX_AGENT_BRAIN_SECRETS (comma separated), \
+WAVIX_AGENT_MODELS_DIR";
 
 /// Parses `args` (without the program name); flags win over `env`.
 pub fn parse(
@@ -42,6 +48,18 @@ pub fn parse(
                 .collect()
         })
         .unwrap_or_default();
+    let list = |name: &str| -> Vec<String> {
+        env(name)
+            .map(|v| {
+                v.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut brains = list("WAVIX_AGENT_BRAINS");
+    let mut brain_secrets = list("WAVIX_AGENT_BRAIN_SECRETS");
     let mut insecure_tls = false;
     let mut anonymous = false;
     let mut args = args;
@@ -56,6 +74,8 @@ pub fn parse(
             "--max-sessions" => max = Some(value("--max-sessions")?),
             "--models-dir" => models = Some(value("--models-dir")?),
             "--allow-relay" => allow.push(value("--allow-relay")?),
+            "--brain" => brains.push(value("--brain")?),
+            "--brain-secret" => brain_secrets.push(value("--brain-secret")?),
             "--insecure-tls" => insecure_tls = true,
             "--anonymous" => anonymous = true,
             "--help" | "-h" => anyhow::bail!("{USAGE}"),
@@ -76,6 +96,7 @@ pub fn parse(
         None => DEFAULT_MAX_SESSIONS,
     };
     anyhow::ensure!(max_sessions > 0, "--max-sessions must be at least 1");
+    let brains = parse_brains(&brains, &brain_secrets)?;
     Ok(Config {
         listen: listen.as_deref().unwrap_or(DEFAULT_LISTEN).parse()?,
         secret_file,
@@ -84,7 +105,49 @@ pub fn parse(
         models_dir: models.map(PathBuf::from),
         insecure_tls,
         anonymous,
+        brains,
     })
+}
+
+/// `name=url` entries and `name=file` secrets, joined by name.
+fn parse_brains(brains: &[String], secrets: &[String]) -> anyhow::Result<Vec<BrainConfig>> {
+    let pair = |entry: &str| -> anyhow::Result<(String, String)> {
+        let (name, rest) = entry
+            .split_once('=')
+            .filter(|(n, r)| !n.is_empty() && !r.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("`{entry}` is not name=value"))?;
+        anyhow::ensure!(
+            name.len() <= 64
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+            "brain name `{name}` is letters, digits, - and _"
+        );
+        Ok((name.to_string(), rest.to_string()))
+    };
+    let mut files: Vec<(String, String)> =
+        secrets.iter().map(|s| pair(s)).collect::<Result<_, _>>()?;
+    let mut out = Vec::new();
+    for entry in brains {
+        let (name, url) = pair(entry)?;
+        anyhow::ensure!(
+            !out.iter().any(|b: &BrainConfig| b.name == name),
+            "brain {name} is configured twice"
+        );
+        let secret_file = files
+            .iter()
+            .position(|(n, _)| *n == name)
+            .map(|i| PathBuf::from(files.remove(i).1));
+        out.push(BrainConfig {
+            url: url::Url::parse(&url).map_err(|e| anyhow::anyhow!("brain {name}: {e}"))?,
+            name,
+            secret_file,
+        });
+    }
+    if let Some((name, _)) = files.first() {
+        anyhow::bail!("--brain-secret names `{name}`, which is not a --brain");
+    }
+    Ok(out)
 }
 
 /// Reads the bearer secret: one line, whitespace trimmed, not empty.
@@ -163,6 +226,47 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn brains_are_named_with_their_urls_and_secret_files() {
+        let c = run(
+            &[
+                "--secret-file",
+                "/s",
+                "--allow-relay",
+                "a",
+                "--brain",
+                "main=https://app.example/brain?x=1",
+                "--brain-secret",
+                "main=/run/brain.secret",
+            ],
+            &[("WAVIX_AGENT_BRAINS", "other=http://127.0.0.1:9/turn")],
+        )
+        .unwrap();
+        assert_eq!(c.brains.len(), 2);
+        assert_eq!(c.brains[0].name, "other");
+        assert_eq!(c.brains[0].secret_file, None);
+        assert_eq!(c.brains[1].url.as_str(), "https://app.example/brain?x=1");
+        assert_eq!(
+            c.brains[1].secret_file,
+            Some(PathBuf::from("/run/brain.secret"))
+        );
+    }
+
+    #[test]
+    fn a_bad_brain_entry_is_refused() {
+        let base = ["--secret-file", "/s", "--allow-relay", "a"];
+        let with = |extra: &[&str]| {
+            let mut args = base.to_vec();
+            args.extend_from_slice(extra);
+            run(&args, &[])
+        };
+        assert!(with(&["--brain", "noequals"]).is_err());
+        assert!(with(&["--brain", "a=not a url"]).is_err());
+        assert!(with(&["--brain", "a=https://x.test", "--brain", "a=https://y.test"]).is_err());
+        assert!(with(&["--brain-secret", "ghost=/f"]).is_err());
+        assert!(with(&["--brain", "bad name=https://x.test"]).is_err());
     }
 
     #[test]

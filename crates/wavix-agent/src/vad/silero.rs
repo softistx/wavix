@@ -5,7 +5,6 @@
 //! returns the speech probability and the next state.
 
 use std::path::Path;
-use std::sync::OnceLock;
 
 use anyhow::Context;
 use ort::session::Session;
@@ -13,21 +12,10 @@ use ort::value::Tensor;
 
 use super::{FRAME_SAMPLES, Vad};
 use crate::audio::MODEL_RATE;
+use crate::onnx::{environment, ort_err};
 
 const CONTEXT: usize = 64;
 const STATE: usize = 2 * 128;
-
-/// ONNX Runtime allows one environment per process.
-fn environment() -> anyhow::Result<&'static ort::environment::Environment> {
-    static ENV: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
-    ENV.get_or_init(|| ort::init().build().map_err(|e| e.to_string()))
-        .as_ref()
-        .map_err(|e| anyhow::anyhow!("onnx runtime: {e}"))
-}
-
-fn ort_err(e: impl std::fmt::Display) -> anyhow::Error {
-    anyhow::anyhow!("onnx runtime: {e}")
-}
 
 pub struct SileroVad {
     session: Session,

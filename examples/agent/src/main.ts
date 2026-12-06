@@ -35,6 +35,10 @@ function describe(event: WavixEvent): string {
       return event.phase === "start"
         ? "speech-start"
         : `speech-end after ${event.ms} ms${event.turn ? " (a turn)" : " (too short)"}`;
+    case "transcript":
+      return `you (${event.kind}, turn ${event.turn}): ${event.text}`;
+    case "reply":
+      return `agent (turn ${event.turn}, sentence ${event.sentence}): ${event.text}`;
     default:
       return event.type;
   }
