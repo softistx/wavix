@@ -96,9 +96,11 @@ pub fn verify(
     Ok(claims)
 }
 
-#[cfg(test)]
-pub(crate) mod testkit {
-    //! Tokens signed with a key generated per test; nothing is stored.
+#[cfg(any(test, feature = "test-support"))]
+pub mod testkit {
+    //! Tokens signed with a key generated per test; nothing is stored. Behind
+    //! the `test-support` feature so the relay's tests can mint tokens; never
+    //! enable it in a production build.
     use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 
     use super::*;
@@ -114,12 +116,16 @@ pub(crate) mod testkit {
             }
         }
 
-        pub fn jwks(&self, kid: &str, app: &str) -> Jwks {
+        /// The public key as a JWKS document.
+        pub fn jwks_json(&self, kid: &str, app: &str) -> String {
             let x = URL_SAFE_NO_PAD.encode(self.pair.public_key().as_ref());
-            Jwks::parse(&format!(
+            format!(
                 r#"{{"keys":[{{"kty":"OKP","crv":"Ed25519","x":"{x}","kid":"{kid}","app":"{app}"}}]}}"#
-            ))
-            .unwrap()
+            )
+        }
+
+        pub fn jwks(&self, kid: &str, app: &str) -> Jwks {
+            Jwks::parse(&self.jwks_json(kid, app)).unwrap()
         }
 
         pub fn sign(&self, kid: &str, claims: &serde_json::Value) -> String {

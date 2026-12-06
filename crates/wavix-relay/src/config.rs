@@ -1,23 +1,54 @@
-//! Relay configuration: an explicit dev mode, or a production mode that
-//! needs its public keys.
+//! Relay configuration, layered: built-in defaults, then a TOML file
+//! (`--config` / `WAVIX_RELAY_CONFIG`), then `WAVIX_RELAY_*` environment
+//! variables, then command-line flags; the last one given wins.
+//!
+//! Modes: an explicit dev mode, a production mode that needs its public keys,
+//! and `health`, the container's probe of a running relay.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use moq_relay::Config;
 use moq_tokio::listen::Bind;
+use serde::Deserialize;
+
+use crate::limits::Limits;
 
 const DEFAULT_BIND: &str = "127.0.0.1:4443";
+/// Where production serves `/metrics` and `/health` unless told otherwise.
+pub const DEFAULT_OPS_BIND: &str = "127.0.0.1:9100";
 
-const USAGE: &str = "usage: wavix-relay --dev [--bind <addr:port>]\n       \
-wavix-relay --jwks <file> --audience <origin> (--tls-cert <pem> --tls-key <pem> | --tls-self-signed) \
-[--bind <addr:port>] [--web-bind <addr:port>] [--ops-bind <addr:port>]";
+const USAGE: &str = "usage: wavix-relay --dev [--bind <addr:port>]
+       wavix-relay [--config <file>] --jwks <file> --audience <origin> (--tls-cert <pem> --tls-key <pem> | --tls-self-signed)
+                   [--bind <addr:port>] [--web-bind <addr:port>] [--ops-bind <addr:port>]
+                   [--max-kbps <n>] [--max-sessions-per-sub <n>] [--max-session-secs <n>]
+                   [--connections-per-minute <n>] [--max-sessions <n>]
+       wavix-relay health [--config <file>] [--ops-bind <addr:port>]
+every option also reads WAVIX_RELAY_<NAME> (WAVIX_RELAY_MAX_KBPS, ...) and a [tls] / [limits] table of the config file";
 
 /// Where the relay's certificate comes from.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Tls {
-    Files { cert: PathBuf, key: PathBuf },
+    /// PEM files, watched: a renewed pair is picked up without a restart.
+    Files {
+        cert: PathBuf,
+        key: PathBuf,
+    },
     SelfSigned,
+}
+
+/// A production relay's settings.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Production {
+    pub bind: SocketAddr,
+    pub jwks: PathBuf,
+    pub audience: String,
+    pub tls: Tls,
+    /// TCP address of the plain HTTP / WebSocket listener (default: `bind`).
+    pub web_bind: Option<SocketAddr>,
+    /// Where `/metrics` and `/health` are served.
+    pub ops_bind: SocketAddr,
+    pub limits: Limits,
 }
 
 /// What the command line asked for.
@@ -26,25 +57,136 @@ pub enum Mode {
     /// Anonymous access, self-signed certificate. Never for production.
     Dev { bind: SocketAddr },
     /// Every session needs a token signed by a key of the JWKS file.
-    Production {
-        bind: SocketAddr,
-        jwks: PathBuf,
-        audience: String,
-        tls: Tls,
-        /// TCP address of the plain HTTP / WebSocket listener (default: `bind`).
-        web_bind: Option<SocketAddr>,
-        ops_bind: Option<SocketAddr>,
-    },
+    Production(Box<Production>),
+    /// Probe a running relay's `/health` and exit 0 or 1.
+    Health { ops_bind: SocketAddr },
 }
 
-/// Parses the command line. Without `--dev`, the keys and the audience are
-/// required: the relay never starts open by omission.
-pub fn parse_args(args: impl Iterator<Item = String>) -> anyhow::Result<Mode> {
-    let mut args = args;
-    let (mut dev, mut self_signed) = (false, false);
-    let (mut bind, mut jwks, mut audience, mut cert, mut key, mut ops) =
-        (None, None, None, None, None, None);
-    let mut web: Option<SocketAddr> = None;
+/// One layer of settings; `None` leaves the layer below in force.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Layer {
+    dev: Option<bool>,
+    bind: Option<SocketAddr>,
+    web_bind: Option<SocketAddr>,
+    ops_bind: Option<SocketAddr>,
+    jwks: Option<PathBuf>,
+    audience: Option<String>,
+    tls: TlsLayer,
+    limits: LimitsLayer,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct TlsLayer {
+    cert: Option<PathBuf>,
+    key: Option<PathBuf>,
+    self_signed: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct LimitsLayer {
+    max_kbps: Option<u32>,
+    max_sessions_per_sub: Option<u32>,
+    max_session_secs: Option<u32>,
+    connections_per_minute: Option<u32>,
+    max_sessions: Option<u32>,
+}
+
+impl Layer {
+    /// `self` over `lower`: every value `self` sets wins.
+    fn over(self, lower: Layer) -> Layer {
+        Layer {
+            dev: self.dev.or(lower.dev),
+            bind: self.bind.or(lower.bind),
+            web_bind: self.web_bind.or(lower.web_bind),
+            ops_bind: self.ops_bind.or(lower.ops_bind),
+            jwks: self.jwks.or(lower.jwks),
+            audience: self.audience.or(lower.audience),
+            tls: TlsLayer {
+                cert: self.tls.cert.or(lower.tls.cert),
+                key: self.tls.key.or(lower.tls.key),
+                self_signed: self.tls.self_signed.or(lower.tls.self_signed),
+            },
+            limits: LimitsLayer {
+                max_kbps: self.limits.max_kbps.or(lower.limits.max_kbps),
+                max_sessions_per_sub: self
+                    .limits
+                    .max_sessions_per_sub
+                    .or(lower.limits.max_sessions_per_sub),
+                max_session_secs: self
+                    .limits
+                    .max_session_secs
+                    .or(lower.limits.max_session_secs),
+                connections_per_minute: self
+                    .limits
+                    .connections_per_minute
+                    .or(lower.limits.connections_per_minute),
+                max_sessions: self.limits.max_sessions.or(lower.limits.max_sessions),
+            },
+        }
+    }
+}
+
+/// The environment layer. `get` reads one variable (a closure, so tests pass
+/// their own).
+fn env_layer(get: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<Layer> {
+    let text = |name: &str| get(&format!("WAVIX_RELAY_{name}")).filter(|v| !v.is_empty());
+    fn parse<T: std::str::FromStr>(name: &str, v: Option<String>) -> anyhow::Result<Option<T>>
+    where
+        T::Err: std::fmt::Display,
+    {
+        v.map(|v| {
+            v.parse()
+                .map_err(|e| anyhow::anyhow!("WAVIX_RELAY_{name}: {e}"))
+        })
+        .transpose()
+    }
+    Ok(Layer {
+        dev: None,
+        bind: parse("BIND", text("BIND"))?,
+        web_bind: parse("WEB_BIND", text("WEB_BIND"))?,
+        ops_bind: parse("OPS_BIND", text("OPS_BIND"))?,
+        jwks: text("JWKS").map(PathBuf::from),
+        audience: text("AUDIENCE"),
+        tls: TlsLayer {
+            cert: text("TLS_CERT").map(PathBuf::from),
+            key: text("TLS_KEY").map(PathBuf::from),
+            self_signed: parse("TLS_SELF_SIGNED", text("TLS_SELF_SIGNED"))?,
+        },
+        limits: LimitsLayer {
+            max_kbps: parse("MAX_KBPS", text("MAX_KBPS"))?,
+            max_sessions_per_sub: parse("MAX_SESSIONS_PER_SUB", text("MAX_SESSIONS_PER_SUB"))?,
+            max_session_secs: parse("MAX_SESSION_SECS", text("MAX_SESSION_SECS"))?,
+            connections_per_minute: parse(
+                "CONNECTIONS_PER_MINUTE",
+                text("CONNECTIONS_PER_MINUTE"),
+            )?,
+            max_sessions: parse("MAX_SESSIONS", text("MAX_SESSIONS"))?,
+        },
+    })
+}
+
+/// What the command line contributes: its layer, the config file it names and
+/// whether it is the `health` subcommand.
+struct Cli {
+    layer: Layer,
+    config: Option<PathBuf>,
+    health: bool,
+}
+
+fn cli_layer(args: impl Iterator<Item = String>) -> anyhow::Result<Cli> {
+    let mut args = args.peekable();
+    let mut cli = Cli {
+        layer: Layer::default(),
+        config: None,
+        health: false,
+    };
+    if args.peek().is_some_and(|a| a == "health") {
+        args.next();
+        cli.health = true;
+    }
     while let Some(arg) = args.next() {
         let (name, inline) = match arg.split_once('=') {
             Some((n, v)) => (n.to_string(), Some(v.to_string())),
@@ -56,51 +198,127 @@ pub fn parse_args(args: impl Iterator<Item = String>) -> anyhow::Result<Mode> {
                 .or_else(|| args.next())
                 .ok_or_else(|| anyhow::anyhow!("{what} needs a value"))
         };
+        let l = &mut cli.layer;
         match name.as_str() {
-            "--dev" => dev = true,
-            "--tls-self-signed" => self_signed = true,
-            "--bind" => bind = Some(value("--bind")?),
-            "--jwks" => jwks = Some(PathBuf::from(value("--jwks")?)),
-            "--audience" => audience = Some(value("--audience")?),
-            "--tls-cert" => cert = Some(PathBuf::from(value("--tls-cert")?)),
-            "--tls-key" => key = Some(PathBuf::from(value("--tls-key")?)),
-            "--web-bind" => web = Some(value("--web-bind")?.parse::<SocketAddr>()?),
-            "--ops-bind" => ops = Some(value("--ops-bind")?.parse::<SocketAddr>()?),
+            "--dev" => l.dev = Some(true),
+            "--tls-self-signed" => l.tls.self_signed = Some(true),
+            "--config" => cli.config = Some(PathBuf::from(value("--config")?)),
+            "--bind" => l.bind = Some(value("--bind")?.parse()?),
+            "--web-bind" => l.web_bind = Some(value("--web-bind")?.parse()?),
+            "--ops-bind" => l.ops_bind = Some(value("--ops-bind")?.parse()?),
+            "--jwks" => l.jwks = Some(PathBuf::from(value("--jwks")?)),
+            "--audience" => l.audience = Some(value("--audience")?),
+            "--tls-cert" => l.tls.cert = Some(PathBuf::from(value("--tls-cert")?)),
+            "--tls-key" => l.tls.key = Some(PathBuf::from(value("--tls-key")?)),
+            "--max-kbps" => l.limits.max_kbps = Some(value("--max-kbps")?.parse()?),
+            "--max-sessions-per-sub" => {
+                l.limits.max_sessions_per_sub = Some(value("--max-sessions-per-sub")?.parse()?);
+            }
+            "--max-session-secs" => {
+                l.limits.max_session_secs = Some(value("--max-session-secs")?.parse()?);
+            }
+            "--connections-per-minute" => {
+                l.limits.connections_per_minute = Some(value("--connections-per-minute")?.parse()?);
+            }
+            "--max-sessions" => l.limits.max_sessions = Some(value("--max-sessions")?.parse()?),
             _ => anyhow::bail!("unknown argument {arg:?}\n{USAGE}"),
         }
     }
-    let bind: SocketAddr = bind.as_deref().unwrap_or(DEFAULT_BIND).parse()?;
-    if dev {
+    Ok(cli)
+}
+
+/// Parses the command line over the environment over the config file. Without
+/// `--dev`, the keys and the audience are required: the relay never starts
+/// open by omission.
+pub fn parse_args(args: impl Iterator<Item = String>) -> anyhow::Result<Mode> {
+    parse_layered(args, &|name| std::env::var(name).ok(), &|path| {
+        std::fs::read_to_string(path).map_err(Into::into)
+    })
+}
+
+/// [`parse_args`] with its two inputs passed in, so a test needs neither a
+/// real environment nor a real file.
+fn parse_layered(
+    args: impl Iterator<Item = String>,
+    env: &dyn Fn(&str) -> Option<String>,
+    read: &dyn Fn(&std::path::Path) -> anyhow::Result<String>,
+) -> anyhow::Result<Mode> {
+    let cli = cli_layer(args)?;
+    let env_vars = env_layer(env)?;
+    let file_name = cli
+        .config
+        .clone()
+        .or_else(|| env("WAVIX_RELAY_CONFIG").map(PathBuf::from));
+    let file = match file_name {
+        Some(path) => {
+            let text = read(&path)
+                .map_err(|e| anyhow::anyhow!("reading the config file {}: {e}", path.display()))?;
+            toml::from_str::<Layer>(&text)
+                .map_err(|e| anyhow::anyhow!("the config file {}: {e}", path.display()))?
+        }
+        None => Layer::default(),
+    };
+    let layer = cli.layer.over(env_vars).over(file);
+
+    let ops_bind: SocketAddr = layer.ops_bind.unwrap_or(DEFAULT_OPS_BIND.parse()?);
+    if cli.health {
+        return Ok(Mode::Health { ops_bind });
+    }
+    let bind: SocketAddr = layer.bind.unwrap_or(DEFAULT_BIND.parse()?);
+    if layer.dev == Some(true) {
         anyhow::ensure!(
-            jwks.is_none()
-                && audience.is_none()
-                && cert.is_none()
-                && key.is_none()
-                && !self_signed
-                && web.is_none()
-                && ops.is_none(),
+            layer.jwks.is_none()
+                && layer.audience.is_none()
+                && layer.tls.cert.is_none()
+                && layer.tls.key.is_none()
+                && layer.tls.self_signed != Some(true)
+                && layer.web_bind.is_none()
+                && layer.ops_bind.is_none(),
             "--dev is anonymous and self-signed; it takes no other option than --bind"
         );
         return Ok(Mode::Dev { bind });
     }
-    let (Some(jwks), Some(audience)) = (jwks, audience) else {
+    let (Some(jwks), Some(audience)) = (layer.jwks, layer.audience) else {
         anyhow::bail!(
             "production mode needs --jwks and --audience (or pass --dev for local work)\n{USAGE}"
         );
     };
-    let tls = match (cert, key, self_signed) {
+    let tls = match (
+        layer.tls.cert,
+        layer.tls.key,
+        layer.tls.self_signed == Some(true),
+    ) {
         (Some(cert), Some(key), false) => Tls::Files { cert, key },
         (None, None, true) => Tls::SelfSigned,
         _ => anyhow::bail!("choose --tls-cert with --tls-key, or --tls-self-signed\n{USAGE}"),
     };
-    Ok(Mode::Production {
+    let defaults = Limits::default();
+    let limits = Limits {
+        max_kbps: layer.limits.max_kbps.unwrap_or(defaults.max_kbps),
+        max_sessions_per_sub: layer
+            .limits
+            .max_sessions_per_sub
+            .unwrap_or(defaults.max_sessions_per_sub),
+        max_session_secs: layer
+            .limits
+            .max_session_secs
+            .unwrap_or(defaults.max_session_secs),
+        connections_per_minute: layer
+            .limits
+            .connections_per_minute
+            .unwrap_or(defaults.connections_per_minute),
+        max_sessions: layer.limits.max_sessions.unwrap_or(defaults.max_sessions),
+    };
+    anyhow::ensure!(limits.max_sessions > 0, "max_sessions must be at least 1");
+    Ok(Mode::Production(Box::new(Production {
         bind,
         jwks,
         audience,
         tls,
-        web_bind: web,
-        ops_bind: ops,
-    })
+        web_bind: layer.web_bind,
+        ops_bind,
+        limits,
+    })))
 }
 
 /// `web_bind` is the TCP address of the HTTP listener that also serves the
@@ -119,6 +337,8 @@ fn base_config(bind: SocketAddr, web_bind: Option<SocketAddr>, tls: &Tls) -> Con
     // The WebSocket fallback is on by the library's default; say it, so a
     // library change cannot turn it off unnoticed (a test pins it).
     config.web.ws = true;
+    // The relay's byte counters feed `/metrics` and the bitrate meter.
+    config.stats.enabled = true;
     config
 }
 
@@ -148,10 +368,43 @@ mod tests {
             .into_iter()
     }
 
+    fn parse_with(list: &[&str], env: &[(&str, &str)], file: Option<&str>) -> anyhow::Result<Mode> {
+        let env: Vec<(String, String)> = env
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let file = file.map(str::to_string);
+        let mut list = list.to_vec();
+        if file.is_some() {
+            list.push("--config");
+            list.push("relay.toml");
+        }
+        parse_layered(
+            args(&list),
+            &move |name| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()),
+            &move |_| file.clone().ok_or_else(|| anyhow::anyhow!("no file")),
+        )
+    }
+
+    const KEYS: [&str; 5] = [
+        "--jwks",
+        "k.json",
+        "--audience",
+        "https://r",
+        "--tls-self-signed",
+    ];
+
+    fn production(list: &[&str], env: &[(&str, &str)], file: Option<&str>) -> Production {
+        match parse_with(list, env, file).unwrap() {
+            Mode::Production(p) => *p,
+            other => panic!("not production: {other:?}"),
+        }
+    }
+
     #[test]
     fn dev_defaults_to_loopback_4443() {
         assert_eq!(
-            parse_args(args(&["--dev"])).unwrap(),
+            parse_with(&["--dev"], &[], None).unwrap(),
             Mode::Dev {
                 bind: "127.0.0.1:4443".parse().unwrap()
             }
@@ -161,22 +414,21 @@ mod tests {
     #[test]
     fn reads_both_bind_forms() {
         for list in [
-            ["--dev", "--bind", "127.0.0.1:9000"],
-            ["--dev", "--bind=127.0.0.1:9000", ""],
+            vec!["--dev", "--bind", "127.0.0.1:9000"],
+            vec!["--dev", "--bind=127.0.0.1:9000"],
         ] {
-            let list: Vec<&str> = list.into_iter().filter(|s| !s.is_empty()).collect();
             assert!(
-                matches!(parse_args(args(&list)), Ok(Mode::Dev { bind }) if bind.port() == 9000)
+                matches!(parse_with(&list, &[], None), Ok(Mode::Dev { bind }) if bind.port() == 9000)
             );
         }
     }
 
     #[test]
     fn no_flag_is_not_dev_and_needs_its_keys() {
-        assert!(parse_args(args(&[])).is_err());
-        assert!(parse_args(args(&["--bind", "127.0.0.1:1"])).is_err());
-        assert!(parse_args(args(&["--jwks", "k.json", "--tls-self-signed"])).is_err());
-        assert!(parse_args(args(&["--audience", "https://r", "--tls-self-signed"])).is_err());
+        assert!(parse_with(&[], &[], None).is_err());
+        assert!(parse_with(&["--bind", "127.0.0.1:1"], &[], None).is_err());
+        assert!(parse_with(&["--jwks", "k.json", "--tls-self-signed"], &[], None).is_err());
+        assert!(parse_with(&["--audience", "https://r", "--tls-self-signed"], &[], None).is_err());
     }
 
     #[test]
@@ -185,7 +437,7 @@ mod tests {
         let with = |extra: &[&str]| {
             let mut v = base.to_vec();
             v.extend_from_slice(extra);
-            parse_args(args(&v))
+            parse_with(&v, &[], None)
         };
         assert!(with(&[]).is_err());
         assert!(with(&["--tls-cert", "c.pem"]).is_err());
@@ -199,40 +451,109 @@ mod tests {
             ])
             .is_err()
         );
-        assert!(matches!(
-            with(&[
-                "--tls-cert",
-                "c.pem",
-                "--tls-key=k.pem",
-                "--ops-bind",
-                "127.0.0.1:9100"
-            ]),
-            Ok(Mode::Production {
-                tls: Tls::Files { .. },
-                ops_bind: Some(_),
-                ..
-            })
-        ));
-        assert!(matches!(
-            with(&["--tls-self-signed"]),
-            Ok(Mode::Production {
-                tls: Tls::SelfSigned,
-                ops_bind: None,
-                ..
-            })
-        ));
+        let p = match with(&[
+            "--tls-cert",
+            "c.pem",
+            "--tls-key=k.pem",
+            "--ops-bind",
+            "127.0.0.1:9101",
+        ])
+        .unwrap()
+        {
+            Mode::Production(p) => p,
+            _ => panic!(),
+        };
+        assert!(matches!(p.tls, Tls::Files { .. }));
+        assert_eq!(p.ops_bind.port(), 9101);
+        let p = production(&KEYS, &[], None);
+        assert_eq!(p.tls, Tls::SelfSigned);
+        assert_eq!(p.ops_bind, DEFAULT_OPS_BIND.parse().unwrap());
+        assert_eq!(p.limits, Limits::default());
     }
 
     #[test]
     fn dev_refuses_production_options() {
-        assert!(parse_args(args(&["--dev", "--jwks", "k.json"])).is_err());
-        assert!(parse_args(args(&["--dev", "--tls-self-signed"])).is_err());
+        assert!(parse_with(&["--dev", "--jwks", "k.json"], &[], None).is_err());
+        assert!(parse_with(&["--dev", "--tls-self-signed"], &[], None).is_err());
+        assert!(parse_with(&["--dev", "--web-bind", "127.0.0.1:1"], &[], None).is_err());
     }
 
     #[test]
     fn refuses_unknown_arguments_and_missing_values() {
-        assert!(parse_args(args(&["--nope"])).is_err());
-        assert!(parse_args(args(&["--dev", "--bind"])).is_err());
+        assert!(parse_with(&["--nope"], &[], None).is_err());
+        assert!(parse_with(&["--dev", "--bind"], &[], None).is_err());
+        assert!(parse_with(&["--dev", "--bind", "not-an-address"], &[], None).is_err());
+    }
+
+    #[test]
+    fn flags_beat_env_and_env_beats_the_file() {
+        let file = "jwks = \"f.json\"\naudience = \"https://file\"\n[tls]\nself_signed = true\n[limits]\nmax_kbps = 100\nmax_sessions = 10\nmax_session_secs = 60\n";
+        let p = production(&[], &[], Some(file));
+        assert_eq!(p.jwks, PathBuf::from("f.json"));
+        assert_eq!(
+            (
+                p.limits.max_kbps,
+                p.limits.max_sessions,
+                p.limits.max_session_secs
+            ),
+            (100, 10, 60)
+        );
+        let env = [
+            ("WAVIX_RELAY_MAX_KBPS", "200"),
+            ("WAVIX_RELAY_AUDIENCE", "https://env"),
+        ];
+        let p = production(&[], &env, Some(file));
+        assert_eq!(p.limits.max_kbps, 200);
+        assert_eq!(p.audience, "https://env");
+        assert_eq!(p.limits.max_sessions, 10);
+        let p = production(
+            &["--max-kbps", "300", "--audience=https://flag"],
+            &env,
+            Some(file),
+        );
+        assert_eq!(p.limits.max_kbps, 300);
+        assert_eq!(p.audience, "https://flag");
+    }
+
+    #[test]
+    fn the_environment_alone_can_configure_a_container() {
+        let env = [
+            ("WAVIX_RELAY_JWKS", "/run/jwks.json"),
+            ("WAVIX_RELAY_AUDIENCE", "https://relay.example"),
+            ("WAVIX_RELAY_TLS_CERT", "/certs/c.pem"),
+            ("WAVIX_RELAY_TLS_KEY", "/certs/k.pem"),
+            ("WAVIX_RELAY_BIND", "0.0.0.0:443"),
+            ("WAVIX_RELAY_WEB_BIND", "0.0.0.0:8080"),
+            ("WAVIX_RELAY_OPS_BIND", "0.0.0.0:9100"),
+            ("WAVIX_RELAY_CONNECTIONS_PER_MINUTE", "30"),
+        ];
+        let p = production(&[], &env, None);
+        assert_eq!(p.bind.port(), 443);
+        assert_eq!(p.web_bind.unwrap().port(), 8080);
+        assert_eq!(p.limits.connections_per_minute, 30);
+        assert!(matches!(p.tls, Tls::Files { .. }));
+        assert!(parse_with(&[], &[("WAVIX_RELAY_MAX_KBPS", "fast")], None).is_err());
+    }
+
+    #[test]
+    fn a_bad_config_file_is_refused() {
+        assert!(parse_with(&KEYS, &[], Some("unknown_key = 1")).is_err());
+        assert!(parse_with(&KEYS, &[], Some("[limits]\nmax_sessions = 0")).is_err());
+        assert!(parse_with(&KEYS, &[], Some("not toml [")).is_err());
+    }
+
+    #[test]
+    fn health_reads_the_ops_address() {
+        assert_eq!(
+            parse_with(&["health"], &[], None).unwrap(),
+            Mode::Health {
+                ops_bind: DEFAULT_OPS_BIND.parse().unwrap()
+            }
+        );
+        assert!(matches!(
+            parse_with(&["health", "--ops-bind=127.0.0.1:9200"], &[], None),
+            Ok(Mode::Health { ops_bind }) if ops_bind.port() == 9200
+        ));
     }
 
     #[test]
@@ -245,7 +566,7 @@ mod tests {
     }
 
     #[test]
-    fn production_config_has_no_public_path() {
+    fn production_config_has_no_public_path_and_counts_bytes() {
         let bind: SocketAddr = "127.0.0.1:4443".parse().unwrap();
         let config = production_config(
             bind,
@@ -258,6 +579,7 @@ mod tests {
         assert!(config.auth.public.is_empty());
         assert_eq!(config.listen.tls.cert, vec![PathBuf::from("c.pem")]);
         assert!(config.listen.tls.generate.is_empty());
+        assert!(config.stats.enabled);
     }
 
     #[test]
@@ -273,22 +595,5 @@ mod tests {
         assert_eq!(split.web.http.listen, Some(web));
         assert_eq!(split.listen.bind, Some(Bind::Addr(bind)));
         assert!(dev_config(bind).web.ws);
-    }
-
-    #[test]
-    fn web_bind_is_production_only() {
-        assert!(parse_args(args(&["--dev", "--web-bind", "127.0.0.1:1"])).is_err());
-        let list = [
-            "--jwks",
-            "k.json",
-            "--audience",
-            "https://r",
-            "--tls-self-signed",
-            "--web-bind=127.0.0.1:8080",
-        ];
-        assert!(matches!(
-            parse_args(args(&list)),
-            Ok(Mode::Production { web_bind: Some(w), .. }) if w.port() == 8080
-        ));
     }
 }

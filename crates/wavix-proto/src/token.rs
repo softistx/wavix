@@ -15,7 +15,8 @@ pub const TOKEN_TYPE: &str = "wavix+jwt";
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Limits {
-    /// Most kbit/s per track. Carried to the relay; not enforced in v0.
+    /// Most kbit/s of media a session may publish. The relay enforces it (the
+    /// lower of this and its own ceiling), averaged over 5 s.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_kbps: Option<u32>,
     /// Longest session, in seconds.

@@ -3,67 +3,16 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use moq_auth::{Grant, Patterns, Request, lease};
-use moq_relay::auth::{Admissions, Error as AdmitError};
+use moq_auth::{Grant, Patterns, Request};
 use wavix_proto::{Claims, Jwks, TokenError, VerifyOptions};
 
-/// Every reason a session is refused, the label counted and logged.
-pub const REASONS: &[&str] = &[
-    "no-token",
-    "malformed",
-    "bad-header",
-    "unknown-kid",
-    "bad-signature",
-    "wrong-audience",
-    "wrong-issuer",
-    "expired",
-    "not-yet-valid",
-    "lifetime-too-long",
-    "bad-claims",
-    "wrong-room",
-    "replayed",
-];
+use crate::limits::Limits;
 
 /// How often the JWKS file is looked at for a change.
 const RELOAD_EVERY: Duration = Duration::from_secs(2);
-
-/// Refusals by reason, for `/wavix/metrics` and the log.
-#[derive(Default)]
-pub struct Refusals {
-    counts: [AtomicU64; REASONS.len()],
-}
-
-impl Refusals {
-    pub fn count(&self, reason: &str) {
-        if let Some(i) = REASONS.iter().position(|r| *r == reason) {
-            self.counts[i].fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    #[cfg(test)]
-    fn get(&self, reason: &str) -> u64 {
-        REASONS
-            .iter()
-            .position(|r| *r == reason)
-            .map_or(0, |i| self.counts[i].load(Ordering::Relaxed))
-    }
-
-    /// Prometheus text exposition.
-    pub fn render(&self) -> String {
-        let mut out = String::from("# TYPE wavix_relay_refused_total counter\n");
-        for (i, reason) in REASONS.iter().enumerate() {
-            out.push_str(&format!(
-                "wavix_relay_refused_total{{reason=\"{reason}\"}} {}\n",
-                self.counts[i].load(Ordering::Relaxed)
-            ));
-        }
-        out
-    }
-}
 
 /// `jti`s seen on tokens that are still inside their lifetime.
 #[derive(Default)]
@@ -156,23 +105,38 @@ pub struct TokenAuth {
     keys: KeyStore,
     options: VerifyOptions,
     replay: Mutex<ReplaySet>,
-    pub refusals: Refusals,
+    limits: Limits,
+}
+
+/// What a verified token admits, and what the admission layer needs of it.
+pub struct Decision {
+    pub grant: Grant,
+    /// The participant id, the key of the sessions-per-`sub` cap.
+    pub sub: String,
+    /// The token's own `lim.maxKbps`.
+    pub token_kbps: Option<u32>,
 }
 
 impl TokenAuth {
     /// Loads the JWKS file now, so a bad file stops the relay at start.
-    pub fn load(jwks_file: PathBuf, audience: String) -> anyhow::Result<Self> {
+    pub fn load(jwks_file: PathBuf, audience: String, limits: Limits) -> anyhow::Result<Self> {
         anyhow::ensure!(!audience.is_empty(), "the audience must not be empty");
         Ok(Self {
             keys: KeyStore::load(jwks_file)?,
             options: VerifyOptions::new(audience),
             replay: Mutex::default(),
-            refusals: Refusals::default(),
+            limits,
         })
     }
 
     #[cfg(test)]
-    fn with_jwks(jwks: Jwks, audience: &str) -> Self {
+    pub(crate) fn limited(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_jwks(jwks: Jwks, audience: &str) -> Self {
         Self {
             keys: KeyStore {
                 jwks: RwLock::new(Arc::new(jwks)),
@@ -181,12 +145,18 @@ impl TokenAuth {
             },
             options: VerifyOptions::new(audience),
             replay: Mutex::default(),
-            refusals: Refusals::default(),
+            limits: Limits::default(),
         }
     }
 
     /// Decides a session at unix time `now`: the grant, or the refusal label.
+    #[cfg(test)]
     pub fn decide(&self, request: &Request, now: u64) -> Result<Grant, &'static str> {
+        self.decide_full(request, now).map(|d| d.grant)
+    }
+
+    /// Like `decide`, with the claims the limits need.
+    pub fn decide_full(&self, request: &Request, now: u64) -> Result<Decision, &'static str> {
         let token = presented_token(request).ok_or("no-token")?;
         let claims = wavix_proto::verify(&token, &self.keys.current(), &self.options, now)
             .map_err(|e: TokenError| e.reason())?;
@@ -202,24 +172,12 @@ impl TokenAuth {
         {
             return Err("replayed");
         }
-        grant_for(&claims, now).ok_or("bad-claims")
-    }
-
-    /// Answers every admission until the relay is gone.
-    pub async fn serve(self: Arc<Self>, mut admissions: Admissions) {
-        while let Some(admission) = admissions.next().await {
-            match self.decide(&admission.request, unix_now()) {
-                Ok(grant) => admission.grant(lease::Consumer::fixed(grant)),
-                Err(reason) => {
-                    self.refusals.count(reason);
-                    eprintln!(
-                        "wavix-relay: refused a session ({reason}) on path {:?}",
-                        admission.request.path
-                    );
-                    admission.refuse(AdmitError::Refused);
-                }
-            }
-        }
+        let grant = grant_for(&claims, now, &self.limits).ok_or("bad-claims")?;
+        Ok(Decision {
+            grant,
+            sub: claims.sub.clone(),
+            token_kbps: claims.lim.as_ref().and_then(|l| l.max_kbps),
+        })
     }
 
     /// Looks at the JWKS file every few seconds for as long as the relay runs.
@@ -234,7 +192,7 @@ impl TokenAuth {
     }
 }
 
-fn unix_now() -> u64 {
+pub fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -257,7 +215,7 @@ fn presented_token(request: &Request) -> Option<String> {
 }
 
 /// The scope a verified token admits: its `pubs` and `subs` under its room.
-fn grant_for(claims: &Claims, now: u64) -> Option<Grant> {
+fn grant_for(claims: &Claims, now: u64, limits: &Limits) -> Option<Grant> {
     let patterns = |paths: &[String]| -> Option<Patterns> {
         paths
             .iter()
@@ -266,8 +224,10 @@ fn grant_for(claims: &Claims, now: u64) -> Option<Grant> {
     };
     let mut grant = Grant::new(patterns(&claims.pubs)?, patterns(&claims.subs)?);
     grant.root = Some(claims.root_path());
-    grant.expires =
-        Some(UNIX_EPOCH + Duration::from_secs(now.saturating_add(claims.session_secs())));
+    grant.expires = Some(
+        UNIX_EPOCH
+            + Duration::from_secs(now.saturating_add(limits.session_secs(claims.session_secs()))),
+    );
     Some(grant)
 }
 
@@ -483,20 +443,6 @@ mod tests {
             value: f.minted.clone().into_bytes(),
         });
         assert!(f.auth.decide(&r, f.now).is_ok());
-    }
-
-    #[test]
-    fn refusals_are_counted_by_reason() {
-        let r = Refusals::default();
-        r.count("expired");
-        r.count("expired");
-        r.count("replayed");
-        assert_eq!(r.get("expired"), 2);
-        assert!(
-            r.render()
-                .contains("wavix_relay_refused_total{reason=\"expired\"} 2")
-        );
-        assert_eq!(REASONS.len(), 13);
     }
 
     #[test]
