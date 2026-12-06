@@ -11,7 +11,9 @@ use bytes::Bytes;
 use tokio::sync::mpsc;
 use wavix_proto::{AgentState, Event};
 
+use crate::bargein::{Progress, audio_ms};
 use crate::brain::{BrainEvent, BrainStream};
+use crate::metrics::Metrics;
 use crate::publish::{Encoder, FRAME_MS, MediaClock};
 use crate::split::SentenceSplitter;
 use crate::tts::{Language, TextToSpeech};
@@ -67,6 +69,9 @@ pub struct Speech {
     /// final: the start of the latency stages.
     pub turn_end: Instant,
     pub stt_final: Instant,
+    /// What the reply says and how far it has played, for a barge-in.
+    pub progress: Arc<Progress>,
+    pub metrics: Arc<Metrics>,
 }
 
 /// A piece of text to speak, with when it came to be.
@@ -86,6 +91,7 @@ pub async fn relay_reply(
     language: Language,
     events: mpsc::Sender<Event>,
     speech: Option<Speech>,
+    metrics: Arc<Metrics>,
 ) {
     let mut splitter = SentenceSplitter::new(language);
     let mut sentence = 0u32;
@@ -154,6 +160,7 @@ pub async fn relay_reply(
             }
             BrainEvent::Error(code) => {
                 eprintln!("wavix-agent: brain error on turn {turn}: {code}");
+                metrics.brain_error(&code);
                 send(Event::Error { code }).await;
                 break;
             }
@@ -186,6 +193,8 @@ async fn speak(
         lead,
         turn_end,
         stt_final,
+        progress,
+        metrics,
     } = speech;
     let _close = CloseGroup {
         audio: audio.clone(),
@@ -222,6 +231,7 @@ async fn speak(
             Err(_) => continue,
         };
         let synthesized = Instant::now();
+        progress.spoken(&piece.text, audio_ms(samples.len(), rate));
         let mut objects = Vec::new();
         if encoder.push(&samples, &mut objects).is_err() {
             let _ = events
@@ -235,6 +245,7 @@ async fn speak(
             announced = true;
             let sent = Instant::now();
             pacer.start();
+            pacer.anchor(&progress);
             let ms = |a: Instant, b: Instant| b.saturating_duration_since(a).as_millis() as u32;
             let stages = [
                 ("stt_final", ms(turn_end, stt_final)),
@@ -244,6 +255,7 @@ async fn speak(
                 ("first_frame_sent", ms(synthesized, sent)),
                 ("total", ms(turn_end, sent)),
             ];
+            metrics.stages(&stages);
             let latency = Event::Latency {
                 turn,
                 stages: stages.iter().map(|(k, v)| ((*k).to_string(), *v)).collect(),
@@ -261,6 +273,7 @@ async fn speak(
         }
         for object in objects {
             pacer.wait().await;
+            pacer.anchor(&progress);
             if audio
                 .send(AudioOut::Object { group, object })
                 .await
@@ -274,6 +287,7 @@ async fn speak(
     if encoder.finish(&mut tail).is_ok() {
         for object in tail {
             pacer.wait().await;
+            pacer.anchor(&progress);
             if audio
                 .send(AudioOut::Object { group, object })
                 .await
@@ -306,6 +320,13 @@ impl Pacer {
 
     fn start(&mut self) {
         self.play0.get_or_insert(tokio::time::Instant::now());
+    }
+
+    /// Tells `progress` where playout stands (it moves after an underrun).
+    fn anchor(&self, progress: &Progress) {
+        if let Some(play0) = self.play0 {
+            progress.anchor(play0);
+        }
     }
 
     async fn wait(&mut self) {
@@ -350,6 +371,7 @@ mod tests {
             Language::En,
             tx,
             None,
+            Arc::default(),
         )
         .await;
         let mut texts = Vec::new();
@@ -378,6 +400,7 @@ mod tests {
             Language::Fr,
             tx,
             None,
+            Arc::default(),
         )
         .await;
         assert_eq!(

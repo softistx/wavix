@@ -5,13 +5,33 @@ use std::sync::Arc;
 use wavix_agent::brain;
 use wavix_agent::config;
 use wavix_agent::control::Control;
+use wavix_agent::health;
 use wavix_agent::link::{LinkOptions, RelayConnector};
 use wavix_agent::manager::{Manager, NoSttFactory, RmsFactory, SttFactory, VadFactory};
 use wavix_agent::session::{Options, SystemClock};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let config = config::parse(std::env::args().skip(1), &|n| std::env::var(n).ok())?;
+    // `wavix-agent health`: the container's probe of a running agent.
+    let mut args = std::env::args().skip(1).peekable();
+    if args.peek().is_some_and(|a| a == "health") {
+        args.next();
+        let env = |n: &str| std::env::var(n).ok();
+        return match health::address(args, &env) {
+            Ok(addr) => match health::check(addr).await {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    eprintln!("unhealthy: {error}");
+                    std::process::exit(1);
+                }
+            },
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+        };
+    }
+    let config = config::parse(args, &|n| std::env::var(n).ok())?;
     let secret = config::read_secret(&config.secret_file)?;
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()

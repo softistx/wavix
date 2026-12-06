@@ -30,6 +30,10 @@ const results = {
   turns: 0,
   /** What the reply audio did on this side: frames played and how loud (see `PlayoutStats`). */
   audio: undefined as PlayoutStats | undefined,
+  /** `performance.now()` (ms) when the first frame of each spoken reply is due to sound. */
+  replyStarts: [] as number[],
+  /** The transport that won the race (`webtransport` or `websocket`). */
+  transport: undefined as string | undefined,
 };
 (window as unknown as { wavixAgent: typeof results }).wavixAgent = results;
 
@@ -48,6 +52,8 @@ function describe(event: WavixEvent): string {
         : `speech-end after ${event.ms} ms${event.turn ? " (a turn)" : " (too short)"}`;
     case "transcript":
       return `you (${event.kind}, turn ${event.turn}): ${event.text}`;
+    case "interrupted":
+      return `agent cut off (group ${event.groupId}, ${event.playedMs} ms played)`;
     case "reply":
       return `agent (turn ${event.turn}, sentence ${event.sentence}): ${event.text}`;
     default:
@@ -93,8 +99,16 @@ async function start(): Promise<void> {
     sessionId = started.id;
 
     setStatus("connecting");
+    // `?transport=websocket` runs the WebSocket fallback: the browser is told
+    // it has no WebTransport, and the dev relay's plain-HTTP listener carries
+    // the socket. For the headless latency run.
+    const websocket = new URLSearchParams(location.search).get("transport") === "websocket";
+    if (websocket) Reflect.deleteProperty(globalThis, "WebTransport");
     session = await Session.connect({
-      url: started.relay,
+      url: websocket ? started.relay.replace(/^https:/, "http:") : started.relay,
+      onTransport: (info) => {
+        results.transport = info.transport;
+      },
       certificateFingerprint: await fingerprint(started.relay),
     });
     const me = session.publish(`${started.root}/u-me`);
@@ -105,7 +119,16 @@ async function start(): Promise<void> {
 
     const agent = await session.subscribe(`${started.root}/agent`);
     agent.onEvent(show);
-    audio = agent.playAudio();
+    let lastFrameAt = Number.NEGATIVE_INFINITY;
+    audio = agent.playAudio({
+      onFrame: (frame) => {
+        // A gap of 400 ms or more in the frames' arrival is a new reply.
+        if (frame.receivedAt - lastFrameAt > 400) {
+          results.replyStarts.push(frame.receivedAt + frame.playoutDelayMs);
+        }
+        lastFrameAt = frame.receivedAt;
+      },
+    });
     meter = setInterval(() => {
       if (!audio) return;
       results.audio = audio.stats();

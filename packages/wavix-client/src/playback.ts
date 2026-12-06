@@ -48,6 +48,9 @@ export class RemoteAudio {
   readonly #options: RemoteAudioOptions;
   readonly #headers: ObjectHeader[] = [];
   readonly #received: number[] = [];
+  /** Group of each frame handed to the decoder, in order (it outputs in order). */
+  readonly #groups: number[] = [];
+  readonly #sources = new Set<AudioBufferSourceNode>();
   readonly #playout: Playout;
   #closed = false;
   #stats: PlayoutStats = {
@@ -85,12 +88,14 @@ export class RemoteAudio {
 
   async #readGroup(group: Moq.Group.Consumer): Promise<void> {
     while (!this.#closed) {
+      if (!this.#playout.accepts(group.sequence)) return;
       const frame = await group.readFrame().catch(() => undefined);
-      if (!frame) return;
+      if (!frame || !this.#playout.accepts(group.sequence)) return;
       const { header, payload } = decodeObject(frame.payload);
       this.#stats.received += 1;
       this.#headers.push(header);
       this.#received.push(performance.now());
+      this.#groups.push(group.sequence);
       this.#decoder.decode(
         new EncodedAudioChunk({
           type: "key",
@@ -104,6 +109,11 @@ export class RemoteAudio {
   #play(data: AudioData): void {
     const header = this.#headers.shift();
     const receivedAt = this.#received.shift() ?? performance.now();
+    const groupId = this.#groups.shift();
+    if (groupId !== undefined && !this.#playout.accepts(groupId)) {
+      data.close();
+      return;
+    }
     const context = this.#context;
     const buffer = context.createBuffer(1, data.numberOfFrames, SAMPLE_RATE);
     const samples = new Float32Array(data.numberOfFrames);
@@ -126,6 +136,8 @@ export class RemoteAudio {
     const source = context.createBufferSource();
     source.buffer = buffer;
     source.connect(context.destination);
+    this.#sources.add(source);
+    source.onended = () => this.#sources.delete(source);
     source.start(slot.start);
 
     const playoutDelayMs = (slot.start - now) * 1000;
@@ -153,6 +165,22 @@ export class RemoteAudio {
   /** Stops waiting for queued audio: the next frame starts a fresh buffer. */
   flush(): void {
     this.#playout.reset();
+  }
+
+  /**
+   * The agent cut reply `groupId` off (an `interrupted` event): silences what
+   * is already scheduled and drops the reply's frames still on their way.
+   */
+  interrupt(groupId: number): void {
+    this.#playout.interrupt(groupId);
+    for (const source of this.#sources) {
+      try {
+        source.stop();
+      } catch {
+        // already ended
+      }
+    }
+    this.#sources.clear();
   }
 
   close(): void {

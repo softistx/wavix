@@ -57,9 +57,48 @@ All calls carry `Authorization: Bearer <secret>`.
 - `POST /sessions` with `{ token, relay, room, user, brain, language }`: `201 { id }`;
   `400` invalid body or field, `401`, `502 relay-unreachable`, `503 busy` at the cap.
 - `DELETE /sessions/{id}`: `204` or `404`.
-- `GET /health`.
+- `GET /health`: `200` when the agent is up.
+- `GET /metrics` (no bearer: keep the port internal): Prometheus text with
+  `wavix_agent_sessions`, `wavix_agent_stage_ms{stage}` and
+  `wavix_agent_first_audio_ms` (histograms, buckets 10 ms to 5 s),
+  `wavix_agent_barge_in_total` and `wavix_agent_brain_errors_total{code}`.
+  The real-time factor of the speech-to-text model is logged, not exported.
+
+`wavix-agent health [--listen <addr>]` probes `/health` on the agent's own
+listen address (`--listen`, else `WAVIX_AGENT_LISTEN`, else the default) and
+exits `0` healthy, `1` unhealthy, `2` for a usage error. The image's
+`HEALTHCHECK` uses it, so no shell or second runtime is needed.
 
 A session leaves after 30 s alone in the room.
+
+## Barge-in
+
+While the agent speaks, user speech of at least 300 ms (voiced windows only,
+the silent tail does not count) with a non-empty speech-to-text partial cuts it
+off: the voice and the queued audio stop, the audio group ends, the agent
+publishes `interrupted { groupId, playedMs }`, aborts the brain request and
+goes back to `listening`. A cough is ignored: it is too short to be a turn and
+yields no words. The next brain request carries
+`interrupted: { turn, heardText }`, where `heardText` is the text that was
+really played (whole sentences, then the interrupted sentence cut at a word in
+proportion to the time played). The audio group's MoQ sequence is the reply's
+group id, so the client matches `interrupted.groupId` to the group it plays and
+flushes it (`RemoteAudio.interrupt`).
+
+The first speech-to-text partial of the Parakeet adapter comes after about
+half a second of speech, so a barge-in cuts the voice that long after the user
+starts to speak; the cut itself follows the qualifying partial at once.
+
+## Docker
+
+```sh
+docker build -f crates/wavix-agent/Dockerfile -t wavix-agent .
+```
+
+The image runs as a non-root user, has `espeak-ng` and expects the models at
+`/models` (mount them read-only; `scripts/fetch-models.sh` fills a folder).
+`deploy/compose.yaml` shows the service with its limits (2 CPUs, 2 GB) and
+healthcheck.
 
 ## Try it
 

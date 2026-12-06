@@ -107,7 +107,10 @@ pub async fn connect(request: &StartRequest, options: LinkOptions) -> anyhow::Re
                         let _ = done.finish();
                     }
                     if open.is_none() {
-                        let Ok(next) = audio.append_group() else {
+                        // The group's sequence is the reply's group id, so
+                        // `interrupted.groupId` names it on the client.
+                        let Ok(next) = audio.create_group(moq_net::group::Info { sequence: group })
+                        else {
                             break;
                         };
                         open = Some((group, next));

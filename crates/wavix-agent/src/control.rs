@@ -1,4 +1,5 @@
-//! The control HTTP API: `POST /sessions`, `DELETE /sessions/:id`, `/health`.
+//! The control HTTP API: `POST /sessions`, `DELETE /sessions/:id`, `/health`
+//! and `/metrics`.
 //! The application's back end calls it with a bearer secret.
 
 use std::sync::Arc;
@@ -38,6 +39,7 @@ impl Control {
             .route("/sessions", post(start))
             .route("/sessions/{id}", delete(stop))
             .route("/health", get(health))
+            .route("/metrics", get(metrics))
             .layer(DefaultBodyLimit::max(MAX_BODY))
             .with_state(self)
     }
@@ -68,6 +70,14 @@ fn authorized(secret: &str, headers: &HeaderMap) -> bool {
 
 async fn health() -> &'static str {
     "ok"
+}
+
+/// Counters and histograms only: no session, room or user ever appears, so
+/// the page needs no secret (it is for the operator's scraper on the same
+/// network as the control API).
+async fn metrics(State(control): State<Control>) -> Response {
+    let body = control.manager.metrics().render(control.manager.active());
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
 }
 
 async fn start(
@@ -308,6 +318,22 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(manager.active(), 0);
+    }
+
+    #[tokio::test]
+    async fn metrics_are_prometheus_text_without_a_secret() {
+        let (app, manager) = app(1);
+        manager.metrics().barge_in();
+        let r = app
+            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(text.contains("wavix_agent_sessions 0\n"), "{text}");
+        assert!(text.contains("wavix_agent_barge_in_total 1\n"), "{text}");
+        assert!(text.contains("wavix_agent_stage_ms_bucket{stage=\"total\",le=\"550\"} 0\n"));
     }
 
     #[tokio::test]

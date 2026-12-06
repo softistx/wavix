@@ -5,11 +5,14 @@
 //! reply: text to speech (Piper, Kokoro), Opus, on its `audio` track.
 
 pub mod audio;
+pub mod bargein;
 pub mod brain;
 pub mod config;
 pub mod control;
+pub mod health;
 pub mod link;
 pub mod manager;
+pub mod metrics;
 #[cfg(any(
     feature = "silero",
     feature = "parakeet",
