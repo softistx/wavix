@@ -1,0 +1,16 @@
+# @softistx/wavix-client
+
+## 0.1.0
+
+### Minor Changes
+
+- 2349f7f: Barge-in: `RemoteAudio.interrupt(groupId)` stops scheduled audio and refuses late frames of an interrupted reply, and `RemoteBroadcast` calls it on the agent's `interrupted` event. `onEvent()` adds a listener on the shared events reader.
+- 2349f7f: Browser support and robustness: an AudioWorklet capture fallback where `MediaStreamTrackProcessor` is missing, `assertBrowserSupport()` and `UnsupportedBrowserError` (`unsupported-browser`), `RemoteBroadcast.onEnded()` when the agent's broadcast ends, decoder errors reported through `onError` instead of throwing, a throwing `onEvent` listener no longer stops the others, `flush()` stops scheduled sources, and every close step runs even when one fails. Drops the `@zod/mini` peer dependency.
+- 2349f7f: Add `Session.closed`, a promise that settles when the connection ends (`null` for a clean close, an `Error` otherwise), so an application can reconnect after a drop.
+- 2349f7f: Race WebTransport against MoQ over a WebSocket (WebSocket starts 1.5 s after WebTransport) and report which transport won. `mintForTransports` mints one token per transport, same grant, two jtis, so a late WebTransport admission cannot burn the WebSocket's token.
+
+### Patch Changes
+
+- 2349f7f: Barge-in follow-ups: decoded audio is matched to its frame's group and header by a timestamp it carries, not by queue position, and `RemoteAudio.interrupt(groupId)` stops only the sources of the cut reply (and earlier ones), leaving a later reply's audio playing. `ReceivedFrame` carries `groupId`, and `PlayoutStats` adds `scheduled` and `unmatched`.
+- 2349f7f: README pages rewritten for the first publish: install and peers, browser support, exports and snippets that type-check. `@softistx/wavix-react` re-declares `zod` (`^4.5.0`) as a peer dependency, as its client needs it.
+- 2349f7f: Document the linear resampler's aliasing in the capture frame assembler.
