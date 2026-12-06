@@ -90,6 +90,15 @@ impl TurnDetector {
         self.speaking
     }
 
+    /// Speech heard so far in the current stretch, silent tail not counted.
+    pub fn speech_ms(&self) -> u32 {
+        if self.speaking {
+            self.speech_windows * FRAME_MS
+        } else {
+            0
+        }
+    }
+
     /// Feeds the probability of the next window.
     pub fn feed(&mut self, probability: f32) -> Option<VadEvent> {
         if !self.speaking {
@@ -140,6 +149,11 @@ impl Listener {
 
     pub fn is_speaking(&self) -> bool {
         self.detector.is_speaking()
+    }
+
+    /// Speech heard so far in the current stretch (see `TurnDetector`).
+    pub fn speech_ms(&self) -> u32 {
+        self.detector.speech_ms()
     }
 
     /// Feeds 16 kHz samples; returns the edges found, in order.

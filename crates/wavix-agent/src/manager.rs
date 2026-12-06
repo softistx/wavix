@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
 use crate::brain::BrainDirectory;
+use crate::metrics::Metrics;
 use crate::request::StartRequest;
 use crate::session::Clock;
 use crate::session::{EndReason, Link, Options, Parts, SessionContext, run};
@@ -64,6 +65,7 @@ pub struct Manager {
     voices: Voices,
     clock: Arc<dyn Clock>,
     options: Options,
+    metrics: Arc<Metrics>,
     next: Mutex<u64>,
     live: Arc<Mutex<HashMap<String, Entry>>>,
     ended: Arc<Mutex<Vec<(String, EndReason)>>>,
@@ -90,10 +92,16 @@ impl Manager {
             voices,
             clock,
             options,
+            metrics: Arc::default(),
             next: Mutex::new(0),
             live: Arc::default(),
             ended: Arc::default(),
         }
+    }
+
+    /// What the agent measures of its work, for `/metrics`.
+    pub fn metrics(&self) -> &Metrics {
+        &self.metrics
     }
 
     pub fn active(&self) -> usize {
@@ -170,6 +178,7 @@ impl Manager {
         let ended = self.ended.clone();
         let clock = self.clock.clone();
         let options = self.options;
+        let metrics = self.metrics.clone();
         let task_id = id.clone();
         tokio::spawn(async move {
             let parts = Parts {
@@ -178,6 +187,7 @@ impl Manager {
                 brain,
                 tts,
                 context,
+                metrics,
             };
             let reason = run(link, parts, clock, options, stop).await;
             live.lock().expect("sessions lock").remove(&task_id);

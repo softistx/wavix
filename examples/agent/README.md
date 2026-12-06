@@ -20,4 +20,8 @@ stops the agent session. The page exposes `window.wavixAgent`
 frames played and the loudest level, from `RemoteAudio.stats()`) for tests.
 
 The headless run is `scripts/e2e-agent-browser.ts` (Chromium with a fake
-microphone fed from a WAV, then the page's `window.wavixAgent` is read).
+microphone fed from a WAV, then the page's `window.wavixAgent` is read). It
+runs ten turns on WebTransport and on the WebSocket fallback (open the page with
+`?transport=websocket` to try the fallback by hand), gates the median of "first
+audio minus the brain's time" at 550 ms, then plays a second utterance over a
+long reply to measure barge-in.

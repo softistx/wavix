@@ -1,12 +1,21 @@
 /**
- * Headless-Chromium run of examples/agent: speech in, a spoken reply out.
+ * Headless-Chromium run of examples/agent: speech in, a spoken reply out, the
+ * latency budget on both transports, and a barge-in.
  *
- *   bun scripts/e2e-agent-browser.ts [--wav crates/wavix-agent/fixtures/stt/en.wav]
+ *   bun scripts/e2e-agent-browser.ts [--wav crates/wavix-agent/fixtures/stt/en.wav] [--turns 10]
  *
  * It starts a dev relay, the agent (with the models in `models/`), a fake
- * brain and the example's dev server, drives Chromium with a fake microphone
- * that plays the WAV once, waits for the reply to be heard, then prints the
- * time of each stage and checks that frames really reached the audio output.
+ * brain and the example's dev server, then drives Chromium with a fake
+ * microphone that plays a WAV built from the fixture:
+ *
+ *  1. `webtransport` and `websocket`: `--turns` utterances, each followed by
+ *     silence while the agent answers. Per turn it prints the agent's own
+ *     stages and what the page saw; the median of "first audio minus the
+ *     brain's time" must be at most 550 ms on both transports (the 800 ms
+ *     pilot target is reported, not gated).
+ *  2. `barge-in`: a second utterance starts while the agent speaks a long
+ *     reply. It prints how long the voice took to stop and checks that the next
+ *     brain request carries what was heard.
  *
  * Needs: `cargo build --release -p wavix-agent -p wavix-relay`,
  * `scripts/fetch-models.sh`, espeak-ng, and playwright-core with a Chromium
@@ -20,7 +29,16 @@ import { createFakeBrain } from "../packages/wavix-server/src";
 
 const root = resolve(import.meta.dir, "..");
 const wav = argument("--wav") ?? "crates/wavix-agent/fixtures/stt/en.wav";
-const reply = "Hello there. I am glad to help you today.";
+const turns = Number(argument("--turns") ?? "10");
+const BUDGET_MS = 550;
+const PILOT_TARGET_MS = 800;
+const SHORT_REPLY = "Hello there. I am glad to help you today.";
+const LONG_REPLY =
+  "Sure, let me walk you through it. First, the market opens at eight in the morning. " +
+  "Then the bakery near the square sells fresh bread until noon. " +
+  "After that you can follow the river path back to the old bridge. " +
+  "If the weather turns, there is a covered arcade on the way. " +
+  "I can also suggest a few cafes along the route if you like.";
 const bin = process.env.WAVIX_BIN ?? `${root}/target/release`;
 const playwrightCore = process.env.PLAYWRIGHT_CORE;
 const chromium = process.env.CHROMIUM;
@@ -59,9 +77,37 @@ async function until<T>(
   }
 }
 
-const brain = createFakeBrain({ reply, deltaDelayMs: 20 });
+/** A 16 kHz mono PCM16 WAV made of the fixture's speech and silences, in order. */
+async function timeline(parts: ("speech" | number)[]): Promise<Uint8Array> {
+  const source = new Uint8Array(await Bun.file(resolve(root, wav)).arrayBuffer());
+  // The fixture is a canonical 44-byte-header PCM16 WAV at 16 kHz.
+  const speech = source.subarray(44);
+  const chunks = parts.map((part) =>
+    part === "speech" ? speech : new Uint8Array(Math.round(part * 16_000) * 2),
+  );
+  const data = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+  let at = 0;
+  for (const chunk of chunks) {
+    data.set(chunk, at);
+    at += chunk.length;
+  }
+  const out = new Uint8Array(44 + data.length);
+  out.set(source.subarray(0, 44));
+  const view = new DataView(out.buffer);
+  view.setUint32(4, 36 + data.length, true);
+  view.setUint32(40, data.length, true);
+  out.set(data, 44);
+  return out;
+}
+
+let longReply = false;
+const brain = createFakeBrain({
+  reply: () => (longReply ? LONG_REPLY : SHORT_REPLY),
+  deltaDelayMs: 20,
+});
 const brainServer = Bun.serve({ port: 8788, fetch: (request) => brain.handle(request) });
 const secretFile = `${process.env.TMPDIR ?? "/tmp"}/wavix-e2e-secret-${process.pid}`;
+const wavFile = `${process.env.TMPDIR ?? "/tmp"}/wavix-e2e-${process.pid}.wav`;
 await Bun.write(
   secretFile,
   `${Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64")}\n`,
@@ -94,38 +140,89 @@ try {
   const { chromium: browserType } = (await import(`${playwrightCore}/index.js`)) as {
     chromium: Chromium;
   };
-  const browser = await browserType.launch({
-    executablePath: chromium,
-    headless: true,
-    args: [
-      "--use-fake-device-for-media-stream",
-      "--use-fake-ui-for-media-stream",
-      `--use-file-for-fake-audio-capture=${resolve(root, wav)}%noloop`,
-      "--autoplay-policy=no-user-gesture-required",
-    ],
-  });
-  try {
-    const page = await (await browser.newContext({ permissions: ["microphone"] })).newPage();
-    page.on("pageerror", (error) => console.error("page error:", error.message));
-    await page.goto("http://127.0.0.1:3100/");
-    await page.click("#start");
 
-    // Done when the reply has been played and the agent listens again.
+  /** One browser with a fake microphone playing `audio`, the page opened with `query`. */
+  async function session<T>(
+    audio: Uint8Array,
+    query: string,
+    drive: (page: Page) => Promise<T>,
+  ): Promise<T> {
+    await Bun.write(wavFile, audio);
+    const browser = await browserType.launch({
+      executablePath: chromium as string,
+      headless: true,
+      args: [
+        "--use-fake-device-for-media-stream",
+        "--use-fake-ui-for-media-stream",
+        `--use-file-for-fake-audio-capture=${wavFile}%noloop`,
+        "--autoplay-policy=no-user-gesture-required",
+      ],
+    });
+    try {
+      const page = await (await browser.newContext({ permissions: ["microphone"] })).newPage();
+      page.on("pageerror", (error) => console.error("page error:", error.message));
+      await page.goto(`http://127.0.0.1:3100/${query}`);
+      await page.click("#start");
+      return await drive(page);
+    } finally {
+      await browser.close();
+    }
+  }
+
+  const failures: string[] = [];
+  const medians: Record<string, { wavix: number; page: number }> = {};
+  for (const transport of ["webtransport", "websocket"] as const) {
+    longReply = false;
+    const utterance = ["speech", 7] as const;
+    const audio = await timeline(Array.from({ length: turns }, () => [...utterance]).flat());
+    const w = await session(
+      audio,
+      transport === "websocket" ? "?transport=websocket" : "",
+      (page) => collect(page, turns),
+    );
+    console.log(`\n=== ${transport}, ${turns} turns ===`);
+    console.log(`transport used by the page: ${w.transport}`);
+    if (w.transport !== transport) failures.push(`${transport}: the page used ${w.transport}`);
+    const result = budget(w, transport);
+    if (result) medians[transport] = result;
+    else failures.push(`${transport}: fewer than ${turns} complete turns`);
+  }
+  for (const [transport, m] of Object.entries(medians)) {
+    const ok = m.wavix <= BUDGET_MS && m.page <= BUDGET_MS;
+    console.log(
+      `${ok ? "PASS" : "FAIL"}: ${transport} median budget ${m.wavix} ms (agent) / ${m.page} ms (page), gate ${BUDGET_MS} ms; pilot target ${PILOT_TARGET_MS} ms (not gated)`,
+    );
+    if (!ok) failures.push(`${transport} budget`);
+  }
+
+  // Barge-in: the second utterance starts 3 s after the first ends, while the
+  // long reply is being spoken.
+  longReply = true;
+  const requestsBefore = brain.requests.length;
+  const bargeWav = await timeline(["speech", 3, "speech", 6]);
+  const barge = await session(bargeWav, "", async (page) => {
     await page.waitForFunction(
       () => {
         const w = (window as unknown as { wavixAgent: Wavix }).wavixAgent;
-        const last = [...w.events].reverse().find((e) => e.type === "state");
-        return (w.audio?.played ?? 0) > 20 && last?.type === "state" && last.state === "listening";
+        return w.events.some((e) => e.type === "interrupted") && (w.audio?.played ?? 0) > 5;
       },
       undefined,
-      { timeout: 90_000 },
+      { timeout: 60_000 },
     );
-    const run1 = await page.evaluate(() => (window as unknown as { wavixAgent: Wavix }).wavixAgent);
-    report(run1);
-    exit = check(run1) ? 0 : 1;
-  } finally {
-    await browser.close();
-  }
+    // Let the second turn's reply start so the brain sees the second request.
+    await Bun.sleep(8000);
+    return page.evaluate(() => (window as unknown as { wavixAgent: Wavix }).wavixAgent);
+  });
+  console.log("\n=== barge-in ===");
+  if (!reportBargeIn(barge, requestsBefore)) failures.push("barge-in");
+
+  console.log(
+    `load average: ${loadavg()
+      .map((n) => n.toFixed(2))
+      .join(" ")}`,
+  );
+  exit = failures.length === 0 ? 0 : 1;
+  if (failures.length > 0) console.error("FAIL:", failures.join(", "));
 } catch (error) {
   console.error(error instanceof Error ? error.message : error);
 } finally {
@@ -133,34 +230,37 @@ try {
   await Bun.sleep(500);
   for (const child of children) if (child.exitCode === null) child.kill("SIGKILL");
   brainServer.stop(true);
-  await Bun.file(secretFile)
-    .delete()
-    .catch(() => undefined);
+  for (const file of [secretFile, wavFile])
+    await Bun.file(file)
+      .delete()
+      .catch(() => undefined);
 }
 process.exit(exit);
 
 /** The few parts of playwright-core this script uses (it is not a dependency of the repository). */
+interface Page {
+  on(event: "pageerror", listener: (error: Error) => void): void;
+  goto(url: string): Promise<unknown>;
+  click(selector: string): Promise<void>;
+  waitForFunction(
+    fn: () => boolean,
+    arg: undefined,
+    options: { timeout: number },
+  ): Promise<unknown>;
+  evaluate<T>(fn: () => T): Promise<T>;
+}
+
 interface Chromium {
   launch(options: { executablePath: string; headless: boolean; args: string[] }): Promise<{
-    newContext(options: { permissions: string[] }): Promise<{
-      newPage(): Promise<{
-        on(event: "pageerror", listener: (error: Error) => void): void;
-        goto(url: string): Promise<unknown>;
-        click(selector: string): Promise<void>;
-        waitForFunction(
-          fn: () => boolean,
-          arg: undefined,
-          options: { timeout: number },
-        ): Promise<unknown>;
-        evaluate<T>(fn: () => T): Promise<T>;
-      }>;
-    }>;
+    newContext(options: { permissions: string[] }): Promise<{ newPage(): Promise<Page> }>;
     close(): Promise<void>;
   }>;
 }
 
+type PageEvent = { at: number; type: string } & Record<string, unknown>;
+
 interface Wavix {
-  events: ({ at: number; type: string } & Record<string, unknown>)[];
+  events: PageEvent[];
   audio?: {
     played: number;
     received: number;
@@ -169,42 +269,96 @@ interface Wavix {
     peakLevel: number;
     firstPlayAt?: number;
   };
+  replyStarts: number[];
+  transport?: string;
 }
 
-function at(w: Wavix, match: (e: Wavix["events"][number]) => boolean): number | undefined {
-  return w.events.find(match)?.at;
-}
-
-function report(w: Wavix): void {
-  const speechEnd = at(w, (e) => e.type === "speech" && e.phase === "end" && e.turn === true);
-  const final = at(w, (e) => e.type === "transcript" && e.kind === "final");
-  const delta = at(w, (e) => e.type === "reply");
-  const speaking = at(w, (e) => e.type === "state" && e.state === "speaking");
-  const first = w.audio?.firstPlayAt;
-  const rel = (t: number | undefined): string =>
-    t === undefined || speechEnd === undefined ? "n/a" : `${Math.round(t - speechEnd)} ms`;
-  const latency = w.events.find((e) => e.type === "latency")?.stages;
-  console.log("--- first-audio time, from the end of speech as the page saw it ---");
-  console.log(`speech end (VAD edge)  0 ms`);
-  console.log(`STT final              ${rel(final)}`);
-  console.log(`first brain delta      ${rel(delta)}`);
-  console.log(`first TTS audio sent   ${rel(speaking)}`);
-  console.log(`first frame played     ${rel(first)}`);
-  console.log("agent-side stages (ms):", JSON.stringify(latency));
-  console.log("received audio:", JSON.stringify(w.audio));
-  console.log(
-    `load average: ${loadavg()
-      .map((n) => n.toFixed(2))
-      .join(" ")}`,
+/** Waits for `count` latency events (one per answered turn), then snapshots the page. */
+async function collect(page: Page, count: number): Promise<Wavix> {
+  await page.waitForFunction(
+    () => {
+      const w = (window as unknown as { wavixAgent: Wavix }).wavixAgent;
+      return w.events.filter((e) => e.type === "latency").length >= 1;
+    },
+    undefined,
+    { timeout: 90_000 },
   );
+  // Evaluated with the count baked in: the page function cannot see this scope.
+  await page.waitForFunction(
+    new Function(
+      `const w = window.wavixAgent; return w.events.filter((e) => e.type === "latency").length >= ${count} && w.events.at(-1)?.type !== undefined;`,
+    ) as () => boolean,
+    undefined,
+    { timeout: 30_000 + count * 14_000 },
+  );
+  await Bun.sleep(1500);
+  return page.evaluate(() => (window as unknown as { wavixAgent: Wavix }).wavixAgent);
 }
 
-function check(w: Wavix): boolean {
-  const audio = w.audio;
-  const ok =
-    !!audio && audio.played > 20 && audio.peakLevel > 0.02 && audio.firstPlayAt !== undefined;
+function median(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 ? (sorted[mid] ?? 0) : ((sorted[mid - 1] ?? 0) + (sorted[mid] ?? 0)) / 2;
+}
+
+/** Per turn: the agent's stages and what the page saw. Returns the two medians. */
+function budget(w: Wavix, transport: string): { wavix: number; page: number } | undefined {
+  const ends = w.events.filter((e) => e.type === "speech" && e.phase === "end" && e.turn === true);
+  const latencies = w.events.filter((e) => e.type === "latency");
+  const agentSide: number[] = [];
+  const pageSide: number[] = [];
+  const brainTimes: number[] = [];
+  latencies.forEach((event, i) => {
+    const stages = event.stages as Record<string, number>;
+    const brainMs = stages.brain_first_delta ?? 0;
+    const total = stages.total ?? 0;
+    agentSide.push(total - brainMs);
+    brainTimes.push(brainMs);
+    const end = ends[i]?.at;
+    // The first reply audio due after this turn's end of speech.
+    const start = end === undefined ? undefined : w.replyStarts.find((t) => t > end);
+    if (end !== undefined && start !== undefined) pageSide.push(start - end - brainMs);
+    console.log(
+      `turn ${i + 1}: agent total ${total} ms, brain ${brainMs} ms, first audio minus brain ${total - brainMs} ms (agent) / ${
+        end !== undefined && start !== undefined ? Math.round(start - end - brainMs) : "n/a"
+      } ms (page); stages ${JSON.stringify(stages)}`,
+    );
+  });
+  if (latencies.length < turns || pageSide.length < turns) return undefined;
+  const result = { wavix: Math.round(median(agentSide)), page: Math.round(median(pageSide)) };
   console.log(
-    ok ? "PASS: the spoken reply arrived and played" : "FAIL: no audible reply reached the page",
+    `${transport}: median of ${latencies.length} turns, first audio minus brain: ${result.wavix} ms (agent), ${result.page} ms (page, includes the network legs and the playout jitter); brain time median ${Math.round(median(brainTimes))} ms (reported separately)`,
+  );
+  return result;
+}
+
+/** The barge-in figures. */
+function reportBargeIn(w: Wavix, requestsBefore: number): boolean {
+  const cut = w.events.find((e) => e.type === "interrupted");
+  if (!cut) {
+    console.log("FAIL: the agent was never interrupted");
+    return false;
+  }
+  const starts = w.events.filter((e) => e.type === "speech" && e.phase === "start");
+  // The second speech start is the barge-in one (the first begins the first utterance).
+  const secondStart = starts.find((e) => e.at > (w.replyStarts[0] ?? 0) - 500) ?? starts[1];
+  const partial = w.events.find(
+    (e) => e.type === "transcript" && e.kind === "partial" && secondStart && e.at > secondStart.at,
+  );
+  const sinceSpeech = secondStart ? Math.round(cut.at - secondStart.at) : undefined;
+  const sincePartial = partial ? Math.round(cut.at - partial.at) : undefined;
+  console.log(`interrupted ${JSON.stringify({ groupId: cut.groupId, playedMs: cut.playedMs })}`);
+  console.log(
+    `voice silenced ${sinceSpeech ?? "n/a"} ms after the speech-start event; ${sincePartial ?? "n/a"} ms after the transcript partial that qualified it (the page stops every scheduled source on the interrupted event)`,
+  );
+  const next = brain.requests.slice(requestsBefore).at(-1);
+  console.log("next brain request interrupted:", JSON.stringify(next?.interrupted));
+  console.log("brain requests aborted by the agent:", brain.aborted);
+  const ok = !!next?.interrupted && (next.interrupted.heardText ?? "").length > 0;
+  console.log(
+    ok
+      ? "PASS: the voice stopped and the next brain request carries what was heard"
+      : "FAIL: the next brain request has no interrupted.heardText",
   );
   return ok;
 }

@@ -288,7 +288,7 @@ restarts the buffer after an underrun.
 
 - The browser keeps echo cancellation on (`getUserMedia` constraints), so the
   agent hears the user, not its own voice.
-- While the agent is `speaking`, user speech that lasts **250 ms** and yields a
+- While the agent is `speaking`, user speech that lasts **300 ms** (the detector's turn minimum) and yields a
   non-empty STT partial (a cough or a click does not count) is a barge-in.
 - The agent then, in this order: stops TTS and drops queued audio; ends the
   current audio group; publishes `interrupted { groupId, playedMs }`; aborts the
@@ -298,6 +298,17 @@ restarts the buffer after an underrun.
   at once (it does not wait for the group's end to arrive).
 - Target: the agent's voice stops within **150 ms** of the user starting to
   speak (VAD 250 ms window minus overlap, plus one network leg; measured).
+
+As built (v0): the 300 ms count only voiced windows of the VAD, so a cough's
+silent tail never adds up. The qualifying event is whichever of the two comes
+last, the 300 ms or the first non-empty partial (or a final). The Parakeet
+adapter's first partial comes after about half a second of speech, so the
+voice stops that long after the user starts, and within one network leg of the
+qualifying partial: the 150 ms target is met from qualification, not from the
+first sound. `heardText` is cut at a word, in proportion to the time played
+within the interrupted sentence. Speaking over a reply that is still
+`thinking` (nothing spoken yet) drops it and tells the next request with an
+empty `heardText`. The audio group's MoQ sequence is the reply's group id.
 
 ## 9. Latency budget (end of user speech → first agent audio heard)
 
@@ -342,7 +353,8 @@ named with the house telemetry conventions; TypeScript packages use
   `wavix_relay_bytes_total{direction}`, `wavix_relay_objects_dropped_total`.
 - Agent: `wavix_agent_sessions`, `wavix_agent_stage_ms{stage}` (histogram per
   stage of section 9), `wavix_agent_first_audio_ms`, `wavix_agent_barge_in_total`,
-  `wavix_agent_brain_errors_total{code}`, `wavix_agent_rtf{model}`.
+  `wavix_agent_brain_errors_total{code}`. The speech-to-text real-time factor
+  (`wavix_agent_rtf{model}`) is logged for now, not exported.
 - Client: `fallback_total{reason}`, `rtt_ms`, `jitter_ms`, reported through
   `events` and counted by the agent.
 

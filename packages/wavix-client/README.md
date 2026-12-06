@@ -4,7 +4,7 @@ The browser side of Wavix, over `@moq/net`: open a session to a relay, publish
 the microphone as an Opus `audio` track (WebCodecs, 20 ms frames, an 8-byte
 sequence and 48 kHz timestamp header on every object), subscribe to a remote
 participant's audio and play it through a small jitter buffer, and exchange the
-JSON `events` track (round-trip `ping` / `pong` in this slice). It mirrors the
+JSON `events` track (`ping` / `pong` and the agent's `interrupted`). It mirrors the
 wire types of the `wavix-proto` crate and reads the same JSON fixtures in its
 tests.
 
@@ -23,6 +23,7 @@ const agent = await session.subscribe("wavix/app/room/agent");
 const audio = agent.playAudio({ jitterMs: 60 });
 audio.stats(); // { received, played, dropped, underruns, peakLevel, level, firstPlayAt }
 audio.flush(); // forget queued audio (an interruption)
+audio.interrupt(groupId); // stop sources, refuse late frames of that reply group and earlier
 ```
 
 Frames go through `Playout`, a pure scheduler (exported, tested without an
@@ -31,6 +32,12 @@ first frame of a reply or one that arrives after the buffer ran dry restarts it
 `jitterMs` ahead, and a frame is dropped when more than `maxAheadMs` (1 s) is
 already queued. `stats()` and the `onFrame` level are what a level meter or a
 headless test reads.
+
+When the agent is cut off by the user speaking, it publishes `interrupted
+{ groupId, playedMs }` on the `events` track. A `RemoteBroadcast` that has
+called `playAudio()` reads that track itself and calls `audio.interrupt(groupId)`
+at once: scheduled sources stop and late frames of that group are dropped. No
+extra code is needed; `onEvent()` still receives the event.
 
 ## WebTransport and the WebSocket fallback
 

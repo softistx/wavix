@@ -23,6 +23,7 @@ export class Playout {
   readonly #jitter: number;
   readonly #maxAhead: number;
   #next = 0;
+  #floor = -1;
 
   constructor(options: PlayoutOptions = {}) {
     this.#jitter = options.jitterS ?? 0.06;
@@ -46,6 +47,20 @@ export class Playout {
   /** Seconds of audio still queued at `now`. */
   queued(now: number): number {
     return Math.max(0, this.#next - now);
+  }
+
+  /**
+   * The agent cut reply `groupId` off: it and every earlier reply are over.
+   * Forgets what is queued and refuses their late frames from now on.
+   */
+  interrupt(groupId: number): void {
+    this.#floor = Math.max(this.#floor, groupId);
+    this.#next = 0;
+  }
+
+  /** False for a frame of a reply that was interrupted. */
+  accepts(groupId: number): boolean {
+    return groupId > this.#floor;
   }
 
   /** Forgets what is queued (a new reply starts clean). */

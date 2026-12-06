@@ -56,4 +56,27 @@ describe("Playout", () => {
     expect(slot?.start).toBeCloseTo(1.16, 9);
     expect(p.queued(1.1)).toBeCloseTo(0.08, 9);
   });
+
+  test("interrupt drops the queue and refuses late frames of that reply and earlier ones", () => {
+    const p = new Playout({ jitterS: 0.06 });
+    expect(p.accepts(3)).toBe(true);
+    p.schedule(1, 0.5);
+    p.interrupt(3);
+    expect(p.queued(1)).toBe(0);
+    expect(p.accepts(3)).toBe(false);
+    expect(p.accepts(2)).toBe(false);
+    expect(p.accepts(4)).toBe(true);
+    // The next reply starts at the jitter target, not behind the cut one.
+    const slot = p.schedule(1.1, FRAME);
+    expect(slot?.restarted).toBe(true);
+    expect(slot?.start).toBeCloseTo(1.16, 9);
+  });
+
+  test("an older interrupt never lowers the floor", () => {
+    const p = new Playout();
+    p.interrupt(5);
+    p.interrupt(2);
+    expect(p.accepts(5)).toBe(false);
+    expect(p.accepts(6)).toBe(true);
+  });
 });
