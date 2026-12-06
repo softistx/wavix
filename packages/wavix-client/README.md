@@ -16,6 +16,22 @@ const local = session.publish("wavix/app/room/u-1");
 await local.publishMic(await navigator.mediaDevices.getUserMedia({ audio: true }));
 ```
 
+## Playing the agent's reply
+
+```ts
+const agent = await session.subscribe("wavix/app/room/agent");
+const audio = agent.playAudio({ jitterMs: 60 });
+audio.stats(); // { received, played, dropped, underruns, peakLevel, level, firstPlayAt }
+audio.flush(); // forget queued audio (an interruption)
+```
+
+Frames go through `Playout`, a pure scheduler (exported, tested without an
+audio device): frames that arrive in time follow one another with no gap, the
+first frame of a reply or one that arrives after the buffer ran dry restarts it
+`jitterMs` ahead, and a frame is dropped when more than `maxAheadMs` (1 s) is
+already queued. `stats()` and the `onFrame` level are what a level meter or a
+headless test reads.
+
 ## WebTransport and the WebSocket fallback
 
 `Session.connect` races WebTransport (UDP) against MoQ over a WebSocket (TCP)

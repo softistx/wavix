@@ -1,6 +1,7 @@
 # Agent page
 
-Talk to the agent and watch its `state`, `speech`, `transcript` and `reply` events live.
+Talk to the agent, hear it answer, and watch its `state`, `speech`, `transcript`,
+`reply` and `latency` events live.
 
 ```sh
 cargo run -p wavix-relay -- --dev &
@@ -15,4 +16,8 @@ WAVIX_AGENT_SECRET_FILE=/tmp/wavix-secret bun examples/agent/dev.ts   # http://l
 
 `dev.ts` plays the application back end: it holds the secret and starts and
 stops the agent session. The page exposes `window.wavixAgent`
-(`status`, `events`, `turns`) for tests.
+(`status`, `events` with the time each arrived, `turns`, and `audio`: the
+frames played and the loudest level, from `RemoteAudio.stats()`) for tests.
+
+The headless run is `scripts/e2e-agent-browser.ts` (Chromium with a fake
+microphone fed from a WAV, then the page's `window.wavixAgent` is read).

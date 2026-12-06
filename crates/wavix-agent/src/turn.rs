@@ -1,93 +1,103 @@
 //! One reply: the brain's deltas become `reply` events, a sentence at a time
-//! (architecture 7.4: the first clause early, then whole sentences).
+//! (architecture 7.4: the first clause early, then whole sentences), and,
+//! when the agent has a voice, speech on the `audio` track (architecture 7.5):
+//! each piece is synthesized, resampled, encoded and published as soon as it
+//! is cut, paced a little ahead of real time.
 
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
 use tokio::sync::mpsc;
 use wavix_proto::{AgentState, Event};
 
 use crate::brain::{BrainEvent, BrainStream};
+use crate::publish::{Encoder, FRAME_MS, MediaClock};
+use crate::split::SentenceSplitter;
+use crate::tts::{Language, TextToSpeech};
 
-/// Words after which the first piece is cut even without punctuation.
-const FIRST_PIECE_WORDS: usize = 8;
-
-/// Cuts streamed text into the pieces the agent speaks.
-#[derive(Debug, Default)]
-pub struct SentenceSplitter {
-    buffer: String,
-    emitted: usize,
+/// What the link publishes on the agent's `audio` track.
+#[derive(Debug)]
+pub enum AudioOut {
+    /// One object (header and Opus packet) of the group `group`; a group is
+    /// one reply.
+    Object { group: u64, object: Bytes },
+    /// The reply is over: the group is closed.
+    End { group: u64 },
 }
 
-impl SentenceSplitter {
-    pub fn new() -> Self {
-        Self::default()
-    }
+/// Stops a task when dropped.
+pub(crate) struct AbortOnDrop(pub tokio::task::JoinHandle<()>);
 
-    /// Adds a delta; returns the pieces it completed.
-    pub fn push(&mut self, delta: &str) -> Vec<String> {
-        self.buffer.push_str(delta);
-        let mut out = Vec::new();
-        while let Some(end) = self.cut() {
-            let piece: String = self.buffer.drain(..end).collect();
-            let piece = piece.trim();
-            if !piece.is_empty() {
-                out.push(piece.to_string());
-                self.emitted += 1;
-            }
-        }
-        out
+impl AbortOnDrop {
+    pub fn running(&self) -> bool {
+        !self.0.is_finished()
     }
+}
 
-    /// The text left at the end of the answer.
-    pub fn finish(&mut self) -> Option<String> {
-        let rest = std::mem::take(&mut self.buffer);
-        let rest = rest.trim();
-        (!rest.is_empty()).then(|| {
-            self.emitted += 1;
-            rest.to_string()
-        })
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
+}
 
-    /// Byte index where the next piece ends, when the buffer holds one. A
-    /// boundary needs the character after it, so `3.5` and `Dr.` mid-stream
-    /// wait for what follows.
-    fn cut(&self) -> Option<usize> {
-        let first = self.emitted == 0;
-        let mut words = 0;
-        let mut in_word = false;
-        let mut chars = self.buffer.char_indices().peekable();
-        while let Some((i, c)) = chars.next() {
-            let next = chars.peek().map(|(_, n)| *n);
-            let end = i + c.len_utf8();
-            if c.is_whitespace() {
-                if in_word {
-                    words += 1;
-                    in_word = false;
-                    if first && words >= FIRST_PIECE_WORDS {
-                        return Some(end);
-                    }
-                }
-                if c == '\n' && self.buffer[..i].chars().any(|x| !x.is_whitespace()) {
-                    return Some(end);
-                }
-                continue;
-            }
-            in_word = true;
-            let stop = matches!(c, '.' | '!' | '?' | '\u{2026}');
-            let clause = first && matches!(c, ',' | ';' | ':' | '\u{2014}' | '\u{2013}');
-            if (stop || clause) && next.is_some_and(char::is_whitespace) {
-                return Some(end);
-            }
-        }
-        None
+/// Closes the reply's audio group when the speaker ends, however it ends
+/// (the user cut the reply off, the room went away).
+struct CloseGroup {
+    audio: mpsc::Sender<AudioOut>,
+    group: u64,
+}
+
+impl Drop for CloseGroup {
+    fn drop(&mut self) {
+        let _ = self.audio.try_send(AudioOut::End { group: self.group });
     }
+}
+
+/// How a reply is spoken.
+pub struct Speech {
+    pub tts: Arc<dyn TextToSpeech>,
+    pub audio: mpsc::Sender<AudioOut>,
+    pub clock: Arc<MediaClock>,
+    /// The audio group of this reply.
+    pub group: u64,
+    /// How far ahead of real time objects are published.
+    pub lead: Duration,
+    /// When the user's end of turn was heard, and when the transcript was
+    /// final: the start of the latency stages.
+    pub turn_end: Instant,
+    pub stt_final: Instant,
+}
+
+/// A piece of text to speak, with when it came to be.
+struct Piece {
+    text: String,
+    ready: Instant,
+    first_delta: Instant,
 }
 
 /// Reads the brain's answer to the end and turns it into events on the
-/// `events` track: `reply` per piece, then `listening` again. A failure is
-/// an `error` event with its code only.
-pub async fn relay_reply(mut stream: BrainStream, turn: u32, events: mpsc::Sender<Event>) {
-    let mut splitter = SentenceSplitter::new();
+/// `events` track: `reply` per piece, then `listening` again. With a voice,
+/// the pieces are also spoken, and the end waits for the last of the audio to
+/// be published. A failure is an `error` event with its code only.
+pub async fn relay_reply(
+    mut stream: BrainStream,
+    turn: u32,
+    language: Language,
+    events: mpsc::Sender<Event>,
+    speech: Option<Speech>,
+) {
+    let mut splitter = SentenceSplitter::new(language);
     let mut sentence = 0u32;
     let send = async |event: Event| events.send(event).await.is_ok();
+    let mut first_delta: Option<Instant> = None;
+    // The speaker runs beside the reader, so a slow voice never holds the
+    // brain's stream; it stops with this future.
+    let mut speaker: Option<(mpsc::Sender<Piece>, AbortOnDrop)> = speech.map(|speech| {
+        let (tx, rx) = mpsc::channel(32);
+        let task = tokio::spawn(speak(rx, speech, events.clone(), turn));
+        (tx, AbortOnDrop(task))
+    });
     loop {
         let Some(event) = stream.events.recv().await else {
             // The client task ended without a verdict: abnormal.
@@ -99,15 +109,25 @@ pub async fn relay_reply(mut stream: BrainStream, turn: u32, events: mpsc::Sende
         };
         match event {
             BrainEvent::Delta(text) => {
+                let delta_at = *first_delta.get_or_insert_with(Instant::now);
                 for piece in splitter.push(&text) {
                     let reply = Event::Reply {
                         turn,
                         sentence,
-                        text: piece,
+                        text: piece.clone(),
                     };
                     sentence += 1;
                     if !send(reply).await {
                         return;
+                    }
+                    if let Some((tx, _)) = &speaker {
+                        let _ = tx
+                            .send(Piece {
+                                text: piece,
+                                ready: Instant::now(),
+                                first_delta: delta_at,
+                            })
+                            .await;
                     }
                 }
             }
@@ -116,9 +136,19 @@ pub async fn relay_reply(mut stream: BrainStream, turn: u32, events: mpsc::Sende
                     send(Event::Reply {
                         turn,
                         sentence,
-                        text: piece,
+                        text: piece.clone(),
                     })
                     .await;
+                    if let Some((tx, _)) = &speaker {
+                        let now = Instant::now();
+                        let _ = tx
+                            .send(Piece {
+                                text: piece,
+                                ready: now,
+                                first_delta: first_delta.unwrap_or(now),
+                            })
+                            .await;
+                    }
                 }
                 break;
             }
@@ -129,63 +159,253 @@ pub async fn relay_reply(mut stream: BrainStream, turn: u32, events: mpsc::Sende
             }
         }
     }
+    // Let the voice finish what it was given.
+    if let Some((tx, task)) = speaker.take() {
+        drop(tx);
+        let mut task = task;
+        let _ = (&mut task.0).await;
+    }
     send(Event::State {
         state: AgentState::Listening,
     })
     .await;
 }
 
+/// Synthesizes the pieces in order and publishes them, paced.
+async fn speak(
+    mut pieces: mpsc::Receiver<Piece>,
+    speech: Speech,
+    events: mpsc::Sender<Event>,
+    turn: u32,
+) {
+    let Speech {
+        tts,
+        audio,
+        clock,
+        group,
+        lead,
+        turn_end,
+        stt_final,
+    } = speech;
+    let _close = CloseGroup {
+        audio: audio.clone(),
+        group,
+    };
+    let rate = tts.sample_rate();
+    let Ok(mut encoder) = Encoder::new(rate, clock.begin()) else {
+        let _ = events
+            .send(Event::Error {
+                code: "tts-failed".into(),
+            })
+            .await;
+        return;
+    };
+    let mut pacer = Pacer::new(lead);
+    let mut announced = false;
+    while let Some(piece) = pieces.recv().await {
+        if !piece.text.chars().any(char::is_alphanumeric) {
+            continue;
+        }
+        let voice = tts.clone();
+        let text = piece.text.clone();
+        let samples = match tokio::task::spawn_blocking(move || voice.synthesize(&text)).await {
+            Ok(Ok(samples)) => samples,
+            Ok(Err(e)) => {
+                eprintln!("wavix-agent: {} failed on turn {turn}: {e:#}", tts.name());
+                let _ = events
+                    .send(Event::Error {
+                        code: "tts-failed".into(),
+                    })
+                    .await;
+                continue;
+            }
+            Err(_) => continue,
+        };
+        let synthesized = Instant::now();
+        let mut objects = Vec::new();
+        if encoder.push(&samples, &mut objects).is_err() {
+            let _ = events
+                .send(Event::Error {
+                    code: "tts-failed".into(),
+                })
+                .await;
+            return;
+        }
+        if !objects.is_empty() && !announced {
+            announced = true;
+            let sent = Instant::now();
+            pacer.start();
+            let ms = |a: Instant, b: Instant| b.saturating_duration_since(a).as_millis() as u32;
+            let stages = [
+                ("stt_final", ms(turn_end, stt_final)),
+                ("brain_first_delta", ms(stt_final, piece.first_delta)),
+                ("first_clause", ms(piece.first_delta, piece.ready)),
+                ("tts_first_audio", ms(piece.ready, synthesized)),
+                ("first_frame_sent", ms(synthesized, sent)),
+                ("total", ms(turn_end, sent)),
+            ];
+            let latency = Event::Latency {
+                turn,
+                stages: stages.iter().map(|(k, v)| ((*k).to_string(), *v)).collect(),
+            };
+            if events
+                .send(Event::State {
+                    state: AgentState::Speaking,
+                })
+                .await
+                .is_err()
+                || events.send(latency).await.is_err()
+            {
+                return;
+            }
+        }
+        for object in objects {
+            pacer.wait().await;
+            if audio
+                .send(AudioOut::Object { group, object })
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+    let mut tail = Vec::new();
+    if encoder.finish(&mut tail).is_ok() {
+        for object in tail {
+            pacer.wait().await;
+            if audio
+                .send(AudioOut::Object { group, object })
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+    clock.end(encoder.next_frame());
+}
+
+/// Paces objects at real time, `lead` ahead of their playout. After an
+/// underrun (the voice was slower than the audio) it starts again from now
+/// instead of bursting to catch up.
+struct Pacer {
+    lead: Duration,
+    play0: Option<tokio::time::Instant>,
+    sent: u32,
+}
+
+impl Pacer {
+    fn new(lead: Duration) -> Self {
+        Self {
+            lead,
+            play0: None,
+            sent: 0,
+        }
+    }
+
+    fn start(&mut self) {
+        self.play0.get_or_insert(tokio::time::Instant::now());
+    }
+
+    async fn wait(&mut self) {
+        let now = tokio::time::Instant::now();
+        let play0 = *self.play0.get_or_insert(now);
+        let offset = Duration::from_millis(u64::from(self.sent) * FRAME_MS);
+        let play_at = play0 + offset;
+        self.sent += 1;
+        if now > play_at {
+            self.play0 = Some(now - offset);
+            return;
+        }
+        let send_at = play_at.checked_sub(self.lead).unwrap_or(now);
+        if send_at > now {
+            tokio::time::sleep_until(send_at).await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::brain::BrainStream;
 
-    fn all(deltas: &[&str]) -> Vec<String> {
-        let mut s = SentenceSplitter::new();
-        let mut out: Vec<String> = deltas.iter().flat_map(|d| s.push(d)).collect();
-        out.extend(s.finish());
-        out
+    fn stream(events: Vec<BrainEvent>) -> BrainStream {
+        let (tx, rx) = mpsc::channel(events.len() + 1);
+        for e in events {
+            tx.try_send(e).unwrap();
+        }
+        BrainStream::new(rx, None)
     }
 
-    #[test]
-    fn the_first_piece_ends_at_a_comma_then_whole_sentences() {
-        assert_eq!(
-            all(&[
-                "Bien sûr, je peux ",
-                "t'aider. Voici la ",
-                "réponse ! Et la suite"
+    #[tokio::test]
+    async fn pieces_become_replies_then_listening() {
+        let (tx, mut rx) = mpsc::channel(16);
+        relay_reply(
+            stream(vec![
+                BrainEvent::Delta("Hi, there. Bye".into()),
+                BrainEvent::Done,
             ]),
-            [
-                "Bien sûr,",
-                "je peux t'aider.",
-                "Voici la réponse !",
-                "Et la suite"
-            ]
-        );
-    }
-
-    #[test]
-    fn the_first_piece_is_cut_after_eight_words_without_punctuation() {
+            4,
+            Language::En,
+            tx,
+            None,
+        )
+        .await;
+        let mut texts = Vec::new();
+        let mut last = None;
+        while let Ok(e) = rx.try_recv() {
+            if let Event::Reply { text, .. } = &e {
+                texts.push(text.clone());
+            }
+            last = Some(e);
+        }
+        assert_eq!(texts, ["Hi,", "there.", "Bye"]);
         assert_eq!(
-            all(&["one two three four five six seven eight nine ten."]),
-            ["one two three four five six seven eight", "nine ten."]
+            last,
+            Some(Event::State {
+                state: AgentState::Listening
+            })
         );
     }
 
-    #[test]
-    fn later_commas_do_not_cut() {
+    #[tokio::test]
+    async fn a_brain_error_is_an_error_event_then_listening() {
+        let (tx, mut rx) = mpsc::channel(16);
+        relay_reply(
+            stream(vec![BrainEvent::Error("brain-failed".into())]),
+            1,
+            Language::Fr,
+            tx,
+            None,
+        )
+        .await;
         assert_eq!(
-            all(&["Hello. A, b, c. Done"]),
-            ["Hello.", "A, b, c.", "Done"]
+            rx.try_recv().unwrap(),
+            Event::Error {
+                code: "brain-failed".into()
+            }
         );
     }
 
-    #[test]
-    fn decimals_and_abbreviation_free_text_wait_for_the_next_character() {
-        let mut s = SentenceSplitter::new();
-        assert!(s.push("It costs 3.").is_empty());
-        assert!(s.push("5 euros").is_empty());
-        assert_eq!(s.push(". Next"), ["It costs 3.5 euros."]);
-        assert_eq!(s.finish().as_deref(), Some("Next"));
-        assert_eq!(s.finish(), None);
+    #[tokio::test(start_paused = true)]
+    async fn the_pacer_sends_a_lead_ahead_then_in_real_time() {
+        let mut pacer = Pacer::new(Duration::from_millis(100));
+        let t0 = tokio::time::Instant::now();
+        pacer.start();
+        // The first five 20 ms frames fit in the lead and go at once.
+        for _ in 0..5 {
+            pacer.wait().await;
+        }
+        assert!(t0.elapsed() < Duration::from_millis(5));
+        // The next ones are paced at 20 ms.
+        for _ in 0..5 {
+            pacer.wait().await;
+        }
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(80) && elapsed <= Duration::from_millis(130),
+            "{elapsed:?}"
+        );
     }
 }

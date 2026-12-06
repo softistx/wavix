@@ -42,3 +42,25 @@ istupakov (`istupakov/parakeet-tdt-0.6b-v3-onnx`, revision
 NVIDIA (model), istupakov (ONNX export). Each file is pinned by SHA-256 in the
 script. The specs that need it skip with a message when it is absent; the specs
 on a fake `SpeechToText` always run.
+
+## The voices (not committed)
+
+`scripts/fetch-models.sh` downloads three more things into `models/`, each file
+pinned by SHA-256:
+
+- `piper/fr_FR-siwis-medium.onnx` and its `.json` (the Piper voice by rhasspy,
+  trained on the SIWIS French speech dataset of the University of Edinburgh).
+  Licence **CC BY 4.0**: commercial use is allowed with attribution; credit
+  "SIWIS dataset, University of Edinburgh; Piper voice by rhasspy". Two other
+  French voices were rejected: `upmc` (CC BY-SA, share-alike) and `tom` (AGPL).
+- `kokoro-82m-v1.0/model_quantized.onnx`, `tokenizer.json` (onnx-community's
+  export of hexgrad's Kokoro-82M v1.0) and `voices/af_heart.bin`: **Apache-2.0**.
+  Kokoro's only French voice is weak (grade B-), hence English only.
+- Phonemes come from the `espeak-ng` binary (GPL-3), run as a separate process
+  and never linked or shipped in the agent; see the agent README.
+
+`tests/tts_models.rs` synthesizes one sentence per voice, transcribes it with
+Parakeet and checks the word error rate stays at or under 0.2. Measured (M-series,
+debug build, laptop under load): Piper 3.7 s of speech in 0.09 s, WER 0.00;
+Kokoro 3.5 s in 0.33 s, WER 0.09. The spec skips when a model or espeak-ng is
+absent; the fake-voice specs always run.

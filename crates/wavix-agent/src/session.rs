@@ -9,8 +9,10 @@ use wavix_proto::{AgentState, Event, SpeechPhase, TranscriptKind};
 
 use crate::audio::Pipeline;
 use crate::brain::{Brain, BrainRequest};
+use crate::publish::MediaClock;
 use crate::stt::{Output, SpeechToText, SttWorker};
-use crate::turn::relay_reply;
+use crate::tts::{Language, TextToSpeech};
+use crate::turn::{AbortOnDrop, AudioOut, Speech, relay_reply};
 use crate::vad::{Listener, TurnRules, Vad, VadEvent};
 
 /// A source of milliseconds, injected so tests move time by hand.
@@ -55,6 +57,8 @@ pub enum Inbound {
 pub struct Link {
     pub inbound: mpsc::Receiver<Inbound>,
     pub events: mpsc::Sender<Event>,
+    /// The agent's `audio` track; none: the agent answers in text only.
+    pub audio: Option<mpsc::Sender<AudioOut>>,
     /// Keeps the connection's tasks alive for as long as the link.
     pub guard: Box<dyn Send>,
 }
@@ -96,26 +100,13 @@ pub struct Parts {
     pub vad: Box<dyn Vad>,
     pub stt: Box<dyn SpeechToText>,
     pub brain: Arc<dyn Brain>,
+    /// The voice of the session's language; none: replies are text only.
+    pub tts: Option<Arc<dyn TextToSpeech>>,
     pub context: SessionContext,
 }
 
 /// Audio kept from before the detector fired, so the first word is not cut.
 const PREROLL_SAMPLES: usize = 16_000 * 4 / 10;
-
-/// Stops a task when dropped.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-
-impl AbortOnDrop {
-    fn running(&self) -> bool {
-        !self.0.is_finished()
-    }
-}
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
 
 /// Tunables of a session.
 #[derive(Clone, Copy, Debug)]
@@ -125,6 +116,8 @@ pub struct Options {
     /// How often the session looks at the clock.
     pub tick: Duration,
     pub rules: TurnRules,
+    /// How far ahead of real time the agent's audio is published.
+    pub audio_lead: Duration,
 }
 
 impl Default for Options {
@@ -133,6 +126,7 @@ impl Default for Options {
             alone_after: Duration::from_secs(30),
             tick: Duration::from_millis(32),
             rules: TurnRules::default(),
+            audio_lead: Duration::from_millis(120),
         }
     }
 }
@@ -201,8 +195,14 @@ pub async fn run(
         vad,
         stt,
         brain,
+        tts,
         context,
     } = parts;
+    let language = Language::from_tag(&context.language).unwrap_or(Language::En);
+    let media = Arc::new(MediaClock::new());
+    let mut reply_groups = 0u64;
+    // When the user's last turn ended, for the latency stages.
+    let mut turn_end: Option<std::time::Instant> = None;
     let mut listener = Listener::new(vad, options.rules);
     let mut stt = SttWorker::spawn(stt);
     // The turn the user is in (counted from 1), whether the STT is being fed,
@@ -273,7 +273,23 @@ pub async fn run(
                             interrupted: None,
                         };
                         let stream = brain.turn(request);
-                        reply = Some(AbortOnDrop(tokio::spawn(relay_reply(stream, t, link.events.clone()))));
+                        reply_groups += 1;
+                        let now = std::time::Instant::now();
+                        let speech = match (&tts, &link.audio) {
+                            (Some(tts), Some(audio)) => Some(Speech {
+                                tts: tts.clone(),
+                                audio: audio.clone(),
+                                clock: media.clone(),
+                                group: reply_groups,
+                                lead: options.audio_lead,
+                                turn_end: turn_end.unwrap_or(now),
+                                stt_final: now,
+                            }),
+                            _ => None,
+                        };
+                        reply = Some(AbortOnDrop(tokio::spawn(relay_reply(
+                            stream, t, language, link.events.clone(), speech,
+                        ))));
                     }
                     Output::Failed { turn: t } => {
                         let _ = link.events.send(Event::Error { code: "stt-failed".into() }).await;
@@ -331,6 +347,7 @@ pub async fn run(
                             }
                             fed = true;
                             if feeding && counts {
+                                turn_end = Some(std::time::Instant::now());
                                 stt.finish();
                             } else if feeding {
                                 stt.cancel();
@@ -396,6 +413,16 @@ mod tests {
     }
 
     fn rig_full(vad: Box<dyn Vad>, stt: Box<dyn SpeechToText>, brain: ScriptedBrain) -> Rig {
+        rig_voiced(vad, stt, brain, None).0
+    }
+
+    fn rig_voiced(
+        vad: Box<dyn Vad>,
+        stt: Box<dyn SpeechToText>,
+        brain: ScriptedBrain,
+        tts: Option<Arc<dyn TextToSpeech>>,
+    ) -> (Rig, mpsc::Receiver<AudioOut>) {
+        let (audio_tx, audio_rx) = mpsc::channel(4096);
         let (inbound_tx, inbound) = mpsc::channel(512);
         let (events_tx, events) = mpsc::channel(512);
         let clock = Arc::new(ManualClock::default());
@@ -403,16 +430,20 @@ mod tests {
         let link = Link {
             inbound,
             events: events_tx,
+            audio: tts.as_ref().map(|_| audio_tx),
             guard: Box::new(()),
         };
         let options = Options {
             tick: Duration::from_millis(5),
+            // No pacing: the spec reads the objects as they come.
+            audio_lead: Duration::from_secs(3600),
             ..Options::default()
         };
         let parts = Parts {
             vad,
             stt,
             brain: Arc::new(brain),
+            tts,
             context: SessionContext {
                 session: "s-1".into(),
                 room: "room".into(),
@@ -420,13 +451,16 @@ mod tests {
             },
         };
         let task = tokio::spawn(run(link, parts, clock.clone(), options, stop.clone()));
-        Rig {
-            inbound: inbound_tx,
-            events,
-            clock,
-            stop,
-            task,
-        }
+        (
+            Rig {
+                inbound: inbound_tx,
+                events,
+                clock,
+                stop,
+                task,
+            },
+            audio_rx,
+        )
     }
 
     impl Rig {
@@ -702,6 +736,79 @@ mod tests {
         assert_eq!(asked.len(), 1);
         assert_eq!(asked[0].text, "hello");
         assert_eq!(asked[0].turn, 1);
+        rig.stop.notify_one();
+    }
+
+    #[tokio::test]
+    async fn a_reply_is_spoken_as_opus_objects_with_its_latency_stages() {
+        let brain = ScriptedBrain {
+            events: vec![
+                BrainEvent::Delta("Hello there. ".into()),
+                BrainEvent::Delta("How can I help you today?".into()),
+                BrainEvent::Done,
+            ],
+            ..Default::default()
+        };
+        let voice: Arc<dyn TextToSpeech> = Arc::new(crate::testing::FakeTts {
+            language: Language::En,
+            rate: 24_000,
+        });
+        let (mut rig, mut audio) = rig_voiced(
+            Box::new(RmsVad::default()),
+            Box::new(ScriptedStt::new("hel", "hello")),
+            brain,
+            Some(voice),
+        );
+        speak_one_turn(&rig).await;
+        let mut seen = until(&mut rig, |e| matches!(e, Event::Reply { .. })).await;
+        seen.extend(
+            until(&mut rig, |e| {
+                matches!(
+                    e,
+                    Event::State {
+                        state: AgentState::Listening
+                    }
+                )
+            })
+            .await,
+        );
+        assert!(
+            seen.contains(&Event::State {
+                state: AgentState::Speaking
+            }),
+            "{seen:?}"
+        );
+        let stages = seen.iter().find_map(|e| match e {
+            Event::Latency { stages, .. } => Some(stages),
+            _ => None,
+        });
+        let stages = stages.expect("a latency event");
+        assert!(stages.contains_key("tts_first_audio"), "{stages:?}");
+        let mut objects = Vec::new();
+        let mut ended = false;
+        while let Ok(out) = audio.try_recv() {
+            match out {
+                AudioOut::Object { object, .. } => objects.push(object),
+                AudioOut::End { .. } => ended = true,
+            }
+        }
+        assert!(ended, "the reply's group is ended");
+        // "Hello there." and "How can I help you today?": 30 letters, 40 ms
+        // each, about 1.2 s of speech, 20 ms a frame.
+        assert!(
+            (50..=75).contains(&objects.len()),
+            "{} objects",
+            objects.len()
+        );
+        let first = wavix_proto::ObjectHeader::decode(&objects[0])
+            .unwrap()
+            .0
+            .sequence;
+        for (next, object) in (first..).zip(&objects) {
+            let (header, packet) = wavix_proto::ObjectHeader::decode(object).unwrap();
+            assert_eq!(header.sequence, next);
+            assert!(!packet.is_empty());
+        }
         rig.stop.notify_one();
     }
 

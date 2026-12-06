@@ -300,3 +300,55 @@ pub async fn subscriber_events(
     });
     (session, rx)
 }
+
+/// A subscriber to the `audio` track of the broadcast `name`; every object is
+/// parsed into its header and Opus payload length and sent on the channel.
+pub async fn subscriber_audio(
+    url: &url::Url,
+    name: &'static str,
+) -> (
+    moq_tokio::Connection,
+    tokio::sync::mpsc::UnboundedReceiver<(wavix_proto::ObjectHeader, usize)>,
+) {
+    let origin = moq_tokio::origin::spawn();
+    let consumer = origin.consume();
+    let session = tokio::time::timeout(
+        TIMEOUT,
+        client()
+            .with_subscriber(origin)
+            .with_reconnect(false)
+            .connect(url.clone())
+            .established(),
+    )
+    .await
+    .expect("audio viewer connect timeout")
+    .expect("audio viewer connect failed");
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut tries = 0;
+        let broadcast = loop {
+            match consumer.request_broadcast(name).await {
+                Ok(b) => break b,
+                Err(_) if tries < 80 => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Err(_) => return,
+            }
+        };
+        let Ok(track) = broadcast.track("audio") else {
+            return;
+        };
+        let Ok(mut track) = track.subscribe(None).await else {
+            return;
+        };
+        while let Ok(Some(mut group)) = track.recv_group().await {
+            while let Ok(Some(frame)) = group.read_frame().await {
+                if let Ok((header, payload)) = wavix_proto::ObjectHeader::decode(&frame.payload) {
+                    let _ = tx.send((header, payload.len()));
+                }
+            }
+        }
+    });
+    (session, rx)
+}

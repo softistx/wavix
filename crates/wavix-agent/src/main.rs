@@ -51,6 +51,23 @@ async fn main() -> anyhow::Result<()> {
             Arc::new(NoSttFactory)
         }
     };
+    let voices = match &config.models_dir {
+        #[cfg(any(feature = "piper", feature = "kokoro"))]
+        Some(dir) => {
+            // Fail at start: a missing model or espeak-ng is not found at
+            // the first sentence.
+            let voices =
+                wavix_agent::tts::Voices::standard(dir, &config.espeak_ng.to_string_lossy())?;
+            eprintln!("wavix-agent: voices {}", voices.describe().join(", "));
+            voices
+        }
+        #[cfg(not(any(feature = "piper", feature = "kokoro")))]
+        Some(_) => anyhow::bail!("built without a voice feature; drop --models-dir"),
+        None => {
+            eprintln!("wavix-agent: no --models-dir, replies are text only (development only)");
+            wavix_agent::tts::Voices::new()
+        }
+    };
     let brains = brain::directory(&config.brains, brain::Limits::default())?;
     for b in &config.brains {
         eprintln!(
@@ -71,6 +88,7 @@ async fn main() -> anyhow::Result<()> {
         vads,
         stts,
         Arc::new(brains),
+        voices,
         Arc::new(SystemClock::new()),
         Options::default(),
     ));

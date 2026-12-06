@@ -1,4 +1,9 @@
-import { Session, type WavixEvent } from "@softistx/wavix-client";
+import {
+  type PlayoutStats,
+  type RemoteAudio,
+  Session,
+  type WavixEvent,
+} from "@softistx/wavix-client";
 
 /** What `dev.ts` (standing in for an application's back end) answers to `/api/start`. */
 interface Started {
@@ -19,7 +24,13 @@ const startButton = element("start") as HTMLButtonElement;
 const stopButton = element("stop") as HTMLButtonElement;
 
 /** Read by the headless run (and handy in the console). */
-const results = { status: "idle", events: [] as WavixEvent[], turns: 0 };
+const results = {
+  status: "idle",
+  events: [] as (WavixEvent & { at: number })[],
+  turns: 0,
+  /** What the reply audio did on this side: frames played and how loud (see `PlayoutStats`). */
+  audio: undefined as PlayoutStats | undefined,
+};
 (window as unknown as { wavixAgent: typeof results }).wavixAgent = results;
 
 function setStatus(text: string): void {
@@ -45,7 +56,7 @@ function describe(event: WavixEvent): string {
 }
 
 function show(event: WavixEvent): void {
-  results.events.push(event);
+  results.events.push({ ...event, at: performance.now() });
   const item = document.createElement("li");
   item.textContent = describe(event);
   element("log").append(item);
@@ -68,6 +79,8 @@ async function fingerprint(relay: string): Promise<string> {
 }
 
 let session: Session | undefined;
+let audio: RemoteAudio | undefined;
+let meter: ReturnType<typeof setInterval> | undefined;
 let sessionId: string | undefined;
 
 async function start(): Promise<void> {
@@ -92,6 +105,13 @@ async function start(): Promise<void> {
 
     const agent = await session.subscribe(`${started.root}/agent`);
     agent.onEvent(show);
+    audio = agent.playAudio();
+    meter = setInterval(() => {
+      if (!audio) return;
+      results.audio = audio.stats();
+      element("heard").textContent =
+        `${results.audio.played} frames, peak ${results.audio.peakLevel.toFixed(2)}`;
+    }, 100);
     stopButton.disabled = false;
     setStatus("running");
   } catch (error) {
@@ -102,6 +122,9 @@ async function start(): Promise<void> {
 
 async function stop(): Promise<void> {
   stopButton.disabled = true;
+  clearInterval(meter);
+  audio?.close();
+  audio = undefined;
   session?.close();
   session = undefined;
   if (sessionId) await fetch(`/api/stop/${sessionId}`, { method: "POST" });

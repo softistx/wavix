@@ -101,6 +101,7 @@ async fn start(
         Err(StartError::Vad(_)) => refuse(StatusCode::SERVICE_UNAVAILABLE, "vad-unavailable"),
         Err(StartError::Stt(_)) => refuse(StatusCode::SERVICE_UNAVAILABLE, "stt-unavailable"),
         Err(StartError::UnknownBrain) => refuse(StatusCode::BAD_REQUEST, "unknown-brain"),
+        Err(StartError::NoVoice) => refuse(StatusCode::BAD_REQUEST, "unsupported-language"),
     }
 }
 
@@ -148,6 +149,7 @@ mod tests {
                 Ok(Link {
                     inbound,
                     events,
+                    audio: None,
                     guard: Box::new(()),
                 })
             })
@@ -169,6 +171,7 @@ mod tests {
             Arc::new(Rms),
             Arc::new(crate::manager::NoSttFactory),
             crate::testing::one_brain("main", crate::testing::ScriptedBrain::default()),
+            crate::tts::Voices::new(),
             Arc::new(ManualClock::default()),
             Options::default(),
         ));

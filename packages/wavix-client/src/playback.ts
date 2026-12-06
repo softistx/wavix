@@ -1,9 +1,12 @@
 import type * as Moq from "@moq/net";
 import { decodeObject, type ObjectHeader, SAMPLE_RATE } from "./header";
+import { Playout } from "./playout";
 
 export interface RemoteAudioOptions {
   /** Jitter buffer target in milliseconds (default 60). */
   jitterMs?: number;
+  /** Audio queued beyond this many milliseconds is dropped (default 1000). */
+  maxAheadMs?: number;
   /** Called for every received frame, before it plays. */
   onFrame?: (frame: ReceivedFrame) => void;
 }
@@ -16,6 +19,26 @@ export interface ReceivedFrame {
   playoutDelayMs: number;
   /** The audio output pipeline's own latency (ms), when the browser reports it. */
   outputLatencyMs: number;
+  /** Root mean square of the frame's samples (0 to 1). */
+  level: number;
+}
+
+/** What the playout has done so far, for a level meter or a headless check. */
+export interface PlayoutStats {
+  /** Objects that reached the client. */
+  received: number;
+  /** Frames decoded and scheduled on the audio output. */
+  played: number;
+  /** Frames dropped because the buffer was too deep. */
+  dropped: number;
+  /** Times the buffer ran dry and restarted. */
+  underruns: number;
+  /** Loudest frame so far (RMS, 0 to 1). */
+  peakLevel: number;
+  /** Level of the latest frame (RMS, 0 to 1). */
+  level: number;
+  /** `performance.now()` (ms) when the first frame is due to sound. */
+  firstPlayAt: number | undefined;
 }
 
 /** Decodes Opus objects with WebCodecs and plays them through a jitter buffer. */
@@ -25,11 +48,24 @@ export class RemoteAudio {
   readonly #options: RemoteAudioOptions;
   readonly #headers: ObjectHeader[] = [];
   readonly #received: number[] = [];
-  #nextStart = 0;
+  readonly #playout: Playout;
   #closed = false;
+  #stats: PlayoutStats = {
+    received: 0,
+    played: 0,
+    dropped: 0,
+    underruns: 0,
+    peakLevel: 0,
+    level: 0,
+    firstPlayAt: undefined,
+  };
 
   constructor(track: Moq.Track.Consumer, options: RemoteAudioOptions = {}) {
     this.#options = options;
+    this.#playout = new Playout({
+      jitterS: (options.jitterMs ?? 60) / 1000,
+      maxAheadS: (options.maxAheadMs ?? 1000) / 1000,
+    });
     this.#decoder = new AudioDecoder({
       output: (data) => this.#play(data),
       error: (error) => console.error("wavix: decoder error", error),
@@ -52,6 +88,7 @@ export class RemoteAudio {
       const frame = await group.readFrame().catch(() => undefined);
       if (!frame) return;
       const { header, payload } = decodeObject(frame.payload);
+      this.#stats.received += 1;
       this.#headers.push(header);
       this.#received.push(performance.now());
       this.#decoder.decode(
@@ -68,7 +105,6 @@ export class RemoteAudio {
     const header = this.#headers.shift();
     const receivedAt = this.#received.shift() ?? performance.now();
     const context = this.#context;
-    const jitter = (this.#options.jitterMs ?? 60) / 1000;
     const buffer = context.createBuffer(1, data.numberOfFrames, SAMPLE_RATE);
     const samples = new Float32Array(data.numberOfFrames);
     data.copyTo(samples, { planeIndex: 0, format: "f32-planar" });
@@ -76,23 +112,47 @@ export class RemoteAudio {
     const duration = data.numberOfFrames / SAMPLE_RATE;
     data.close();
 
+    let sum = 0;
+    for (const x of samples) sum += x * x;
+    const level = Math.sqrt(sum / Math.max(1, samples.length));
+
     const now = context.currentTime;
-    // A late frame, or the first of a talk spurt, restarts the buffer at the jitter target.
-    const start = this.#nextStart > now ? this.#nextStart : now + jitter;
+    const slot = this.#playout.schedule(now, duration);
+    if (!slot) {
+      this.#stats.dropped += 1;
+      return;
+    }
+    if (slot.restarted && this.#stats.played > 0) this.#stats.underruns += 1;
     const source = context.createBufferSource();
     source.buffer = buffer;
     source.connect(context.destination);
-    source.start(start);
-    this.#nextStart = start + duration;
+    source.start(slot.start);
 
+    const playoutDelayMs = (slot.start - now) * 1000;
+    const stats = this.#stats;
+    stats.played += 1;
+    stats.level = level;
+    stats.peakLevel = Math.max(stats.peakLevel, level);
+    stats.firstPlayAt ??= receivedAt + playoutDelayMs;
     if (header) {
       this.#options.onFrame?.({
         header,
         receivedAt,
-        playoutDelayMs: (start - now) * 1000,
+        playoutDelayMs,
         outputLatencyMs: ((context.outputLatency || 0) + context.baseLatency) * 1000,
+        level,
       });
     }
+  }
+
+  /** A snapshot of what the playout has done so far. */
+  stats(): PlayoutStats {
+    return { ...this.#stats };
+  }
+
+  /** Stops waiting for queued audio: the next frame starts a fresh buffer. */
+  flush(): void {
+    this.#playout.reset();
   }
 
   close(): void {

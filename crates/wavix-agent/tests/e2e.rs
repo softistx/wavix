@@ -6,7 +6,7 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{Harness, publisher, start, subscriber_events};
+use common::{Harness, publisher, start, subscriber_audio, subscriber_events};
 use wavix_agent::link::{LinkOptions, RelayConnector};
 use wavix_agent::manager::{Manager, RmsFactory, StartError};
 use wavix_agent::request::{StartBody, StartRequest};
@@ -16,6 +16,10 @@ use wavix_proto::{AgentState, Event, SpeechPhase, TranscriptKind};
 use wavix_relay::limits::Limits;
 
 fn manager(max: usize) -> Manager {
+    manager_with(max, wavix_agent::tts::Voices::new())
+}
+
+fn manager_with(max: usize, voices: wavix_agent::tts::Voices) -> Manager {
     Manager::new(
         max,
         Arc::new(RelayConnector(LinkOptions {
@@ -38,6 +42,7 @@ fn manager(max: usize) -> Manager {
                 ..Default::default()
             },
         ),
+        voices,
         Arc::new(SystemClock::new()),
         Options::default(),
     )
@@ -180,4 +185,50 @@ async fn a_token_the_relay_refuses_does_not_leave_a_session_behind() {
     manager.start(request(&h)).await.expect("good request");
     assert_eq!(manager.active(), 1);
     manager.stop_all();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_spoken_reply_reaches_a_subscriber_as_opus_objects() {
+    let h = start(Limits::default()).await;
+    let voices = wavix_agent::tts::Voices::new().with(Arc::new(wavix_agent::testing::FakeTts {
+        language: wavix_agent::tts::Language::Fr,
+        rate: 24_000,
+    }));
+    let manager = manager_with(2, voices);
+    let id = manager.start(request(&h)).await.expect("session starts");
+
+    let (_viewer, mut audio) = subscriber_audio(&h.url(&h.token("u-view", None)), "agent").await;
+    let (_user, _broadcast, track) = publisher(&h.url(&h.token("u-me", None)), "u-me")
+        .await
+        .expect("user connects");
+    let mut pcm = tone(48_000, 600.0, 0.5, 0.8);
+    pcm.extend(noise(9, 0.001, 48_000 * 6 / 10));
+    let objects = encode_object_stream(&pcm, 0);
+    let pump = tokio::spawn(async move {
+        for object in objects {
+            if let Ok(mut group) = track.append_group() {
+                let _ = group.write_frame(moq_net::Timestamp::ZERO, object.as_slice());
+                let _ = group.finish();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        track
+    });
+
+    // "Salut, ça va ? Oui." is about 0.5 s of fake voice: a score of 20 ms frames.
+    let mut got = Vec::new();
+    while got.len() < 15 {
+        let item = tokio::time::timeout(Duration::from_secs(10), audio.recv())
+            .await
+            .expect("no audio in 10 s")
+            .expect("audio closed");
+        got.push(item);
+    }
+    assert!(got.iter().all(|(_, len)| *len > 0), "{got:?}");
+    for pair in got.windows(2) {
+        assert_eq!(pair[1].0.sequence, pair[0].0.sequence.wrapping_add(1));
+        assert_eq!(pair[1].0.timestamp, pair[0].0.timestamp.wrapping_add(960));
+    }
+    let _track = pump.await.unwrap();
+    assert!(manager.stop(&id));
 }
