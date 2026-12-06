@@ -63,8 +63,10 @@ async function getSession(
   started: { current: Started | undefined },
   request: SessionRequest,
 ): Promise<VoiceCredentials> {
-  // A reconnect keeps the agent and its room (only they are reused), but it
-  // always gets a new grant: the previous token was single use and is burnt.
+  // A reconnect keeps the agent and its room (only they are reused). The dev
+  // relay mints and checks no token, so there is no grant to renew here; a
+  // real backend returns fresh credentials with a new single-use token on
+  // every call (see the voice-agent guide).
   let next = request.reconnect ? started.current : undefined;
   if (!next) {
     const response = await fetch("/api/start", { method: "POST" });

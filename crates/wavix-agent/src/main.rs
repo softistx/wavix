@@ -104,6 +104,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(RelayConnector(LinkOptions {
             insecure_tls: config.insecure_tls,
             anonymous: config.anonymous,
+            connect_timeout: config.relay_connect_timeout,
         })),
         vads,
         stts,
@@ -131,11 +132,16 @@ async fn main() -> anyhow::Result<()> {
             .await
     });
     let mut server_done = false;
+    // The server ending by itself (an accept error) is reported, but only
+    // after the sessions are drained: their rooms are closed either way.
+    let mut server_result = Ok(());
     tokio::select! {
         done = &mut server => {
-            // The server ended by itself (an accept error): report it.
             server_done = true;
-            done??;
+            server_result = match done {
+                Ok(result) => result.map_err(anyhow::Error::from),
+                Err(joined) => Err(anyhow::Error::from(joined)),
+            };
         }
         () = shutdown_signal() => {}
     }
@@ -150,7 +156,7 @@ async fn main() -> anyhow::Result<()> {
     if !server_done {
         let _ = tokio::time::timeout(std::time::Duration::from_millis(500), &mut server).await;
     }
-    Ok(())
+    server_result
 }
 
 /// Ctrl-C, or SIGTERM (what `docker stop` and a deploy send).

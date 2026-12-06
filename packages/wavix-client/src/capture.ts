@@ -7,6 +7,10 @@ export const FRAME_SAMPLES = (SAMPLE_RATE * 20) / 1000;
  * Turns the blocks an `AudioWorklet` hands over (128 samples at the audio
  * context's rate) into 20 ms frames at 48 kHz, ready for the Opus encoder.
  * When the context runs at another rate the samples are resampled linearly.
+ * Linear interpolation has no low-pass filter: when downsampling (a 96 kHz
+ * context to 48 kHz) content above the new Nyquist frequency aliases into the
+ * band, and upsampling images it. Speech is mostly well below 8 kHz, so the
+ * effect is small for this use; it is not a general-purpose resampler.
  * Pure, so it is tested without an audio device.
  */
 export class FrameAssembler {

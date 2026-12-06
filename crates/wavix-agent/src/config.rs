@@ -7,6 +7,10 @@ use crate::brain::BrainConfig;
 
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:7451";
 pub const DEFAULT_MAX_SESSIONS: usize = 4;
+/// Seconds the agent waits to reach the relay before a start fails.
+pub const DEFAULT_RELAY_CONNECT_TIMEOUT_SECS: u64 = 3;
+/// The longest `--relay-connect-timeout` accepted, in seconds.
+pub const MAX_RELAY_CONNECT_TIMEOUT_SECS: u64 = 30;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Config {
@@ -22,16 +26,18 @@ pub struct Config {
     pub espeak_ng: PathBuf,
     pub insecure_tls: bool,
     pub anonymous: bool,
+    /// How long a start waits to reach the relay.
+    pub relay_connect_timeout: std::time::Duration,
     /// The brains a session may name, with the file of each one's bearer.
     pub brains: Vec<BrainConfig>,
 }
 
 const USAGE: &str = "usage: wavix-agent --secret-file <path> --allow-relay <host[:port]>... \
 --brain <name>=<url>... [--brain-secret <name>=<file>...] [--listen <addr>] \
-[--max-sessions <n>] [--models-dir <dir>] [--espeak-ng <program>] [--insecure-tls] [--anonymous]\n\
+[--max-sessions <n>] [--models-dir <dir>] [--espeak-ng <program>] [--relay-connect-timeout <seconds>] [--insecure-tls] [--anonymous]\n\
 environment: WAVIX_AGENT_SECRET_FILE, WAVIX_AGENT_LISTEN, WAVIX_AGENT_MAX_SESSIONS, \
 WAVIX_AGENT_ALLOW_RELAY, WAVIX_AGENT_BRAINS, WAVIX_AGENT_BRAIN_SECRETS (comma separated), \
-WAVIX_AGENT_MODELS_DIR, WAVIX_AGENT_ESPEAK_NG";
+WAVIX_AGENT_MODELS_DIR, WAVIX_AGENT_ESPEAK_NG, WAVIX_AGENT_RELAY_CONNECT_TIMEOUT";
 
 /// Parses `args` (without the program name); flags win over `env`.
 pub fn parse(
@@ -41,6 +47,7 @@ pub fn parse(
     let mut listen = env("WAVIX_AGENT_LISTEN");
     let mut secret = env("WAVIX_AGENT_SECRET_FILE");
     let mut max = env("WAVIX_AGENT_MAX_SESSIONS");
+    let mut connect_timeout = env("WAVIX_AGENT_RELAY_CONNECT_TIMEOUT");
     let mut models = env("WAVIX_AGENT_MODELS_DIR");
     let mut espeak = env("WAVIX_AGENT_ESPEAK_NG");
     let mut allow: Vec<String> = env("WAVIX_AGENT_ALLOW_RELAY")
@@ -75,6 +82,7 @@ pub fn parse(
             "--listen" => listen = Some(value("--listen")?),
             "--secret-file" => secret = Some(value("--secret-file")?),
             "--max-sessions" => max = Some(value("--max-sessions")?),
+            "--relay-connect-timeout" => connect_timeout = Some(value("--relay-connect-timeout")?),
             "--models-dir" => models = Some(value("--models-dir")?),
             "--espeak-ng" => espeak = Some(value("--espeak-ng")?),
             "--allow-relay" => allow.push(value("--allow-relay")?),
@@ -100,6 +108,17 @@ pub fn parse(
         None => DEFAULT_MAX_SESSIONS,
     };
     anyhow::ensure!(max_sessions > 0, "--max-sessions must be at least 1");
+    let relay_connect_timeout_secs: u64 = match connect_timeout {
+        Some(t) => t
+            .trim()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("--relay-connect-timeout is a number of seconds"))?,
+        None => DEFAULT_RELAY_CONNECT_TIMEOUT_SECS,
+    };
+    anyhow::ensure!(
+        (1..=MAX_RELAY_CONNECT_TIMEOUT_SECS).contains(&relay_connect_timeout_secs),
+        "--relay-connect-timeout is between 1 and {MAX_RELAY_CONNECT_TIMEOUT_SECS} seconds"
+    );
     let brains = parse_brains(&brains, &brain_secrets)?;
     Ok(Config {
         listen: listen.as_deref().unwrap_or(DEFAULT_LISTEN).parse()?,
@@ -110,6 +129,7 @@ pub fn parse(
         espeak_ng: PathBuf::from(espeak.as_deref().unwrap_or("espeak-ng")),
         insecure_tls,
         anonymous,
+        relay_connect_timeout: std::time::Duration::from_secs(relay_connect_timeout_secs),
         brains,
     })
 }
@@ -204,6 +224,24 @@ mod tests {
         assert_eq!(c.max_sessions, 2);
         assert_eq!(c.allow_relay, vec!["b.test", "a.test"]);
         assert_eq!(c.listen, DEFAULT_LISTEN.parse().unwrap());
+    }
+
+    #[test]
+    fn the_relay_connect_timeout_defaults_to_three_seconds_and_is_bounded() {
+        let base = ["--secret-file", "/s", "--allow-relay", "a.test"];
+        let c = run(&base, &[]).unwrap();
+        assert_eq!(c.relay_connect_timeout, std::time::Duration::from_secs(3));
+        let mut flag = base.to_vec();
+        flag.extend(["--relay-connect-timeout", "10"]);
+        let c = run(&flag, &[]).unwrap();
+        assert_eq!(c.relay_connect_timeout, std::time::Duration::from_secs(10));
+        let c = run(&base, &[("WAVIX_AGENT_RELAY_CONNECT_TIMEOUT", "7")]).unwrap();
+        assert_eq!(c.relay_connect_timeout, std::time::Duration::from_secs(7));
+        for bad in ["0", "31", "soon"] {
+            let mut args = base.to_vec();
+            args.extend(["--relay-connect-timeout", bad]);
+            assert!(run(&args, &[]).is_err(), "{bad}");
+        }
     }
 
     #[test]

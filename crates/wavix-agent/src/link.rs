@@ -19,15 +19,15 @@ pub const CATALOG: &str =
 
 /// How long a fresh connection must stay open to count as admitted.
 const ADMISSION_GRACE: Duration = Duration::from_millis(300);
-/// Shorter than the shutdown grace (5 s, `main.rs`), so a start still dialling
-/// the relay cannot keep the agent from stopping.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// The default wait for the relay. Shutdown starts at the signal (`main.rs`),
+/// so a start still dialling does not delay stopping the live sessions.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// The relay learns of the user's broadcast a moment after the user connects,
 /// so the agent asks again at this pace until it is routable.
 const RETRY_EVERY: Duration = Duration::from_millis(250);
 
 /// How the agent dials the relay.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct LinkOptions {
     /// Skips certificate verification. Development against a self-signed
     /// relay only; the binary refuses it unless asked by a flag.
@@ -35,6 +35,19 @@ pub struct LinkOptions {
     /// Present no token, for a `wavix-relay --dev` that is anonymous and
     /// refuses a token it cannot verify.
     pub anonymous: bool,
+    /// How long to wait for the relay before the start fails
+    /// (`relay-unreachable`).
+    pub connect_timeout: Duration,
+}
+
+impl Default for LinkOptions {
+    fn default() -> Self {
+        Self {
+            insecure_tls: false,
+            anonymous: false,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+        }
+    }
 }
 
 fn client(options: LinkOptions) -> anyhow::Result<moq_tokio::Client> {
@@ -66,7 +79,7 @@ pub async fn connect(request: &StartRequest, options: LinkOptions) -> anyhow::Re
     let consumer = subscribe.consume();
 
     let connection = tokio::time::timeout(
-        CONNECT_TIMEOUT,
+        options.connect_timeout,
         client(options)?
             .with_publisher(publish.consume())
             .with_subscriber(subscribe)

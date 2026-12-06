@@ -44,8 +44,10 @@ pub struct SttWorker {
     commands: std_mpsc::Sender<Command>,
     /// Samples sent and not yet processed.
     backlog: Arc<AtomicUsize>,
-    /// Bumped by `begin` and `cancel`: audio queued in an older epoch belongs
-    /// to a turn that is over, and the worker skips it instead of decoding it.
+    /// Bumped by `cancel` only: audio queued in an older epoch belongs to a
+    /// turn that was dropped, and the worker skips it instead of decoding it.
+    /// `begin` leaves it alone, since the audio and `finish` of a turn that
+    /// ended normally may still be queued when the next turn begins.
     epoch: Arc<AtomicU64>,
     pub outputs: mpsc::UnboundedReceiver<Output>,
 }
@@ -114,9 +116,9 @@ impl SttWorker {
         }
     }
 
-    /// A new turn starts; whatever was in progress is dropped.
+    /// A new turn starts. Commands run in order, so a previous turn's queued
+    /// audio and `finish` still complete first; only `cancel` drops audio.
     pub fn begin(&self, turn: u32) {
-        self.epoch.fetch_add(1, Ordering::AcqRel);
         let _ = self.commands.send(Command::Begin(turn));
     }
 
@@ -219,6 +221,64 @@ mod tests {
             *seen.lock().unwrap() <= 16_000 * 2,
             "decoded {}",
             *seen.lock().unwrap()
+        );
+    }
+
+    /// Counts the samples it was given; its final is that count.
+    struct Counting {
+        pause: Duration,
+        n: usize,
+    }
+    impl SpeechToText for Counting {
+        fn push(&mut self, samples: &[f32]) -> anyhow::Result<Option<String>> {
+            std::thread::sleep(self.pause);
+            self.n += samples.len();
+            Ok(None)
+        }
+        fn finish(&mut self) -> anyhow::Result<String> {
+            Ok(format!("{}", self.n))
+        }
+        fn reset(&mut self) {
+            self.n = 0;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_begun_after_another_finished_does_not_drop_its_queued_audio() {
+        let mut worker = SttWorker::spawn(Box::new(Counting {
+            pause: Duration::from_millis(50),
+            n: 0,
+        }));
+        worker.begin(1);
+        for _ in 0..4 {
+            assert!(worker.audio(vec![0.0; 1_000]));
+        }
+        worker.finish();
+        // The model still lags: the next utterance begins before turn 1 ran.
+        worker.begin(2);
+        assert!(worker.audio(vec![0.0; 500]));
+        worker.finish();
+        let first = tokio::time::timeout(Duration::from_secs(5), worker.outputs.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first,
+            Output::Final {
+                turn: 1,
+                text: "4000".into()
+            }
+        );
+        let second = tokio::time::timeout(Duration::from_secs(5), worker.outputs.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            second,
+            Output::Final {
+                turn: 2,
+                text: "500".into()
+            }
         );
     }
 

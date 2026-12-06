@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createVoiceController } from "../src/controller";
+import { AGENT_LEFT_GRACE_MS, createVoiceController } from "../src/controller";
 import { VoiceSessionError, type VoiceSessionOptions } from "../src/types";
 import { credentials, FakeClient, tick } from "./fake";
 
@@ -333,7 +333,7 @@ describe("review fixes", () => {
     const { client, controller, calls } = setup();
     await controller.start();
     client.last.agentLeft();
-    await tick(5);
+    await tick(AGENT_LEFT_GRACE_MS + 50);
     const snapshot = controller.getSnapshot();
     expect(snapshot.state).toBe("ended");
     expect(snapshot.endReason).toBe("agent-left");
@@ -350,6 +350,34 @@ describe("review fixes", () => {
     first.drop(new Error("network blip"));
     expect(controller.getSnapshot().state).toBe("connecting");
     await tick(30);
+    expect(controller.getSnapshot().endReason).toBeUndefined();
+    expect(calls()).toBe(2);
+    expect(controller.getSnapshot().state).toBe("listening");
+    controller.end();
+  });
+
+  test("a clean close inside the agent-left window keeps endReason agent-left", async () => {
+    const { client, controller, calls } = setup();
+    await controller.start();
+    const first = client.last;
+    first.agentLeft();
+    first.drop(null);
+    await tick(AGENT_LEFT_GRACE_MS + 50);
+    const snapshot = controller.getSnapshot();
+    expect(snapshot.state).toBe("ended");
+    expect(snapshot.endReason).toBe("agent-left");
+    expect(calls()).toBe(1);
+  });
+
+  test("a link error a few milliseconds after agent-left still reconnects", async () => {
+    const { client, controller, calls } = setup();
+    await controller.start();
+    const first = client.last;
+    first.agentLeft();
+    await tick(20);
+    expect(controller.getSnapshot().state).not.toBe("ended");
+    first.drop(new Error("network drop"));
+    await tick(AGENT_LEFT_GRACE_MS + 300);
     expect(controller.getSnapshot().endReason).toBeUndefined();
     expect(calls()).toBe(2);
     expect(controller.getSnapshot().state).toBe("listening");
