@@ -1,0 +1,177 @@
+//! The set of running sessions and the cap on them.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::Notify;
+
+use crate::request::StartRequest;
+use crate::session::Clock;
+use crate::session::{EndReason, Link, Options, run};
+use crate::vad::Vad;
+
+/// Opens the link to a room. A port, so the manager's specs need no relay.
+pub trait Connector: Send + Sync + 'static {
+    fn connect(
+        &self,
+        request: StartRequest,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Link>> + Send>>;
+}
+
+/// Builds the voice activity detector of a new session.
+pub trait VadFactory: Send + Sync + 'static {
+    fn make(&self) -> anyhow::Result<Box<dyn Vad>>;
+}
+
+/// Why a session could not start.
+#[derive(Debug)]
+pub enum StartError {
+    /// The cap on concurrent sessions is reached.
+    Busy,
+    /// The room is not reachable or the token was refused.
+    Connect(String),
+    /// The detector could not be built.
+    Vad(String),
+}
+
+struct Entry {
+    stop: Arc<Notify>,
+}
+
+/// Runs sessions up to `max` at a time.
+pub struct Manager {
+    max: usize,
+    connector: Arc<dyn Connector>,
+    vads: Arc<dyn VadFactory>,
+    clock: Arc<dyn Clock>,
+    options: Options,
+    next: Mutex<u64>,
+    live: Arc<Mutex<HashMap<String, Entry>>>,
+    ended: Arc<Mutex<Vec<(String, EndReason)>>>,
+}
+
+impl Manager {
+    pub fn new(
+        max: usize,
+        connector: Arc<dyn Connector>,
+        vads: Arc<dyn VadFactory>,
+        clock: Arc<dyn Clock>,
+        options: Options,
+    ) -> Self {
+        Self {
+            max,
+            connector,
+            vads,
+            clock,
+            options,
+            next: Mutex::new(0),
+            live: Arc::default(),
+            ended: Arc::default(),
+        }
+    }
+
+    pub fn active(&self) -> usize {
+        self.live.lock().expect("sessions lock").len()
+    }
+
+    /// Why each finished session ended (by id), oldest first.
+    pub fn ended(&self) -> Vec<(String, EndReason)> {
+        self.ended.lock().expect("ended lock").clone()
+    }
+
+    /// Joins the room and returns the session's id. A slot is reserved before
+    /// dialling, so concurrent requests cannot overshoot the cap.
+    pub async fn start(&self, request: StartRequest) -> Result<String, StartError> {
+        let id = {
+            let mut live = self.live.lock().expect("sessions lock");
+            if live.len() >= self.max {
+                return Err(StartError::Busy);
+            }
+            let mut next = self.next.lock().expect("id lock");
+            *next += 1;
+            let id = format!("s-{}", *next);
+            live.insert(
+                id.clone(),
+                Entry {
+                    stop: Arc::new(Notify::new()),
+                },
+            );
+            id
+        };
+        let release = |why: StartError| {
+            self.live.lock().expect("sessions lock").remove(&id);
+            why
+        };
+        let vad = self
+            .vads
+            .make()
+            .map_err(|e| release(StartError::Vad(e.to_string())))?;
+        let link = self
+            .connector
+            .connect(request)
+            .await
+            .map_err(|e| release(StartError::Connect(e.to_string())))?;
+        let stop = self
+            .live
+            .lock()
+            .expect("sessions lock")
+            .get(&id)
+            .map(|e| e.stop.clone())
+            .expect("reserved");
+        let live = self.live.clone();
+        let ended = self.ended.clone();
+        let clock = self.clock.clone();
+        let options = self.options;
+        let task_id = id.clone();
+        tokio::spawn(async move {
+            let reason = run(link, vad, clock, options, stop).await;
+            live.lock().expect("sessions lock").remove(&task_id);
+            ended.lock().expect("ended lock").push((task_id, reason));
+        });
+        Ok(id)
+    }
+
+    /// Ends a session. False when there is no such session.
+    pub fn stop(&self, id: &str) -> bool {
+        match self.live.lock().expect("sessions lock").get(id) {
+            Some(entry) => {
+                // `notify_one` keeps the permit, so a stop sent before the
+                // session first waits is not lost.
+                entry.stop.notify_one();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Ends every session (shutdown).
+    pub fn stop_all(&self) {
+        for entry in self.live.lock().expect("sessions lock").values() {
+            entry.stop.notify_one();
+        }
+    }
+}
+
+/// The loudness gate for every session (no model file needed).
+pub struct RmsFactory;
+
+impl VadFactory for RmsFactory {
+    fn make(&self) -> anyhow::Result<Box<dyn Vad>> {
+        Ok(Box::new(crate::vad::RmsVad::default()))
+    }
+}
+
+/// A Silero model per session, loaded from `path`.
+#[cfg(feature = "silero")]
+pub struct SileroFactory {
+    pub path: std::path::PathBuf,
+}
+
+#[cfg(feature = "silero")]
+impl VadFactory for SileroFactory {
+    fn make(&self) -> anyhow::Result<Box<dyn Vad>> {
+        Ok(Box::new(crate::vad::SileroVad::load(&self.path)?))
+    }
+}

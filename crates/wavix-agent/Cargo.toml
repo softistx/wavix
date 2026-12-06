@@ -1,0 +1,41 @@
+[package]
+name = "wavix-agent"
+version = "0.0.0"
+description = "The Wavix voice agent: joins a room and listens (VAD, end of turn, events)"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+default = ["silero"]
+# The Silero VAD adapter, over ONNX Runtime (downloaded at build time).
+silero = ["dep:ort"]
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+bytes.workspace = true
+moq-net.workspace = true
+moq-tokio = { workspace = true, features = ["noq", "websocket", "aws-lc-rs"] }
+opus-pure = "0.2"
+ort = { version = "2.0.0-rc.15", optional = true }
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+url.workspace = true
+wavix-proto = { path = "../wavix-proto" }
+
+[dev-dependencies]
+aws-lc-rs.workspace = true
+moq-relay.workspace = true
+rcgen = "0.14"
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+wavix-proto = { path = "../wavix-proto", features = ["test-support"] }
+wavix-relay = { path = "../wavix-relay" }
+
+[lints]
+workspace = true

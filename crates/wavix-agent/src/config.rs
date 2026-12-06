@@ -1,0 +1,177 @@
+//! Command line and environment of the agent binary.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:7451";
+pub const DEFAULT_MAX_SESSIONS: usize = 4;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Config {
+    pub listen: SocketAddr,
+    /// File holding the bearer secret of the control API.
+    pub secret_file: PathBuf,
+    pub max_sessions: usize,
+    /// Relay authorities (`host` or `host:port`) sessions may name.
+    pub allow_relay: Vec<String>,
+    /// Folder of the VAD model (`silero_vad.onnx`); none: the loudness gate.
+    pub models_dir: Option<PathBuf>,
+    pub insecure_tls: bool,
+    pub anonymous: bool,
+}
+
+const USAGE: &str = "usage: wavix-agent --secret-file <path> --allow-relay <host[:port]>... \
+[--listen <addr>] [--max-sessions <n>] [--models-dir <dir>] [--insecure-tls] [--anonymous]\n\
+environment: WAVIX_AGENT_SECRET_FILE, WAVIX_AGENT_LISTEN, WAVIX_AGENT_MAX_SESSIONS, \
+WAVIX_AGENT_ALLOW_RELAY (comma separated), WAVIX_AGENT_MODELS_DIR";
+
+/// Parses `args` (without the program name); flags win over `env`.
+pub fn parse(
+    args: impl Iterator<Item = String>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> anyhow::Result<Config> {
+    let mut listen = env("WAVIX_AGENT_LISTEN");
+    let mut secret = env("WAVIX_AGENT_SECRET_FILE");
+    let mut max = env("WAVIX_AGENT_MAX_SESSIONS");
+    let mut models = env("WAVIX_AGENT_MODELS_DIR");
+    let mut allow: Vec<String> = env("WAVIX_AGENT_ALLOW_RELAY")
+        .map(|v| {
+            v.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut insecure_tls = false;
+    let mut anonymous = false;
+    let mut args = args;
+    while let Some(arg) = args.next() {
+        let mut value = |name: &str| {
+            args.next()
+                .ok_or_else(|| anyhow::anyhow!("{name} needs a value\n{USAGE}"))
+        };
+        match arg.as_str() {
+            "--listen" => listen = Some(value("--listen")?),
+            "--secret-file" => secret = Some(value("--secret-file")?),
+            "--max-sessions" => max = Some(value("--max-sessions")?),
+            "--models-dir" => models = Some(value("--models-dir")?),
+            "--allow-relay" => allow.push(value("--allow-relay")?),
+            "--insecure-tls" => insecure_tls = true,
+            "--anonymous" => anonymous = true,
+            "--help" | "-h" => anyhow::bail!("{USAGE}"),
+            other => anyhow::bail!("unknown argument {other}\n{USAGE}"),
+        }
+    }
+    let secret_file = secret
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow::anyhow!("the control secret file is required\n{USAGE}"))?;
+    anyhow::ensure!(
+        !allow.is_empty(),
+        "name at least one allowed relay\n{USAGE}"
+    );
+    let max_sessions: usize = match max {
+        Some(m) => m
+            .parse()
+            .map_err(|_| anyhow::anyhow!("--max-sessions is a number"))?,
+        None => DEFAULT_MAX_SESSIONS,
+    };
+    anyhow::ensure!(max_sessions > 0, "--max-sessions must be at least 1");
+    Ok(Config {
+        listen: listen.as_deref().unwrap_or(DEFAULT_LISTEN).parse()?,
+        secret_file,
+        max_sessions,
+        allow_relay: allow,
+        models_dir: models.map(PathBuf::from),
+        insecure_tls,
+        anonymous,
+    })
+}
+
+/// Reads the bearer secret: one line, whitespace trimmed, not empty.
+pub fn read_secret(path: &std::path::Path) -> anyhow::Result<String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("reading the secret file {}: {e}", path.display()))?;
+    let secret = text.trim().to_string();
+    anyhow::ensure!(
+        secret.len() >= 16,
+        "the secret file {} holds under 16 characters",
+        path.display()
+    );
+    Ok(secret)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(args: &[&str], env: &[(&str, &str)]) -> anyhow::Result<Config> {
+        let env: Vec<(String, String)> = env
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        parse(args.iter().map(|s| s.to_string()), &|k| {
+            env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+        })
+    }
+
+    #[test]
+    fn flags_override_the_environment() {
+        let c = run(
+            &[
+                "--secret-file",
+                "/s",
+                "--allow-relay",
+                "a.test",
+                "--max-sessions",
+                "2",
+            ],
+            &[
+                ("WAVIX_AGENT_SECRET_FILE", "/env"),
+                ("WAVIX_AGENT_MAX_SESSIONS", "9"),
+                ("WAVIX_AGENT_ALLOW_RELAY", "b.test"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(c.secret_file, PathBuf::from("/s"));
+        assert_eq!(c.max_sessions, 2);
+        assert_eq!(c.allow_relay, vec!["b.test", "a.test"]);
+        assert_eq!(c.listen, DEFAULT_LISTEN.parse().unwrap());
+    }
+
+    #[test]
+    fn a_secret_file_and_a_relay_are_required() {
+        assert!(run(&["--allow-relay", "a.test"], &[]).is_err());
+        assert!(run(&["--secret-file", "/s"], &[]).is_err());
+        assert!(
+            run(
+                &["--secret-file", "/s", "--allow-relay", "a", "--bogus"],
+                &[]
+            )
+            .is_err()
+        );
+        assert!(
+            run(
+                &[
+                    "--secret-file",
+                    "/s",
+                    "--allow-relay",
+                    "a",
+                    "--max-sessions",
+                    "0"
+                ],
+                &[]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_short_secret_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret");
+        std::fs::write(&path, "short\n").unwrap();
+        assert!(read_secret(&path).is_err());
+        std::fs::write(&path, "0123456789abcdef0123\n").unwrap();
+        assert_eq!(read_secret(&path).unwrap(), "0123456789abcdef0123");
+    }
+}

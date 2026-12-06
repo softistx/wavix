@@ -106,6 +106,8 @@ Tracks of each participant (broadcast):
 | `events`  | JSON lines (schema in `wavix-proto`)                         | agent (person: `ping`) |
 
 `events` types for v0: `state` (`listening` / `thinking` / `speaking`),
+`speech` (`start` / `end` of the user's speech, with its length in ms and
+whether it ended a turn),
 `transcript` (`partial` / `final` user text), `reply` (text being spoken, by
 sentence), `interrupted` (`groupId`, `playedMs`), `latency` (per-stage
 milliseconds of the last turn), `error` (a code, never a provider's text),

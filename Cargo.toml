@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/wavix-proto", "crates/wavix-relay"]
+members = ["crates/wavix-proto", "crates/wavix-relay", "crates/wavix-agent"]
 
 [workspace.package]
 edition = "2024"
@@ -16,6 +16,8 @@ base64 = "0.23"
 moq-auth = "0.2.4"
 moq-net = "0.3.24"
 moq-tokio = { version = "0.19.38", default-features = false }
+bytes = "1"
+url = "2"
 moq-relay = { version = "0.17.19", default-features = false, features = ["noq", "websocket"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
 serde = { version = "1", features = ["derive"] }
