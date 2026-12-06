@@ -1,6 +1,16 @@
 import * as Moq from "@moq/net";
 import { LocalBroadcast } from "./local";
+import {
+  type FallbackReason,
+  planRace,
+  RaceMemory,
+  type TransportInfo,
+  type TransportName,
+  type TransportTokens,
+} from "./race";
 import { RemoteBroadcast } from "./remote";
+
+const memory = new RaceMemory();
 
 export interface ConnectOptions {
   /** The relay's https URL. */
@@ -8,11 +18,18 @@ export interface ConnectOptions {
   /** Hex SHA-256 of a self-signed relay certificate (dev mode only). */
   certificateFingerprint?: string;
   /**
-   * A token minted by `@softistx/wavix-server`. The relay checks it once, at
-   * session setup; it is sent as the `jwt` query parameter of `url`, whose
-   * path must be the token's `wavix/<app>/<room>`.
+   * What `@softistx/wavix-server` minted. The relay checks it once, at session
+   * setup and admits each `jti` once; it is sent as the `jwt` query parameter
+   * of `url`, whose path must be the token's `wavix/<app>/<room>`.
+   *
+   * Pass the pair from `mintForTransports` so the WebTransport and the
+   * WebSocket of the race each carry their own `jti`. A single string feeds
+   * one transport only (the WebSocket fallback is then off, unless the browser
+   * has no WebTransport).
    */
-  token?: string;
+  token?: string | TransportTokens;
+  /** Called once with the transport that won the race and how long it took. */
+  onTransport?: (info: TransportInfo) => void;
 }
 
 function hexToBytes(hex: string): Uint8Array<ArrayBuffer> {
@@ -27,12 +44,15 @@ export class Session {
   readonly #publishOrigin: Moq.Origin.Producer;
   readonly #consumeOrigin: Moq.Origin.Producer;
   readonly #connection: Moq.Connection.Established;
+  readonly info: TransportInfo;
 
   private constructor(
     connection: Moq.Connection.Established,
     publishOrigin: Moq.Origin.Producer,
     consumeOrigin: Moq.Origin.Producer,
+    info: TransportInfo,
   ) {
+    this.info = info;
     this.#connection = connection;
     this.#publishOrigin = publishOrigin;
     this.#consumeOrigin = consumeOrigin;
@@ -42,10 +62,21 @@ export class Session {
     const publishOrigin = new Moq.Origin.Producer();
     const consumeOrigin = new Moq.Origin.Producer();
     const fingerprint = options.certificateFingerprint;
-    const url = new URL(options.url);
-    if (options.token) url.searchParams.set("jwt", options.token);
+    const started = performance.now();
+    const base = new URL(options.url);
+    const plan = planRace({
+      url: base,
+      token: options.token,
+      webTransportSupported: typeof WebTransport !== "undefined",
+      memory,
+    });
     const connection = await Moq.Connection.connect({
-      url,
+      url: plan.url,
+      websocket: {
+        enabled: plan.websocket.enabled,
+        url: plan.websocket.url,
+        delay: Moq.Time.Milli(plan.websocket.delay),
+      },
       publish: publishOrigin.consume(),
       consume: consumeOrigin,
       ...(fingerprint
@@ -56,7 +87,20 @@ export class Session {
           }
         : {}),
     });
-    return new Session(connection, publishOrigin, consumeOrigin);
+    const transport: TransportName = connection.transport;
+    memory.remember(base, transport);
+    const info: TransportInfo = {
+      transport,
+      ...(transport === "websocket" ? { fallbackReason: plan.reasonIfWebsocket } : {}),
+      connectMs: Math.round(performance.now() - started),
+    };
+    options.onTransport?.(info);
+    return new Session(connection, publishOrigin, consumeOrigin, info);
+  }
+
+  /** Why the session is on the WebSocket; undefined on WebTransport. */
+  get fallbackReason(): FallbackReason | undefined {
+    return this.info.fallbackReason;
   }
 
   /** The transport in use (`webtransport` or `websocket`). */

@@ -11,7 +11,7 @@ const DEFAULT_BIND: &str = "127.0.0.1:4443";
 
 const USAGE: &str = "usage: wavix-relay --dev [--bind <addr:port>]\n       \
 wavix-relay --jwks <file> --audience <origin> (--tls-cert <pem> --tls-key <pem> | --tls-self-signed) \
-[--bind <addr:port>] [--ops-bind <addr:port>]";
+[--bind <addr:port>] [--web-bind <addr:port>] [--ops-bind <addr:port>]";
 
 /// Where the relay's certificate comes from.
 #[derive(Debug, PartialEq, Eq)]
@@ -31,6 +31,8 @@ pub enum Mode {
         jwks: PathBuf,
         audience: String,
         tls: Tls,
+        /// TCP address of the plain HTTP / WebSocket listener (default: `bind`).
+        web_bind: Option<SocketAddr>,
         ops_bind: Option<SocketAddr>,
     },
 }
@@ -42,6 +44,7 @@ pub fn parse_args(args: impl Iterator<Item = String>) -> anyhow::Result<Mode> {
     let (mut dev, mut self_signed) = (false, false);
     let (mut bind, mut jwks, mut audience, mut cert, mut key, mut ops) =
         (None, None, None, None, None, None);
+    let mut web: Option<SocketAddr> = None;
     while let Some(arg) = args.next() {
         let (name, inline) = match arg.split_once('=') {
             Some((n, v)) => (n.to_string(), Some(v.to_string())),
@@ -61,6 +64,7 @@ pub fn parse_args(args: impl Iterator<Item = String>) -> anyhow::Result<Mode> {
             "--audience" => audience = Some(value("--audience")?),
             "--tls-cert" => cert = Some(PathBuf::from(value("--tls-cert")?)),
             "--tls-key" => key = Some(PathBuf::from(value("--tls-key")?)),
+            "--web-bind" => web = Some(value("--web-bind")?.parse::<SocketAddr>()?),
             "--ops-bind" => ops = Some(value("--ops-bind")?.parse::<SocketAddr>()?),
             _ => anyhow::bail!("unknown argument {arg:?}\n{USAGE}"),
         }
@@ -73,6 +77,7 @@ pub fn parse_args(args: impl Iterator<Item = String>) -> anyhow::Result<Mode> {
                 && cert.is_none()
                 && key.is_none()
                 && !self_signed
+                && web.is_none()
                 && ops.is_none(),
             "--dev is anonymous and self-signed; it takes no other option than --bind"
         );
@@ -93,11 +98,14 @@ pub fn parse_args(args: impl Iterator<Item = String>) -> anyhow::Result<Mode> {
         jwks,
         audience,
         tls,
+        web_bind: web,
         ops_bind: ops,
     })
 }
 
-fn base_config(bind: SocketAddr, tls: &Tls) -> Config {
+/// `web_bind` is the TCP address of the HTTP listener that also serves the
+/// MoQ-over-WebSocket fallback (`web.ws`); it defaults to the QUIC address.
+fn base_config(bind: SocketAddr, web_bind: Option<SocketAddr>, tls: &Tls) -> Config {
     let mut config = Config::default();
     config.listen.bind = Some(Bind::Addr(bind));
     match tls {
@@ -107,21 +115,26 @@ fn base_config(bind: SocketAddr, tls: &Tls) -> Config {
             config.listen.tls.key = vec![key.clone()];
         }
     }
-    config.web.http.listen = Some(bind);
+    config.web.http.listen = Some(web_bind.unwrap_or(bind));
+    // The WebSocket fallback is on by the library's default; say it, so a
+    // library change cannot turn it off unnoticed (a test pins it).
+    config.web.ws = true;
     config
 }
 
 /// Self-signed `localhost` certificate, no authentication, QUIC on `bind` and
 /// the certificate fingerprint over HTTP on the same port (TCP).
 pub fn dev_config(bind: SocketAddr) -> Config {
-    let mut config = base_config(bind, &Tls::SelfSigned);
+    let mut config = base_config(bind, None, &Tls::SelfSigned);
     config.auth.public = vec![moq_auth::Pattern::all()];
     config
 }
 
 /// No public path: every session goes through the token admission hook.
-pub fn production_config(bind: SocketAddr, tls: &Tls) -> Config {
-    base_config(bind, tls)
+/// Behind a TLS-terminating proxy or tunnel (TCP), the proxy forwards
+/// `wss://` to the plain `web_bind` listener; QUIC stays on `bind` (UDP).
+pub fn production_config(bind: SocketAddr, web_bind: Option<SocketAddr>, tls: &Tls) -> Config {
+    base_config(bind, web_bind, tls)
 }
 
 #[cfg(test)]
@@ -236,6 +249,7 @@ mod tests {
         let bind: SocketAddr = "127.0.0.1:4443".parse().unwrap();
         let config = production_config(
             bind,
+            None,
             &Tls::Files {
                 cert: "c.pem".into(),
                 key: "k.pem".into(),
@@ -244,5 +258,37 @@ mod tests {
         assert!(config.auth.public.is_empty());
         assert_eq!(config.listen.tls.cert, vec![PathBuf::from("c.pem")]);
         assert!(config.listen.tls.generate.is_empty());
+    }
+
+    #[test]
+    fn the_websocket_fallback_is_served_on_the_web_listener() {
+        let bind: SocketAddr = "0.0.0.0:443".parse().unwrap();
+        let web: SocketAddr = "0.0.0.0:8080".parse().unwrap();
+        let tls = Tls::SelfSigned;
+        let shared = production_config(bind, None, &tls);
+        assert!(shared.web.ws);
+        assert_eq!(shared.web.http.listen, Some(bind));
+        let split = production_config(bind, Some(web), &tls);
+        assert!(split.web.ws);
+        assert_eq!(split.web.http.listen, Some(web));
+        assert_eq!(split.listen.bind, Some(Bind::Addr(bind)));
+        assert!(dev_config(bind).web.ws);
+    }
+
+    #[test]
+    fn web_bind_is_production_only() {
+        assert!(parse_args(args(&["--dev", "--web-bind", "127.0.0.1:1"])).is_err());
+        let list = [
+            "--jwks",
+            "k.json",
+            "--audience",
+            "https://r",
+            "--tls-self-signed",
+            "--web-bind=127.0.0.1:8080",
+        ];
+        assert!(matches!(
+            parse_args(args(&list)),
+            Ok(Mode::Production { web_bind: Some(w), .. }) if w.port() == 8080
+        ));
     }
 }

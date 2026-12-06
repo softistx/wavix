@@ -308,7 +308,11 @@ mod tests {
     }
 
     fn request(path: &str, token: Option<&str>) -> Request {
-        let mut r = Request::new("relay-1", moq_auth::Transport::Quic, path);
+        request_on(moq_auth::Transport::Quic, path, token)
+    }
+
+    fn request_on(transport: moq_auth::Transport, path: &str, token: Option<&str>) -> Request {
+        let mut r = Request::new("relay-1", transport, path);
         r.query = token.map(|t| format!("a=1&jwt={t}"));
         r
     }
@@ -372,6 +376,53 @@ mod tests {
         );
         assert_eq!(
             f.auth.decide(&request(ROOT, Some(&f.minted)), f.now + 1),
+            Err("replayed")
+        );
+    }
+
+    /// The race of issue #3: the client dials the WebSocket 1.5 s in, WebTransport
+    /// is admitted after that. With one token the late session would burn the
+    /// jti; with one token per transport both are admitted.
+    #[test]
+    fn a_webtransport_admitted_late_does_not_refuse_the_websocket_pair() {
+        use moq_auth::Transport::{Quic, WebSocket};
+        let f = fx();
+        let (wt, ws) = (
+            &f.by_name["pair: webtransport"],
+            &f.by_name["pair: websocket"],
+        );
+        let websocket = f
+            .auth
+            .decide(&request_on(WebSocket, ROOT, Some(ws)), f.now + 2)
+            .unwrap();
+        let webtransport = f
+            .auth
+            .decide(&request_on(Quic, ROOT, Some(wt)), f.now + 3)
+            .unwrap();
+        // The same grant on both transports.
+        assert_eq!(websocket.root, webtransport.root);
+        assert_eq!(
+            websocket.publish.matches("u-42"),
+            webtransport.publish.matches("u-42")
+        );
+        assert_eq!(
+            websocket.subscribe.matches("agent/audio"),
+            webtransport.subscribe.matches("agent/audio")
+        );
+    }
+
+    #[test]
+    fn one_token_dialed_on_both_transports_is_refused_the_second_time() {
+        use moq_auth::Transport::{Quic, WebSocket};
+        let f = fx();
+        assert!(
+            f.auth
+                .decide(&request_on(WebSocket, ROOT, Some(&f.minted)), f.now + 2)
+                .is_ok()
+        );
+        assert_eq!(
+            f.auth
+                .decide(&request_on(Quic, ROOT, Some(&f.minted)), f.now + 3),
             Err("replayed")
         );
     }

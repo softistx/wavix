@@ -15,3 +15,27 @@ const session = await Session.connect({ url: "https://127.0.0.1:4443" });
 const local = session.publish("wavix/app/room/u-1");
 await local.publishMic(await navigator.mediaDevices.getUserMedia({ audio: true }));
 ```
+
+## WebTransport and the WebSocket fallback
+
+`Session.connect` races WebTransport (UDP) against MoQ over a WebSocket (TCP)
+and keeps the first to connect. The WebSocket starts **1.5 s** after
+WebTransport (`WEBSOCKET_DELAY_MS`; the library's own default is 500 ms), and at
+once for a relay where it won before (remembered per origin and path). Pass the
+pair minted by `mintForTransports` so each transport has its own single-use token:
+
+```ts
+const tokens = await minter.mintForTransports({ sub, room, pubs, subs }); // on your API
+const session = await Session.connect({
+  url: "https://relay.example/wavix/my-app/room-1",
+  token: tokens, // { webtransport, websocket }
+  onTransport: ({ transport, fallbackReason, connectMs }) => {
+    if (fallbackReason) metrics.count("fallback_total", { reason: fallbackReason });
+  },
+});
+session.transport; // "webtransport" | "websocket"
+session.fallbackReason; // undefined | "unsupported" | "remembered" | "slow"
+```
+
+A single token string feeds one transport only, so the fallback is off for it
+(unless the browser has no WebTransport, where the WebSocket is the only path).

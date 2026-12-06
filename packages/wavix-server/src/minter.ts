@@ -35,8 +35,21 @@ export interface PublicJwk {
   app: string;
 }
 
+/**
+ * One token per transport, same grant, two `jti`s. The relay admits each `jti`
+ * once, so a client racing WebTransport and a WebSocket must never present one
+ * token to both: a WebTransport session admitted late would burn the token the
+ * WebSocket then needs.
+ */
+export interface TransportTokens {
+  webtransport: string;
+  websocket: string;
+}
+
 export interface Minter {
   mint(input: MintInput): Promise<string>;
+  /** Two tokens for the same grant, for a client that races its transports. */
+  mintForTransports(input: MintInput): Promise<TransportTokens>;
   /** The public key to mount in the relay's JWKS. */
   publicJwk(): PublicJwk;
   /** The ready-made JWKS document for this one key. */
@@ -66,31 +79,37 @@ export async function createMinter(options: MinterOptions): Promise<Minter> {
     app: options.app,
   };
 
+  async function mint(input: MintInput): Promise<string> {
+    const iat = clock();
+    const claims: Claims = {
+      iss: options.app,
+      sub: input.sub,
+      aud: options.audience,
+      iat,
+      exp: iat + ttl,
+      jti: crypto.randomUUID(),
+      room: input.room,
+      pubs: input.pubs,
+      subs: input.subs,
+      ...(input.lim ? { lim: input.lim } : {}),
+    };
+    const bad = checkShape(claims);
+    if (bad) throw new Error(`cannot mint a token: invalid ${bad}`);
+    const header = encode({ alg: "EdDSA", typ: TOKEN_TYPE, kid: options.kid });
+    const signingInput = `${header}.${encode(claims)}`;
+    const signature = await crypto.subtle.sign(
+      "Ed25519",
+      privateKey,
+      new TextEncoder().encode(signingInput),
+    );
+    return `${signingInput}.${Buffer.from(signature).toString("base64url")}`;
+  }
+
   return {
-    async mint(input) {
-      const iat = clock();
-      const claims: Claims = {
-        iss: options.app,
-        sub: input.sub,
-        aud: options.audience,
-        iat,
-        exp: iat + ttl,
-        jti: crypto.randomUUID(),
-        room: input.room,
-        pubs: input.pubs,
-        subs: input.subs,
-        ...(input.lim ? { lim: input.lim } : {}),
-      };
-      const bad = checkShape(claims);
-      if (bad) throw new Error(`cannot mint a token: invalid ${bad}`);
-      const header = encode({ alg: "EdDSA", typ: TOKEN_TYPE, kid: options.kid });
-      const signingInput = `${header}.${encode(claims)}`;
-      const signature = await crypto.subtle.sign(
-        "Ed25519",
-        privateKey,
-        new TextEncoder().encode(signingInput),
-      );
-      return `${signingInput}.${Buffer.from(signature).toString("base64url")}`;
+    mint,
+    async mintForTransports(input) {
+      const [webtransport, websocket] = await Promise.all([mint(input), mint(input)]);
+      return { webtransport, websocket };
     },
     publicJwk: () => ({ ...publicJwk }),
     jwks: () => ({ keys: [{ ...publicJwk }] }),

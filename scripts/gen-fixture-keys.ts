@@ -69,7 +69,9 @@ try {
     subs: ["agent/*"],
   });
 
-  const minted = await (await minterAt(NOW)).mint(input);
+  const minter = await minterAt(NOW);
+  const minted = await minter.mint(input);
+  const pair = await minter.mintForTransports(input);
   const [h, p, s] = minted.split(".") as [string, string, string];
   const forged = Buffer.from(
     Buffer.from(p, "base64url").toString().replace('"sub":"u-42"', '"sub":"u-43"'),
@@ -77,6 +79,8 @@ try {
 
   const cases: { name: string; token: string; expect: string }[] = [
     { name: "minted by wavix-server", token: minted, expect: "ok" },
+    { name: "pair: webtransport", token: pair.webtransport, expect: "ok" },
+    { name: "pair: websocket", token: pair.websocket, expect: "ok" },
     {
       name: "lifetime of exactly 60 s",
       token: await sign(key, header, claimsAt(NOW, 60)),

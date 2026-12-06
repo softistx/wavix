@@ -33,8 +33,24 @@ wavix-relay --jwks /etc/wavix/jwks.json --audience https://relay.example \
 | `--jwks <file>` | public keys (JWKS, `OKP`/`Ed25519`, one `kid` and `app` per key); required |
 | `--audience <origin>` | the `aud` every token must carry; required |
 | `--tls-cert`, `--tls-key` | the certificate, or `--tls-self-signed` for a local trial |
-| `--bind <addr:port>` | QUIC (UDP) and HTTP (TCP) address |
+| `--bind <addr:port>` | QUIC (UDP) and, unless `--web-bind` is given, HTTP / WebSocket (TCP) address |
+| `--web-bind <addr:port>` | TCP address of the plain HTTP listener that serves MoQ over WebSocket (the fallback) |
 | `--ops-bind <addr:port>` | optional operations listener; `/wavix/metrics` counts refusals |
+
+### WebSocket fallback
+
+The browser client races WebTransport (UDP) against MoQ over a WebSocket (TCP)
+and keeps the first to connect. The relay serves the WebSocket on its HTTP
+listener (`web.ws`, on by default and pinned by a test), and admits it with the
+same token check, on the `jwt` query parameter of the upgrade request. The
+listener speaks plain HTTP: a TLS-terminating proxy or tunnel on TCP 443
+forwards `wss://` to it. Give it its own address with `--web-bind` when the
+proxy and the relay do not share the QUIC address, for example
+`--bind 0.0.0.0:443 --web-bind 0.0.0.0:8080`.
+
+A `jti` is admitted once, so the client dials each transport with its own token
+(`mintForTransports` in `@softistx/wavix-server`): a WebTransport session
+admitted late cannot burn the token of a WebSocket that already won.
 
 Without `--dev`, a missing `--jwks` or `--audience` stops the relay. The JWKS
 file is checked every 2 s and reloaded when it changes; a file that no longer

@@ -15,6 +15,11 @@ its WebSocket path because WebKit bugs stall long sessions.
   WebTransport (instead of the library's 500 ms), and at once for a relay where
   it won before.
 - Safari uses the WebSocket path in v0, as the library decides.
+- Each transport of the race carries its own single-use token (same grant, two
+  `jti`s, `mintForTransports`), since the relay admits a `jti` once and a
+  WebTransport admitted after the client switched would burn a shared token.
+- The client reports which transport won (`Session.transport`, `onTransport`
+  with `fallbackReason`: `unsupported`, `remembered` or `slow`).
 - Every fallback is counted (`fallback_total{reason}`).
 - The WebSocket reaches the relay through the host's HTTPS reverse proxy; QUIC
   reaches it directly on UDP 443.

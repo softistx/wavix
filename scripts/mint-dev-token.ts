@@ -39,8 +39,16 @@ const prompt = createInterface({ input: process.stdin, output: process.stdout })
 await prompt.question("3. Press Enter to mint the tokens (valid 60 s, single use) ");
 prompt.close();
 
-const tokenA = await minter.mint({ sub: "u-a", room, pubs: ["u-a"], subs: ["u-b"] });
-const tokenB = await minter.mint({ sub: "u-b", room, pubs: ["u-b"], subs: ["u-a"] });
-const query = new URLSearchParams({ app, room, tokenA, tokenB });
+// One token per transport: the page races WebTransport against a WebSocket.
+const a = await minter.mintForTransports({ sub: "u-a", room, pubs: ["u-a"], subs: ["u-b"] });
+const b = await minter.mintForTransports({ sub: "u-b", room, pubs: ["u-b"], subs: ["u-a"] });
+const query = new URLSearchParams({
+  app,
+  room,
+  tokenA: a.webtransport,
+  tokenAws: a.websocket,
+  tokenB: b.webtransport,
+  tokenBws: b.websocket,
+});
 console.log(`\nOpen: ${page}/?${query}\n`);
 console.log(`(key and JWKS are in ${dir}; delete it when done)`);

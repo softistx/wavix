@@ -101,3 +101,22 @@ describe("createMinter", () => {
     ).rejects.toBeInstanceOf(TokenError);
   });
 });
+
+describe("mintForTransports", () => {
+  test("two tokens with the same grant and two jtis", async () => {
+    const minter = await createMinter({ ...options(), now: () => 1000 });
+    const tokens = await minter.mintForTransports(input);
+    const check = (token: string) =>
+      verifyToken(token, { jwks: minter.jwks(), audience: "https://relay.example", now: 1000 });
+    const [wt, ws] = await Promise.all([check(tokens.webtransport), check(tokens.websocket)]);
+    expect(wt.jti).not.toBe(ws.jti);
+    const { jti: _a, ...grantWt } = wt;
+    const { jti: _b, ...grantWs } = ws;
+    expect(grantWt).toEqual(grantWs);
+  });
+
+  test("refuses the same bad grants as mint", async () => {
+    const minter = await createMinter(options());
+    await expect(minter.mintForTransports({ ...input, room: "a/../b" })).rejects.toThrow("room");
+  });
+});
