@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Wavix echo</title>
+    <style>
+      body { font: 16px/1.5 system-ui, sans-serif; margin: 2rem auto; max-width: 36rem; padding: 0 1rem; }
+      label, button { display: block; margin: 0.5rem 0; }
+      input { width: 100%; padding: 0.4rem; box-sizing: border-box; }
+      button { padding: 0.5rem 1rem; }
+      dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.25rem 1rem; }
+      dd { margin: 0; font-variant-numeric: tabular-nums; }
+    </style>
+  </head>
+  <body>
+    <h1>Wavix echo</h1>
+    <p>Use headphones: the page plays back what your microphone hears.</p>
+    <label>Relay URL <input id="url" value="https://127.0.0.1:4443" /></label>
+    <button id="start" type="button">Start</button>
+    <button id="ping" type="button" disabled>Measure ping (20 probes)</button>
+    <dl>
+      <dt>Status</dt><dd id="status">idle</dd>
+      <dt>Transport</dt><dd id="transport">-</dd>
+      <dt>Ping round trip (median)</dt><dd id="rtt">-</dd>
+      <dt>Echo delay (median)</dt><dd id="delay">-</dd>
+    </dl>
+    <script type="module" src="./src/main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,14 @@
+{
+  "name": "@softistx/wavix-echo",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Echo page: mic to relay and back, with the round trip measured",
+  "scripts": {
+    "dev": "bun ./index.html",
+    "build": "bun build index.html --outdir dist --target browser"
+  },
+  "dependencies": {
+    "@softistx/wavix-client": "workspace:*"
+  }
+}
