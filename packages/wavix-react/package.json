@@ -27,7 +27,7 @@
     "test": "bun test"
   },
   "dependencies": {
-    "@softistx/wavix-client": "workspace:*"
+    "@softistx/wavix-client": "workspace:^"
   },
   "peerDependencies": {
     "react": "^19.0.0"

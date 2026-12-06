@@ -54,7 +54,7 @@ audio only after a user gesture.
 
 ```ts
 const voice = useVoiceSession({
-  getSession,                       // required: () => Promise<VoiceCredentials>
+  getSession,                       // required: ({ reconnect, previous }) => Promise<VoiceCredentials>
   reconnect: { attempts: 2, delayMs: 500 }, // default; `false` turns it off
   autoStart: false,                 // start on mount (needs a prior gesture)
   onError: (error) => console.warn(error.code), // or your reporting
@@ -74,7 +74,16 @@ const voice = useVoiceSession({
 | `certificateFingerprint` | hex SHA-256 of a self-signed certificate (dev only) |
 
 It is called for **every** connection attempt, reconnects included, because a
-token is single use and lives 60 seconds. The microphone is acquired first and
+token is single use and lives 60 seconds. It receives `{ reconnect, previous }`:
+`reconnect` is `true` for an automatic retry and `previous` holds the credentials
+of the attempt that dropped (`undefined` on the first). Make your API idempotent
+per conversation: a retry mints a fresh token for the same room, it never starts
+a second agent. A `VoiceSessionProvider` serves one `useVoiceSession`; a second
+registration throws, so give each session its own provider.
+
+When the agent's broadcast ends (it left or crashed) the session ends with
+`state: "ended"` and `endReason: "agent-left"`; `onAgentLeft` is not retried.
+An `onEvent` that throws is logged and never stops the session. The microphone is acquired first and
 `getSession` runs after it, so a permission prompt never eats the token's life.
 
 The returned object:
@@ -147,5 +156,5 @@ See also [`@softistx/wavix-client`](../wavix-client/README.md) (the browser
 session the hooks drive) and [`@softistx/wavix-server`](../wavix-server/README.md)
 (minting tokens on your API).
 
-`@softistx/wavix-client` has `zod` and `@zod/mini` as peer dependencies; install
-them beside it.
+`@softistx/wavix-client` has `zod` as a peer dependency (its transport imports
+`zod/mini`); install it beside it.

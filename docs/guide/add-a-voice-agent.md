@@ -32,10 +32,32 @@ const minter = await createMinter({
 const agentUrl = "http://agent.internal:7451";
 const agentSecret = (await Bun.file("/run/secrets/wavix-agent").text()).trim();
 
+// One agent per conversation: the browser calls this again when it reconnects
+// (`reconnect: true`), and that must not start a second agent.
+const agents = new Map<string, string>();
+
 export async function startVoice(user: { id: string; language: "en" | "fr" }, conversation: string) {
   const room = `conversation-${conversation}`;
   const grant = { sub: `u-${user.id}`, room, pubs: [`u-${user.id}`], subs: ["agent"] };
+  let agentSessionId = agents.get(room);
+  if (agentSessionId === undefined) {
+    agentSessionId = await startAgent(user, room);
+    agents.set(room, agentSessionId);
+  }
 
+  // One token per transport: the browser races WebTransport and WebSocket.
+  const token = await minter.mintForTransports(grant);
+  return {
+    agentSessionId,
+    credentials: {
+      url: `https://relay.example.com/wavix/my-app/${room}`,
+      token,
+      user: `u-${user.id}`,
+    },
+  };
+}
+
+async function startAgent(user: { id: string; language: "en" | "fr" }, room: string) {
   // The agent joins as itself: it publishes the broadcast `agent` and subscribes to the user.
   const agentToken = await minter.mint({
     sub: "agent",
@@ -57,17 +79,7 @@ export async function startVoice(user: { id: string; language: "en" | "fr" }, co
   });
   if (!answer.ok) throw new Error(`the agent refused: ${answer.status} ${await answer.text()}`);
   const { id } = (await answer.json()) as { id: string };
-
-  // One token per transport: the browser races WebTransport and WebSocket.
-  const token = await minter.mintForTransports(grant);
-  return {
-    agentSessionId: id,
-    credentials: {
-      url: `https://relay.example.com/wavix/my-app/${room}`,
-      token,
-      user: `u-${user.id}`,
-    },
-  };
+  return id;
 }
 ```
 
@@ -173,11 +185,23 @@ Notes:
 ## 3. The React hook (your UI)
 
 ```tsx
-import { useAudioLevel, useVoiceSession, VoiceSessionProvider } from "@softistx/wavix-react";
+import {
+  type SessionRequest,
+  useAudioLevel,
+  useVoiceSession,
+  VoiceSessionProvider,
+} from "@softistx/wavix-react";
 
 // `conversationId` is yours: the route that calls `startVoice` on your API.
-async function getSession() {
-  const response = await fetch(`/api/conversations/${conversationId}/voice`, { method: "POST" });
+// Called for the first connection (`reconnect: false`) and again for each
+// automatic retry (`reconnect: true`, with the `previous` credentials). Your API
+// must be idempotent per conversation: a retry gets a fresh token for the same
+// room, never a second agent.
+async function getSession({ reconnect }: SessionRequest) {
+  const response = await fetch(`/api/conversations/${conversationId}/voice`, {
+    method: "POST",
+    headers: { "x-voice-reconnect": String(reconnect) },
+  });
   if (!response.ok) throw new Error(`start refused: ${response.status}`);
   return response.json(); // the `credentials` of step 1
 }
@@ -208,7 +232,7 @@ export const Screen = () => (
 );
 ```
 
-`start()` must run from a click. The hook ends the session and frees the
+`start()` must run from a click (both audio contexts are created and resumed inside it). One `VoiceSessionProvider` serves one `useVoiceSession`; give a second session its own provider. The hook ends the session and frees the
 microphone when the component unmounts, retries a dropped connection twice with
 a new token each time, and exposes `error.code` when it gives up. Its full
 reference is in [the package README](../../packages/wavix-react/README.md), and

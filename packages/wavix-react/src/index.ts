@@ -5,9 +5,11 @@ export { VoiceSessionProvider, type VoiceSessionProviderProps } from "./provider
 export {
   type LevelSource,
   type ReconnectOptions,
+  type SessionRequest,
   type VoiceClient,
   type VoiceConnection,
   type VoiceCredentials,
+  type VoiceEndReason,
   type VoiceError,
   type VoiceErrorCode,
   type VoiceHandlers,

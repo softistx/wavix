@@ -49,10 +49,13 @@ Bun.serve({
     },
     "/api/stop/:id": {
       POST: async (request) => {
-        const answer = await fetch(`${agentUrl}/sessions/${request.params.id}`, {
-          method: "DELETE",
-          headers: authorization,
-        });
+        const answer = await fetch(
+          `${agentUrl}/sessions/${encodeURIComponent(request.params.id)}`,
+          {
+            method: "DELETE",
+            headers: authorization,
+          },
+        );
         return new Response(null, { status: answer.ok ? 204 : answer.status });
       },
     },

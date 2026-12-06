@@ -28,10 +28,15 @@ const INITIAL: VoiceSnapshot = {
   latency: undefined,
   error: undefined,
   agentError: undefined,
+  endReason: undefined,
 };
 
 /** Codes a retry cannot fix. */
-const FINAL: ReadonlySet<VoiceErrorCode> = new Set(["mic-denied", "mic-unavailable"]);
+const FINAL: ReadonlySet<VoiceErrorCode> = new Set([
+  "mic-denied",
+  "mic-unavailable",
+  "unsupported-browser",
+]);
 
 export interface VoiceController {
   getSnapshot(): VoiceSnapshot;
@@ -87,6 +92,8 @@ export function createVoiceController(
   let conversation = new Conversation();
   let agentState: "listening" | "thinking" | "speaking" = "listening";
   let muted = false;
+  /** The credentials of the latest `getSession` of this `start()`, handed to the next call. */
+  let previous: VoiceCredentials | undefined;
 
   const set = (patch: Partial<VoiceSnapshot>) => {
     snapshot = { ...snapshot, ...patch };
@@ -137,15 +144,22 @@ export function createVoiceController(
         }
     }
     if (Object.keys(patch).length > 0) set(patch);
-    options.onEvent?.(event);
+    try {
+      options.onEvent?.(event);
+    } catch (error) {
+      // The app's listener must not break the session's own handling.
+      console.error("wavix: onEvent threw", error);
+    }
   }
 
   /** One connection attempt; resolves once connected, or throws the failure. */
-  async function open(signal: AbortSignal): Promise<void> {
+  async function open(signal: AbortSignal, reconnect: boolean): Promise<void> {
     const client = options.client ?? defaultClient();
     const getCredentials = async (): Promise<VoiceCredentials> => {
       try {
-        return await options.getSession();
+        const next = await options.getSession({ reconnect, previous });
+        previous = next;
+        return next;
       } catch (cause) {
         throw new VoiceSessionError(
           "get-session-failed",
@@ -167,6 +181,11 @@ export function createVoiceController(
         if (connection) void dropped(reason, signal);
         else early = { reason };
       },
+      onAgentLeft: () => {
+        if (signal.aborted) return;
+        if (connection) agentLeft();
+        else early = { reason: null };
+      },
     });
     if (signal.aborted) {
       next.close();
@@ -183,6 +202,13 @@ export function createVoiceController(
     connection = next;
     next.setMuted(muted);
     set({ state: agentState, transport: next.transport, error: undefined });
+  }
+
+  /** The agent's broadcast ended: the session is over, the microphone is released. */
+  function agentLeft(): void {
+    agentState = "listening";
+    teardown();
+    set({ state: "ended", endReason: "agent-left", userSpeaking: false });
   }
 
   async function dropped(reason: Error | null, signal: AbortSignal): Promise<void> {
@@ -202,7 +228,7 @@ export function createVoiceController(
     );
   }
 
-  /** Reconnects with a fresh `getSession`, or fails once the attempts run out. */
+  /** Reconnects with a new `getSession({ reconnect: true, previous })`, or fails once the attempts run out. */
   async function retry(cause: VoiceError, signal: AbortSignal): Promise<void> {
     const policy: ReconnectOptions =
       options.reconnect === false ? { attempts: 0 } : (options.reconnect ?? {});
@@ -215,7 +241,7 @@ export function createVoiceController(
       await sleep(delayMs * attempt, signal);
       if (signal.aborted) return;
       try {
-        await open(signal);
+        await open(signal, true);
         return;
       } catch (error) {
         if (signal.aborted) return;
@@ -245,9 +271,10 @@ export function createVoiceController(
       const controller = new AbortController();
       run = controller;
       snapshot = { ...INITIAL, muted };
+      previous = undefined;
       set({ state: "connecting" });
       try {
-        await open(controller.signal);
+        await open(controller.signal, false);
       } catch (error) {
         if (controller.signal.aborted) return;
         fail(toError(error, "connect-failed"));

@@ -1,4 +1,4 @@
-import { chmod, stat } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
 
 const KEY_BYTES = 32;
 
@@ -32,7 +32,7 @@ export async function loadKeyFile(path: string): Promise<LoadedKey> {
   }
   let jwk: Partial<PrivateJwk>;
   try {
-    jwk = JSON.parse(await Bun.file(path).text());
+    jwk = JSON.parse(await readFile(path, "utf8"));
   } catch {
     throw new Error(`wavix key file ${path} is not JSON`);
   }
@@ -68,11 +68,14 @@ export async function loadKeyFile(path: string): Promise<LoadedKey> {
   return { privateKey, x };
 }
 
-/** Writes a new key file (mode 0600) and returns its public half. For setup scripts and tests. */
+/** Writes a new key file (mode 0600, never over an existing file) and returns its public half. For setup scripts and tests. */
 export async function generateKeyFile(path: string): Promise<{ x: string }> {
   const pair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
   const jwk = (await crypto.subtle.exportKey("jwk", pair.privateKey)) as JsonWebKey;
-  await Bun.write(path, JSON.stringify({ kty: "OKP", crv: "Ed25519", d: jwk.d, x: jwk.x }));
-  await chmod(path, 0o600);
+  // "wx" refuses to overwrite an existing key; the mode is set at creation, never widened.
+  await writeFile(path, JSON.stringify({ kty: "OKP", crv: "Ed25519", d: jwk.d, x: jwk.x }), {
+    mode: 0o600,
+    flag: "wx",
+  });
   return { x: jwk.x as string };
 }

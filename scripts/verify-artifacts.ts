@@ -85,6 +85,9 @@ async function main(): Promise<void> {
           if (BAD_SPEC.test(spec)) {
             fail(`${manifest.name}: ${field}.${dep} is "${spec}" in the tarball`);
           }
+          if (field === "dependencies" && dep.startsWith("@softistx/") && !spec.startsWith("^")) {
+            fail(`${manifest.name}: dependencies.${dep} is "${spec}", expected a "^" range`);
+          }
         }
       }
       for (const f of manifest.files ?? []) {

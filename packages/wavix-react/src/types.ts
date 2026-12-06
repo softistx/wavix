@@ -45,8 +45,10 @@ export type VoiceErrorCode =
   | "get-session-failed"
   /** The user refused the microphone. */
   | "mic-denied"
-  /** No microphone, or the browser cannot capture or encode it. */
+  /** No microphone, or it could not be opened or fed. */
   | "mic-unavailable"
+  /** The browser lacks WebCodecs audio or Web Audio (see the browser matrix in the docs). Not retried. */
+  | "unsupported-browser"
   /** The relay refused or could not be reached. */
   | "connect-failed"
   /** The agent did not announce its broadcast in time. */
@@ -76,6 +78,11 @@ export interface VoiceTurn {
   interrupted: boolean;
 }
 
+/** Why a session reached `ended` on its own (a session the user ended has no reason). */
+export type VoiceEndReason =
+  /** The agent's broadcast went away: it left the room or its session timed out. */
+  "agent-left";
+
 /** Everything a UI shows, as one immutable snapshot. */
 export interface VoiceSnapshot {
   state: VoiceState;
@@ -97,6 +104,8 @@ export interface VoiceSnapshot {
   error: VoiceError | undefined;
   /** The code of the agent's latest `error` event (a turn failed; the session goes on). */
   agentError: string | undefined;
+  /** Set when `state` is `ended` and the user did not end it. */
+  endReason: VoiceEndReason | undefined;
 }
 
 /** What `VoiceClient.connect` calls back. */
@@ -106,6 +115,8 @@ export interface VoiceHandlers {
   onEvent(event: WavixEvent): void;
   /** The connection ended without `close()`: `null` is a clean close, an `Error` a failure. */
   onClosed(reason: Error | null): void;
+  /** The agent's broadcast went away while the link to the relay is still up. */
+  onAgentLeft(): void;
 }
 
 /** A live connection, as the controller drives it. */
@@ -141,12 +152,26 @@ export interface ReconnectOptions {
   delayMs?: number;
 }
 
+/** What `getSession` is told about the attempt it serves. */
+export interface SessionRequest {
+  /** False for the first attempt of a `start()`, true for each automatic reconnect. */
+  reconnect: boolean;
+  /**
+   * The credentials the previous attempt of this `start()` used, so the app
+   * can keep the room and the agent and mint only a new user token. Undefined
+   * on the first attempt.
+   */
+  previous: VoiceCredentials | undefined;
+}
+
 export interface VoiceSessionOptions {
   /**
    * Asks your API for a session. Called for every connection attempt,
    * reconnects included, because a token is single use and lives 60 seconds.
+   * On the first attempt start the conversation and the agent; on a reconnect
+   * (`reconnect: true`) reuse them and mint a fresh user token only.
    */
-  getSession: () => Promise<VoiceCredentials>;
+  getSession: (request: SessionRequest) => Promise<VoiceCredentials>;
   /** Defaults to the provider's client, else `createBrowserClient()`. */
   client?: VoiceClient;
   /** Start on mount instead of waiting for `start()`. Needs a prior user gesture for audio. */

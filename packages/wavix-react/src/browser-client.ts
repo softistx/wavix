@@ -1,13 +1,20 @@
 import {
+  assertBrowserSupport,
+  type ConnectOptions,
+  type MicPublisher,
   type PlayoutStats,
   type ReceivedFrame,
+  type RemoteAudio,
+  type RemoteBroadcast,
+  SAMPLE_RATE,
   Session,
-  type WavixEvent,
+  UnsupportedBrowserError,
 } from "@softistx/wavix-client";
 import {
   type VoiceClient,
   type VoiceConnection,
   type VoiceCredentials,
+  type VoiceHandlers,
   VoiceSessionError,
 } from "./types";
 
@@ -50,40 +57,115 @@ async function microphone(constraints: MediaTrackConstraints | undefined): Promi
   }
 }
 
+/** What the browser client needs of a `Session`; a seam for tests. */
+export type SessionLike = Pick<Session, "info" | "closed" | "publish" | "subscribe" | "close">;
+
+export interface BrowserClientDeps {
+  connect(options: ConnectOptions): Promise<SessionLike>;
+}
+
+/** The two audio contexts of a session, made together inside the user gesture. */
+interface Contexts {
+  /** 48 kHz output for the agent's voice. */
+  playout: AudioContext;
+  /** Default-rate context for the level meter and the worklet capture fallback. */
+  capture: AudioContext;
+}
+
+/** Runs each step on its own, so one that throws never skips the ones after it. */
+export function runAll(steps: readonly (() => unknown)[]): void {
+  for (const step of steps) {
+    try {
+      const result = step();
+      if (result instanceof Promise) result.catch(() => {});
+    } catch {
+      // already closed, or never opened
+    }
+  }
+}
+
+/**
+ * Creates and resumes the audio contexts synchronously. `connect` calls it
+ * before its first `await`, while the click that started the session still
+ * counts as a user gesture (Safari, and Chromium's autoplay policy, need it).
+ */
+function createContexts(): Contexts {
+  const playout = new AudioContext({ sampleRate: SAMPLE_RATE, latencyHint: "interactive" });
+  let capture: AudioContext;
+  try {
+    capture = new AudioContext({ latencyHint: "interactive" });
+  } catch (cause) {
+    runAll([() => playout.close()]);
+    throw cause;
+  }
+  for (const context of [playout, capture]) context.resume().catch(() => {});
+  return { playout, capture };
+}
+
 /** The real `VoiceClient`, over `@softistx/wavix-client`. */
 export function createBrowserClient(options: BrowserClientOptions = {}): VoiceClient {
+  return createClient({ connect: (connectOptions) => Session.connect(connectOptions) }, options);
+}
+
+/** `createBrowserClient` over a given `Session` factory, for tests. */
+export function createClient(deps: BrowserClientDeps, options: BrowserClientOptions): VoiceClient {
   return {
     async connect(getCredentials, handlers) {
       const { signal } = handlers;
-      const stream = await microphone(options.audio);
+      // Everything up to the first `await` runs inside the user gesture.
+      let contexts: Contexts;
       try {
+        assertBrowserSupport();
+        contexts = createContexts();
+      } catch (cause) {
+        throw asVoiceError(cause);
+      }
+      let stream: MediaStream | undefined;
+      try {
+        stream = await microphone(options.audio);
         signal.throwIfAborted();
         const credentials = await getCredentials();
         signal.throwIfAborted();
-        const connection = await open(credentials, stream, handlers, options);
+        const connection = await open(deps, credentials, stream, contexts, handlers, options);
         if (signal.aborted) {
           connection.close();
           throw signal.reason;
         }
         return connection;
       } catch (cause) {
-        for (const track of stream.getTracks()) track.stop();
+        runAll([
+          () => {
+            for (const track of stream?.getTracks() ?? []) track.stop();
+          },
+          () => contexts.playout.close(),
+          () => contexts.capture.close(),
+        ]);
         throw cause;
       }
     },
   };
 }
 
+/** Maps what the client package throws onto the hook's error codes. */
+function asVoiceError(cause: unknown): unknown {
+  if (cause instanceof UnsupportedBrowserError) {
+    return new VoiceSessionError("unsupported-browser", cause.message, { cause });
+  }
+  return cause;
+}
+
 async function open(
+  deps: BrowserClientDeps,
   credentials: VoiceCredentials,
   stream: MediaStream,
-  handlers: { signal: AbortSignal; onEvent(e: WavixEvent): void; onClosed(r: Error | null): void },
+  contexts: Contexts,
+  handlers: VoiceHandlers,
   options: BrowserClientOptions,
 ): Promise<VoiceConnection> {
   const { signal } = handlers;
-  let session: Session;
+  let session: SessionLike;
   try {
-    session = await Session.connect({
+    session = await deps.connect({
       url: credentials.url,
       ...(credentials.token ? { token: credentials.token } : {}),
       ...(credentials.certificateFingerprint
@@ -101,20 +183,33 @@ async function open(
     if (!closing) handlers.onClosed(reason);
   });
 
+  let mic: MicPublisher | undefined;
+  let audio: RemoteAudio | undefined;
+  let agent: RemoteBroadcast | undefined;
   try {
     const local = session.publish(`${root}/${credentials.user}`);
-    await local.publishMic(stream).catch((cause) => {
-      throw new VoiceSessionError(
-        "mic-unavailable",
-        `cannot encode the microphone: ${message(cause)}`,
-        {
-          cause,
+    mic = await local
+      .publishMic(stream, {
+        context: contexts.capture,
+        onError: (cause) => {
+          if (!closing) {
+            handlers.onClosed(
+              new Error(`the microphone encoder failed: ${message(cause)}`, { cause }),
+            );
+          }
         },
-      );
-    });
+      })
+      .catch((cause) => {
+        if (cause instanceof UnsupportedBrowserError) throw asVoiceError(cause);
+        throw new VoiceSessionError(
+          "mic-unavailable",
+          `cannot encode the microphone: ${message(cause)}`,
+          { cause },
+        );
+      });
 
     const waitFor = AbortSignal.timeout(options.agentTimeoutMs ?? 15_000);
-    const agent = await session
+    agent = await session
       .subscribe(`${root}/${credentials.agent ?? "agent"}`, AbortSignal.any([signal, waitFor]))
       .catch((cause) => {
         if (waitFor.aborted && !signal.aborted) {
@@ -124,20 +219,31 @@ async function open(
         }
         throw cause;
       });
-    agent.onEvent(handlers.onEvent);
+    const connected = agent;
+    connected.onEvent(handlers.onEvent);
+    connected.onEnded(() => {
+      if (!closing) handlers.onAgentLeft();
+    });
 
     let lastFrameAt = Number.NEGATIVE_INFINITY;
-    const audio = agent.playAudio({
+    const playing = connected.playAudio({
+      context: contexts.playout,
       onFrame: (frame) => {
         lastFrameAt = frame.receivedAt;
         options.onFrame?.(frame);
       },
+      onError: (cause) => {
+        if (!closing) {
+          handlers.onClosed(new Error(`the audio decoder failed: ${message(cause)}`, { cause }));
+        }
+      },
     });
+    audio = playing;
 
-    const meter = new AudioContext();
-    const analyser = meter.createAnalyser();
+    const analyser = contexts.capture.createAnalyser();
     analyser.fftSize = 1024;
-    meter.createMediaStreamSource(stream).connect(analyser);
+    const meterSource = contexts.capture.createMediaStreamSource(stream);
+    meterSource.connect(analyser);
     const block = new Float32Array(analyser.fftSize);
 
     const tracks = stream.getAudioTracks();
@@ -147,21 +253,29 @@ async function open(
         for (const track of tracks) track.enabled = !muted;
       },
       micLevel: () => rms(analyser, block),
-      playoutStats: (): PlayoutStats => audio.stats(),
+      playoutStats: (): PlayoutStats => playing.stats(),
       agentLevel: () =>
-        performance.now() - lastFrameAt < AGENT_SILENCE_MS ? audio.stats().level : 0,
+        performance.now() - lastFrameAt < AGENT_SILENCE_MS ? playing.stats().level : 0,
       close: () => {
         closing = true;
-        audio.close();
-        agent.close();
-        session.close();
-        for (const track of stream.getTracks()) track.stop();
-        void meter.close();
+        // Each step on its own: a closed decoder or session must not leave the microphone open.
+        runAll([
+          () => playing.close(),
+          () => connected.close(),
+          () => mic?.stop(),
+          () => meterSource.disconnect(),
+          () => session.close(),
+          () => {
+            for (const track of stream.getTracks()) track.stop();
+          },
+          () => contexts.playout.close(),
+          () => contexts.capture.close(),
+        ]);
       },
     };
   } catch (cause) {
     closing = true;
-    session.close();
+    runAll([() => audio?.close(), () => agent?.close(), () => mic?.stop(), () => session.close()]);
     throw cause;
   }
 }

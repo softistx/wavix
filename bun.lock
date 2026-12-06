@@ -39,11 +39,9 @@
         "@moq/net": "0.4.8",
       },
       "devDependencies": {
-        "@zod/mini": "4.5.0",
         "zod": "4.5.0",
       },
       "peerDependencies": {
-        "@zod/mini": "^4.5.0",
         "zod": "^4.5.0",
       },
     },
@@ -51,7 +49,7 @@
       "name": "@softistx/wavix-react",
       "version": "0.0.0",
       "dependencies": {
-        "@softistx/wavix-client": "workspace:*",
+        "@softistx/wavix-client": "workspace:^",
       },
       "devDependencies": {
         "@happy-dom/global-registrator": "21.0.4",

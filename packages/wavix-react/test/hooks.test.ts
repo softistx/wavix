@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
+import type { ProviderValue } from "../src/provider";
 import { credentials, FakeClient, tick } from "./fake";
 
 // React DOM reads `window` when it loads, so the DOM is registered first and
@@ -10,6 +11,7 @@ const React = await import("react");
 const { createRoot } = await import("react-dom/client");
 const { act, createElement: h, StrictMode } = React;
 const { useAudioLevel, useVoiceSession, VoiceSessionProvider } = await import("../src/index");
+const { VoiceSessionContext } = await import("../src/provider");
 
 afterAll(() => GlobalRegistrator.unregister());
 beforeAll(() => {
@@ -253,6 +255,32 @@ describe("useAudioLevel", () => {
   test("outside a provider and without a session it reads 0", () => {
     const view = mount(h(BareMeter));
     expect(view.text()).toBe("0");
+    view.unmount();
+  });
+});
+
+const contextReader: { value: ProviderValue | undefined } = { value: undefined };
+function ContextReader() {
+  contextReader.value = React.useContext(VoiceSessionContext);
+  return null;
+}
+
+describe("one provider, one session", () => {
+  test("a second registration is refused until the first is released", async () => {
+    const { createVoiceController } = await import("../src/controller");
+    const client = new FakeClient();
+    const make = () =>
+      createVoiceController({ client, getSession: async () => credentials(1) }, () => client);
+    const view = mount(h(VoiceSessionProvider, { client }, h(ContextReader)));
+    const register = contextReader.value?.register;
+    if (!register) throw new Error("no provider context");
+    let first = () => {};
+    act(() => {
+      first = register(make());
+    });
+    expect(() => register(make())).toThrow(/one useVoiceSession/);
+    act(() => first());
+    act(() => register(make())());
     view.unmount();
   });
 });

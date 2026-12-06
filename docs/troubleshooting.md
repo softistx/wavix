@@ -139,7 +139,8 @@ room), `link-closed` (the relay dropped) or `vad-failed`.
 
 Your `getSession` threw or rejected (a 401 from your API, a network error, the
 agent refusing). `error.message` carries its message. It is retried on a
-reconnect, so it must be callable repeatedly.
+reconnect (called with `{ reconnect: true, previous }`), so it must be
+idempotent per conversation.
 
 ### `mic-denied`
 
@@ -149,10 +150,18 @@ retried. Show how to re-enable it, then call `start()` again from a click.
 
 ### `mic-unavailable`
 
-No microphone exists, the browser cannot capture audio, or it lacks WebCodecs
-audio (`WebCodecs audio capture is not available in this browser`; use a current
-Chromium-based browser, Firefox or Safari that ships `AudioEncoder`). Not
-retried.
+No microphone exists, or capturing or encoding it failed. Not retried.
+
+### `unsupported-browser`
+
+The browser lacks WebCodecs audio (`AudioEncoder`, `AudioDecoder`, `AudioData`)
+or `AudioContext`. Capture works without `MediaStreamTrackProcessor`: where it is
+missing (Firefox, Safari) the client falls back to an AudioWorklet, which needs
+the page's CSP to allow a `blob:` worklet module (`script-src blob:`). Verified
+on Chromium only; Firefox 130+ and Safari 26+ ship the required WebCodecs audio
+according to their vendors' documentation and are not tested here. Not retried.
+Ask for a current browser; see the browser matrix in
+[the architecture](architecture.md#61-browser-support).
 
 ### `connect-failed`
 
@@ -236,6 +245,8 @@ If neither connects (`connect-failed`):
   the API's user.
 - `wavix key file <path> must not be readable by group or others (mode 0600)`:
   `chmod 600` it.
+- `EEXIST` from `generateKeyFile`: the file exists and is never overwritten;
+  delete it deliberately or pick another path.
 - `wavix key file <path> is not JSON`, `... is not an Ed25519 JWK with 32-byte d
   and x`, `... x does not match d`: the file is damaged or the wrong key.
   `generateKeyFile(path)` writes a new one.
