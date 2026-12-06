@@ -100,7 +100,7 @@ describe("RemoteBroadcast", () => {
     expect(ended).toBe(1);
   });
 
-  test("onEnded fires when another publisher takes the path", async () => {
+  test("a change of the request's active handle alone is not the agent leaving", async () => {
     const f = fakeBroadcast();
     const remote = new RemoteBroadcast(f.broadcast as never, f.request as never);
     let ended = 0;
@@ -108,9 +108,10 @@ describe("RemoteBroadcast", () => {
       ended += 1;
     });
     await settle();
-    f.replace();
+    f.replace(); // the relay's blind answer swapped for the announced route
     await settle();
-    expect(ended).toBe(1);
+    expect(ended).toBe(0);
+    remote.close();
   });
 
   test("closing our own side is not the agent leaving", async () => {

@@ -42,7 +42,7 @@ export class RemoteBroadcast {
 
   /**
    * Calls `listener` once when the publisher's broadcast goes away (the agent
-   * left the room, or republished under the same path), not when this side
+   * left the room or its route died), not when this side
    * calls `close()`. Called at once when it already ended.
    */
   onEnded(listener: () => void): void {
@@ -57,23 +57,12 @@ export class RemoteBroadcast {
   #watchEnd(): void {
     if (this.#watching) return;
     this.#watching = true;
-    const broadcast = this.#broadcast;
-    const request = this.#request;
-    const gone = new Promise<void>((resolve) => {
-      void Promise.resolve(broadcast.closed).then(
-        () => resolve(),
-        () => resolve(),
-      );
-      void (async () => {
-        // `active` is this request's view of the path: undefined once the
-        // route died, another handle once a republish took the path.
-        while (!this.#closing && request.active.peek() === broadcast) {
-          await request.active.changed();
-        }
-        resolve();
-      })().catch(() => resolve());
-    });
-    void gone.then(() => {
+    // `closed` settles when this request's handle on the broadcast is closed:
+    // the publisher left, or its route died. Our own `close()` is told apart
+    // by `#closing`. (The request's `active` handle is not watched: it also
+    // changes when the relay's blind answer is replaced by the announced
+    // route right after connecting, which is not the agent leaving.)
+    const settled = () => {
       if (this.#closing || this.#ended) return;
       this.#ended = true;
       for (const listener of this.#endListeners) {
@@ -84,7 +73,8 @@ export class RemoteBroadcast {
         }
       }
       this.#endListeners.clear();
-    });
+    };
+    void Promise.resolve(this.#broadcast.closed).then(settled, settled);
   }
 
   /** One reader of the `events` track, shared by every listener and the playout. */
