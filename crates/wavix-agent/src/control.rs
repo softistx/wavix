@@ -61,9 +61,12 @@ fn authorized(secret: &str, headers: &HeaderMap) -> bool {
         return false;
     };
     let (a, b) = (presented.as_bytes(), secret.as_bytes());
-    let mut diff = (a.len() ^ b.len()) as u8;
+    // The length difference stays a `usize`: folded to a byte, two lengths
+    // 256 apart would look equal. The scan covers the longer of the two, so
+    // the time does not tell where they differ.
+    let mut diff = a.len() ^ b.len();
     for i in 0..a.len().max(b.len()) {
-        diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0));
     }
     diff == 0
 }
@@ -173,6 +176,22 @@ mod tests {
     }
 
     const SECRET: &str = "s3cret-for-tests";
+
+    #[test]
+    fn a_bearer_256_bytes_longer_than_the_secret_is_refused_and_the_secret_accepted() {
+        let mut headers = HeaderMap::new();
+        let long = format!("{}{}", SECRET, "a".repeat(256));
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {long}").parse().unwrap(),
+        );
+        assert!(!authorized(SECRET, &headers));
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {SECRET}").parse().unwrap(),
+        );
+        assert!(authorized(SECRET, &headers));
+    }
 
     fn app(max: usize) -> (Router, Arc<Manager>) {
         let manager = Arc::new(Manager::new(

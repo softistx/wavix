@@ -120,10 +120,36 @@ async fn main() -> anyhow::Result<()> {
         config.max_sessions
     );
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(shutdown_signal())
         .await?;
-    manager.stop_all();
+    // Sessions end on their own task: wait for them (bounded) so each room's
+    // audio group is closed before the process goes.
+    let left = manager.drain(std::time::Duration::from_secs(5)).await;
+    if left > 0 {
+        eprintln!("wavix-agent: {left} session(s) still running at exit");
+    }
     Ok(())
+}
+
+/// Ctrl-C, or SIGTERM (what `docker stop` and a deploy send).
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

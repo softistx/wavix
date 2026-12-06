@@ -18,7 +18,7 @@
  *     brain request carries what was heard.
  *
  * Needs: `cargo build --release -p wavix-agent -p wavix-relay`,
- * `scripts/fetch-models.sh`, espeak-ng, and playwright-core with a Chromium
+ * `scripts/fetch-models.ts`, espeak-ng, and playwright-core with a Chromium
  * (PLAYWRIGHT_CORE = path to the package, CHROMIUM = path to the executable).
  * Nothing it starts outlives it.
  */

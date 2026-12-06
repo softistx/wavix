@@ -18,7 +18,7 @@ const token = await minter.mint({
   sub: "u-42",
   room: "conversation-7",
   pubs: ["u-42"], // broadcasts it may publish, relative to the room
-  subs: ["agent/*"], // broadcasts it may subscribe to
+  subs: ["agent"], // broadcasts it may subscribe to
 });
 // The client dials https://relay.example/wavix/my-app/conversation-7?jwt=<token>
 
@@ -29,7 +29,7 @@ const tokens = await minter.mintForTransports({
   sub: "u-42",
   room: "conversation-7",
   pubs: ["u-42"],
-  subs: ["agent/*"],
+  subs: ["agent"],
 });
 // -> { webtransport: "...", websocket: "..." }; hand both to Session.connect({ token: tokens })
 ```
@@ -67,7 +67,9 @@ key, switching `kid`, and removing the old key after 60 seconds.
 
 - A token lives 60 seconds at most (`ttlSeconds` 1 to 60) and names one room.
 - `pubs` and `subs` are broadcast paths relative to the room. `*` is one
-  segment and a last `**` any run: `agent/*`, `u-42`.
+  segment and a last `**` any run: `agent`, `u-42`. A pattern matches
+  the whole broadcast path: `agent/*` covers `agent/audio` but **not** the
+  broadcast named `agent`.
 - `lim.maxSeconds` bounds the session (default 2 h); the token itself only
   admits the connection.
 - A token is single use (`jti`): mint a new one for every connection attempt, and

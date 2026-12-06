@@ -184,6 +184,14 @@ fn wire(event: VadEvent) -> Event {
     }
 }
 
+/// Hands audio to the speech to text, counting what it was too far behind to take.
+fn feed(stt: &SttWorker, metrics: &Metrics, samples: Vec<f32>) {
+    if !stt.audio(samples) {
+        metrics.stt_dropped();
+    }
+    metrics.stt_backlog(stt.backlog_ms());
+}
+
 /// Runs the session until it ends. `stop` ends it from outside.
 pub async fn run(
     mut link: Link,
@@ -239,11 +247,20 @@ pub async fn run(
             () = stop.notified() => return EndReason::Stopped,
             inbound = link.inbound.recv() => match inbound {
                 None => return EndReason::LinkClosed,
-                Some(Inbound::UserJoined) => alone.user_joined(),
+                Some(Inbound::UserJoined) => {
+                    alone.user_joined();
+                    // A (re)joining sender has its own clock: new decoder,
+                    // new stream position.
+                    if let Ok(fresh) = Pipeline::new() {
+                        pipeline = fresh;
+                    }
+                    accounted = clock.now_ms();
+                }
                 Some(Inbound::UserLeft) => alone.user_left(clock.now_ms()),
                 Some(Inbound::Frame(object)) => {
                     // A frame that does not decode is dropped; the stream goes on.
-                    if pipeline.push_object(&object, &mut samples).is_ok() {
+                    let elapsed = (clock.now_ms().saturating_sub(accounted) as usize) * 48;
+                    if pipeline.push_bounded(&object, &mut samples, elapsed).is_ok() {
                         accounted = clock.now_ms();
                     }
                 }
@@ -280,6 +297,11 @@ pub async fn run(
                         }
                         if text.is_empty() {
                             continue;
+                        }
+                        // A reply still in flight is superseded: cut it like a
+                        // barge-in so this request says what was heard of it.
+                        if slot.cut_live(&metrics, &link.events).await.is_err() {
+                            return EndReason::LinkClosed;
                         }
                         let event = Event::Transcript { kind: TranscriptKind::Final, turn: t, text: text.clone() };
                         if link.events.send(event).await.is_err() {
@@ -322,7 +344,7 @@ pub async fn run(
                             progress,
                             turn: t,
                             group,
-                        });
+                        }, listener.is_speaking());
                     }
                     Output::Failed { turn: t } => {
                         let _ = link.events.send(Event::Error { code: "stt-failed".into() }).await;
@@ -362,7 +384,7 @@ pub async fn run(
                             stt.begin(turn);
                             let mut lead = std::mem::take(&mut preroll);
                             lead.extend_from_slice(&samples);
-                            stt.audio(lead);
+                            feed(&stt, &metrics, lead);
                             feeding = true;
                             fed = true;
                         }
@@ -372,7 +394,7 @@ pub async fn run(
                         } => {
                             slot.observe(speech_ms);
                             if feeding && !fed {
-                                stt.audio(samples.clone());
+                                feed(&stt, &metrics, samples.clone());
                             }
                             fed = true;
                             if feeding && !counts {
@@ -394,7 +416,7 @@ pub async fn run(
                     }
                 }
                 if feeding && !fed {
-                    stt.audio(samples.clone());
+                    feed(&stt, &metrics, samples.clone());
                 } else if !feeding {
                     preroll.extend_from_slice(&samples);
                     if preroll.len() > PREROLL_SAMPLES {
@@ -596,6 +618,42 @@ mod tests {
             } => {}
             other => panic!("{other:?}"),
         }
+        rig.stop.notify_one();
+    }
+
+    #[tokio::test]
+    async fn a_user_who_leaves_and_rejoins_with_a_restarted_clock_is_heard_again() {
+        let mut rig = rig();
+        rig.next().await;
+        rig.inbound.send(Inbound::UserJoined).await.unwrap();
+        // The first stay: well into the sender's clock.
+        let mut pcm = tone(48_000, 600.0, 0.5, 0.8);
+        pcm.extend(noise(7, 0.001, 48_000 * 6 / 10));
+        rig.send(&pcm, 5_000_000).await;
+        until(&mut rig, |e| {
+            matches!(
+                e,
+                Event::Speech {
+                    phase: SpeechPhase::End,
+                    ..
+                }
+            )
+        })
+        .await;
+        rig.inbound.send(Inbound::UserLeft).await.unwrap();
+        // Back, with a clock that restarts at zero.
+        rig.inbound.send(Inbound::UserJoined).await.unwrap();
+        rig.send(&pcm, 0).await;
+        until(&mut rig, |e| {
+            matches!(
+                e,
+                Event::Speech {
+                    phase: SpeechPhase::Start,
+                    ..
+                }
+            )
+        })
+        .await;
         rig.stop.notify_one();
     }
 

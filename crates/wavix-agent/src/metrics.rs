@@ -98,6 +98,8 @@ pub struct Metrics {
     first_audio: Histogram,
     barge_in: AtomicU64,
     late_final: AtomicU64,
+    stt_dropped: AtomicU64,
+    stt_backlog_max_ms: AtomicU64,
     brain_errors: Vec<AtomicU64>,
 }
 
@@ -108,6 +110,8 @@ impl Default for Metrics {
             first_audio: Histogram::default(),
             barge_in: AtomicU64::new(0),
             late_final: AtomicU64::new(0),
+            stt_dropped: AtomicU64::new(0),
+            stt_backlog_max_ms: AtomicU64::new(0),
             brain_errors: BRAIN_CODES.iter().map(|_| AtomicU64::new(0)).collect(),
         }
     }
@@ -142,6 +146,21 @@ impl Metrics {
 
     pub fn barge_ins(&self) -> u64 {
         self.barge_in.load(Ordering::Relaxed)
+    }
+
+    /// Audio the speech to text was too far behind to take, and dropped.
+    pub fn stt_dropped(&self) {
+        self.stt_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn stt_drops(&self) -> u64 {
+        self.stt_dropped.load(Ordering::Relaxed)
+    }
+
+    /// How far behind the speech to text was at one moment (ms of audio);
+    /// the largest value seen is exported.
+    pub fn stt_backlog(&self, ms: u64) {
+        self.stt_backlog_max_ms.fetch_max(ms, Ordering::Relaxed);
     }
 
     pub fn brain_error(&self, code: &str) {
@@ -194,6 +213,22 @@ impl Metrics {
         out.push_str(&format!(
             "wavix_agent_barge_in_total {}\n",
             self.barge_in.load(Ordering::Relaxed)
+        ));
+        out.push_str(
+            "# HELP wavix_agent_stt_dropped_total Audio chunks dropped because the speech to text was too far behind.\n",
+        );
+        out.push_str("# TYPE wavix_agent_stt_dropped_total counter\n");
+        out.push_str(&format!(
+            "wavix_agent_stt_dropped_total {}\n",
+            self.stt_dropped.load(Ordering::Relaxed)
+        ));
+        out.push_str(
+            "# HELP wavix_agent_stt_backlog_max_ms Largest backlog of audio the speech to text had, in milliseconds.\n",
+        );
+        out.push_str("# TYPE wavix_agent_stt_backlog_max_ms gauge\n");
+        out.push_str(&format!(
+            "wavix_agent_stt_backlog_max_ms {}\n",
+            self.stt_backlog_max_ms.load(Ordering::Relaxed)
         ));
         out.push_str("# HELP wavix_agent_brain_errors_total Brain turns that ended in an error.\n");
         out.push_str("# TYPE wavix_agent_brain_errors_total counter\n");

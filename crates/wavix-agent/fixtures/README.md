@@ -12,7 +12,7 @@
 ## The Silero VAD model (not committed)
 
 `silero_vad.onnx` is Silero VAD v5.1.2 (snakers4/silero-vad, MIT licence).
-`scripts/fetch-models.sh` downloads it into the gitignored `models/` folder and
+`scripts/fetch-models.ts` downloads it into the gitignored `models/` folder and
 checks its SHA-256 (`2623a2953f6ff3d2c1e61740c6cdb7168133479b267dfef114a4a3cc5bdd788f`).
 The specs that need it skip with a message when it is absent; the specs on the
 fake `Vad` and the loudness gate always run.
@@ -35,7 +35,7 @@ human speech.
 
 ## The Parakeet model (not committed)
 
-`scripts/fetch-models.sh` downloads `parakeet-tdt-0.6b-v3/` into the gitignored
+`scripts/fetch-models.ts` downloads `parakeet-tdt-0.6b-v3/` into the gitignored
 `models/` folder: the int8 ONNX export of NVIDIA's `parakeet-tdt-0.6b-v3` by
 istupakov (`istupakov/parakeet-tdt-0.6b-v3-onnx`, revision
 `8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce`), licence CC BY 4.0. Attribution:
@@ -45,7 +45,7 @@ on a fake `SpeechToText` always run.
 
 ## The voices (not committed)
 
-`scripts/fetch-models.sh` downloads three more things into `models/`, each file
+`scripts/fetch-models.ts` downloads three more things into `models/`, each file
 pinned by SHA-256:
 
 - `piper/fr_FR-siwis-medium.onnx` and its `.json` (the Piper voice by rhasspy,

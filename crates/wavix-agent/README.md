@@ -11,7 +11,7 @@ as 20 ms Opus frames and published on the `agent/audio` track, with the
 ## Run
 
 ```sh
-scripts/fetch-models.sh                       # Silero, Parakeet, Piper and Kokoro into ./models
+scripts/fetch-models.ts                       # Silero, Parakeet, Piper and Kokoro into ./models
 head -c 32 /dev/urandom | base64 > secret     # the control bearer secret (keep it private)
 wavix-agent --secret-file secret --allow-relay relay.example.com:443 --models-dir models
 ```
@@ -102,9 +102,15 @@ docker build -f crates/wavix-agent/Dockerfile -t wavix-agent .
 ```
 
 The image runs as a non-root user, has `espeak-ng` and expects the models at
-`/models` (mount them read-only; `scripts/fetch-models.sh` fills a folder).
+`/models` (mount them read-only; `scripts/fetch-models.ts` fills a folder).
 `deploy/compose.yaml` shows the service with its limits (2 CPUs, 2 GB) and
 healthcheck.
+
+On SIGTERM (or Ctrl-C) the agent stops taking new sessions, lets the running
+ones end for up to 5 seconds, then exits; compose runs it with `init: true` so
+the signal reaches it. If the speech-to-text backlog passes 20 s the agent drops
+new audio and counts it in `wavix_agent_stt_dropped_total`
+(`wavix_agent_stt_backlog_max_ms` shows the peak).
 
 ## Try it
 

@@ -11,6 +11,12 @@ use crate::tts::Language;
 /// Words after which the first piece is cut even without punctuation.
 const FIRST_PIECE_WORDS: usize = 8;
 
+/// The longest stretch scanned for a boundary (bytes). Text with no
+/// boundary in it is cut at its last space, so one piece is never longer and a
+/// long run of text costs a bounded scan per piece, not a rescan of everything
+/// received so far.
+const MAX_PIECE_BYTES: usize = 600;
+
 const EN_ABBREVIATIONS: &[&str] = &[
     "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "mt", "vs", "etc", "inc", "ltd", "co", "no",
     "fig", "approx", "dept", "gen", "col", "capt", "sgt", "rev", "hon", "gov", "sen", "rep", "lt",
@@ -56,7 +62,7 @@ impl SentenceSplitter {
     pub fn push(&mut self, delta: &str) -> Vec<String> {
         self.buffer.push_str(delta);
         let mut out = Vec::new();
-        while let Some(end) = self.cut() {
+        while let Some(end) = self.cut().or_else(|| self.forced_cut()) {
             let piece: String = self.buffer.drain(..end).collect();
             let piece = piece.trim();
             if !piece.is_empty() {
@@ -101,12 +107,36 @@ impl SentenceSplitter {
         matches!((chars.next(), chars.next()), (Some(c), None) if c.is_uppercase())
     }
 
+    /// The scanned window: the buffer's first `MAX_PIECE_BYTES`, on a char boundary.
+    fn window(&self) -> &str {
+        let mut end = self.buffer.len().min(MAX_PIECE_BYTES);
+        while !self.buffer.is_char_boundary(end) {
+            end -= 1;
+        }
+        &self.buffer[..end]
+    }
+
+    /// A boundary for a buffer longer than the window with none in it: its
+    /// last space, or the window's end.
+    fn forced_cut(&self) -> Option<usize> {
+        if self.buffer.len() <= MAX_PIECE_BYTES {
+            return None;
+        }
+        let window = self.window();
+        Some(
+            window
+                .rfind(char::is_whitespace)
+                .filter(|&i| i > 0)
+                .unwrap_or(window.len()),
+        )
+    }
+
     /// Byte index where the next piece ends, when the buffer holds one. A
     /// boundary needs the character after it, so `3.5` and `Dr.` mid-stream
     /// wait for what follows.
     fn cut(&self) -> Option<usize> {
         let first = self.emitted == 0;
-        let text = &self.buffer;
+        let text = self.window();
         let chars: Vec<(usize, char)> = text.char_indices().collect();
         let mut words = 0;
         let mut in_word = false;
@@ -358,5 +388,35 @@ mod tests {
     #[test]
     fn a_newline_ends_a_piece() {
         assert_eq!(en(&["Line one\nLine two"]), ["Line one", "Line two"]);
+    }
+
+    #[test]
+    fn text_without_a_boundary_is_cut_by_length_not_rescanned_for_ever() {
+        let mut s = SentenceSplitter::new(Language::En);
+        // 200 KB with no stop, comma or newline, in 50-byte deltas.
+        let word = "abcdefghi ";
+        let start = std::time::Instant::now();
+        let mut pieces = Vec::new();
+        for _ in 0..4_000 {
+            pieces.extend(s.push(&word.repeat(5)));
+        }
+        pieces.extend(s.finish());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        assert!(
+            pieces.iter().all(|p| p.len() <= MAX_PIECE_BYTES),
+            "a piece is capped"
+        );
+        let total: usize = pieces.iter().map(|p| p.split_whitespace().count()).sum();
+        assert_eq!(total, 4_000 * 5, "nothing is lost");
+    }
+
+    #[test]
+    fn one_huge_delta_of_short_sentences_is_linear() {
+        let mut s = SentenceSplitter::new(Language::En);
+        let text = "Yes. ".repeat(40_000);
+        let start = std::time::Instant::now();
+        let pieces = s.push(&text);
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(pieces.len(), 40_000);
     }
 }
