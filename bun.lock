@@ -11,6 +11,13 @@
         "typescript": "7.0.2",
       },
     },
+    "examples/agent": {
+      "name": "@softistx/wavix-agent-example",
+      "version": "0.0.0",
+      "dependencies": {
+        "@softistx/wavix-client": "workspace:*",
+      },
+    },
     "examples/echo": {
       "name": "@softistx/wavix-echo",
       "version": "0.0.0",
@@ -112,6 +119,8 @@
     "@moq/web-socket-stream": ["@moq/web-socket-stream@0.1.1", "", {}, "sha512-VKi/GE/CLqmbEZlgNbBLbAFk2pQTxT+KUD2DjCSoxqZxbS3KBe5BBZ0m3fila4fEGyll2JT5MmgEyVr4zkZEVA=="],
 
     "@pnpm/deps.graph-sequencer": ["@pnpm/deps.graph-sequencer@1100.0.1", "", {}, "sha512-pOr5+q1fLYKwFN3LAJuGZEnfXDcQ73zqgDHMtGy+K+uIoUqyY+6MeDCWFwfu+4EFuq76I5EPFofoNAI+Bmmq4A=="],
+
+    "@softistx/wavix-agent-example": ["@softistx/wavix-agent-example@workspace:examples/agent"],
 
     "@softistx/wavix-client": ["@softistx/wavix-client@workspace:packages/wavix-client"],
 

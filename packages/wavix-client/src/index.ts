@@ -1,4 +1,4 @@
-export { parseEvent, type WavixEvent } from "./events";
+export { type AgentState, parseEvent, type WavixEvent } from "./events";
 export {
   decodeObject,
   encodeObject,

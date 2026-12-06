@@ -51,8 +51,30 @@ describe("events", () => {
     }
   });
 
+  test("cover every type the schema names", async () => {
+    const cases: { json: string }[] = await Bun.file(
+      new URL(`${fixtures}/events.json`, import.meta.url),
+    ).json();
+    const types = new Set(cases.map((c) => JSON.parse(c.json).type));
+    expect([...types].sort()).toEqual([
+      "error",
+      "interrupted",
+      "latency",
+      "ping",
+      "pong",
+      "reply",
+      "speech",
+      "state",
+      "transcript",
+    ]);
+  });
+
   test("reject unknown shapes", () => {
     expect(parseEvent({ type: "state" })).toBeUndefined();
+    expect(parseEvent({ type: "state", state: "asleep" })).toBeUndefined();
+    expect(parseEvent({ type: "speech", phase: "start", ms: -1, turn: false })).toBeUndefined();
+    expect(parseEvent({ type: "latency", turn: 1, stages: { stt: "slow" } })).toBeUndefined();
+    expect(parseEvent({ type: "nope" })).toBeUndefined();
     expect(parseEvent(null)).toBeUndefined();
   });
 });

@@ -1,4 +1,18 @@
 [
   { "json": "{\"type\":\"ping\",\"id\":7,\"t\":1234.5}" },
-  { "json": "{\"type\":\"pong\",\"id\":7,\"t\":1234.5}" }
+  { "json": "{\"type\":\"pong\",\"id\":7,\"t\":1234.5}" },
+  { "json": "{\"type\":\"state\",\"state\":\"listening\"}" },
+  { "json": "{\"type\":\"state\",\"state\":\"thinking\"}" },
+  { "json": "{\"type\":\"state\",\"state\":\"speaking\"}" },
+  { "json": "{\"type\":\"transcript\",\"kind\":\"partial\",\"turn\":3,\"text\":\"bonjour\"}" },
+  {
+    "json": "{\"type\":\"transcript\",\"kind\":\"final\",\"turn\":3,\"text\":\"bonjour tout le monde\"}"
+  },
+  { "json": "{\"type\":\"reply\",\"turn\":3,\"sentence\":0,\"text\":\"Bonjour !\"}" },
+  { "json": "{\"type\":\"interrupted\",\"groupId\":12,\"playedMs\":840}" },
+  { "json": "{\"type\":\"latency\",\"turn\":3,\"stages\":{\"brain\":250,\"stt\":120,\"tts\":90}}" },
+  { "json": "{\"type\":\"error\",\"code\":\"brain-unavailable\"}" },
+  { "json": "{\"type\":\"speech\",\"phase\":\"start\",\"ms\":0,\"turn\":false}" },
+  { "json": "{\"type\":\"speech\",\"phase\":\"end\",\"ms\":840,\"turn\":true}" },
+  { "json": "{\"type\":\"speech\",\"phase\":\"end\",\"ms\":128,\"turn\":false}" }
 ]

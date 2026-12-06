@@ -7,7 +7,7 @@ mod token_jwks;
 mod token_path;
 mod token_verify;
 
-pub use events::Event;
+pub use events::{AgentState, Event, SpeechPhase, TranscriptKind};
 pub use header::{HEADER_LEN, HeaderError, ObjectHeader, SAMPLE_RATE};
 pub use token::{Claims, DEFAULT_SESSION_SECS, Limits, MAX_LIFETIME_SECS, TOKEN_TYPE, TokenError};
 pub use token_jwks::{Jwks, JwksError, PublicKey};
