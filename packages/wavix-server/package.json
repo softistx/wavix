@@ -1,0 +1,29 @@
+{
+  "name": "@softistx/wavix-server",
+  "version": "0.0.0",
+  "description": "Mint Wavix session tokens (Ed25519) on an application's API",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/softistx/wavix.git",
+    "directory": "packages/wavix-server"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "bun build src/index.ts --outdir dist --target bun --format esm && tsc -p tsconfig.build.json",
+    "test": "bun test"
+  }
+}
