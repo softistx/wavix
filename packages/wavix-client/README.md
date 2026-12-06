@@ -62,3 +62,22 @@ session.fallbackReason; // undefined | "unsupported" | "remembered" | "slow"
 
 A single token string feeds one transport only, so the fallback is off for it
 (unless the browser has no WebTransport, where the WebSocket is the only path).
+
+## Detecting a drop
+
+`session.closed` is a promise that settles when the connection ends: `null` for
+a clean close, an `Error` when it failed. Start a new session (with a new token)
+when it settles and you did not call `close()` yourself:
+
+```ts
+void session.closed.then((reason) => {
+  if (reason) reconnect(); // your code: mint a new token and Session.connect again
+});
+```
+
+## React
+
+`@softistx/wavix-react` wraps this client in hooks (`useVoiceSession`,
+`useAudioLevel`) that handle the microphone, the reconnect, the transcript and
+the levels. See [its README](../wavix-react/README.md). The errors you can meet
+are listed in the [troubleshooting guide](../../docs/troubleshooting.md).

@@ -20,8 +20,9 @@ AI persona, in the browser:
 - interruptions: the user can talk over the agent and it stops at once;
 - first audio within about 800 ms of the user's last word (your model's first
   token aside), with per-stage latency figures;
-- `@softistx/wavix-client` and `@softistx/wavix-react` for the browser; swappable
-  speech models (French and English by default).
+- `@softistx/wavix-client` and `@softistx/wavix-react` for the browser (hooks for
+  the session state, the transcript, mute and the audio levels, ready for your
+  own UI components); swappable speech models (French and English by default).
 
 ## Next
 
