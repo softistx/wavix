@@ -119,14 +119,36 @@ async fn main() -> anyhow::Result<()> {
         listener.local_addr()?,
         config.max_sessions
     );
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    // Shutdown starts when the signal arrives, not once the server returns:
+    // a request still in flight (a `POST /sessions` dialling the relay) keeps
+    // `serve` from finishing, and must not delay stopping the live sessions.
+    let (stop_serving, serving_stopped) = tokio::sync::oneshot::channel::<()>();
+    let mut server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = serving_stopped.await;
+            })
+            .await
+    });
+    let mut server_done = false;
+    tokio::select! {
+        done = &mut server => {
+            // The server ended by itself (an accept error): report it.
+            server_done = true;
+            done??;
+        }
+        () = shutdown_signal() => {}
+    }
+    let _ = stop_serving.send(());
     // Sessions end on their own task: wait for them (bounded) so each room's
     // audio group is closed before the process goes.
     let left = manager.drain(std::time::Duration::from_secs(5)).await;
     if left > 0 {
         eprintln!("wavix-agent: {left} session(s) still running at exit");
+    }
+    // Let requests already answered finish writing, but never wait on a slow one.
+    if !server_done {
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), &mut server).await;
     }
     Ok(())
 }

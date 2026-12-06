@@ -333,12 +333,27 @@ describe("review fixes", () => {
     const { client, controller, calls } = setup();
     await controller.start();
     client.last.agentLeft();
+    await tick(5);
     const snapshot = controller.getSnapshot();
     expect(snapshot.state).toBe("ended");
     expect(snapshot.endReason).toBe("agent-left");
     expect(client.last.closed).toBe(true);
     await tick(20);
     expect(calls()).toBe(1); // not retried
+  });
+
+  test("agent-left followed by a link error in the same tick reconnects instead of ending", async () => {
+    const { client, controller, calls } = setup();
+    await controller.start();
+    const first = client.last;
+    first.agentLeft();
+    first.drop(new Error("network blip"));
+    expect(controller.getSnapshot().state).toBe("connecting");
+    await tick(30);
+    expect(controller.getSnapshot().endReason).toBeUndefined();
+    expect(calls()).toBe(2);
+    expect(controller.getSnapshot().state).toBe("listening");
+    controller.end();
   });
 
   test("a throwing onEvent does not break the session", async () => {

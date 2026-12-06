@@ -2,7 +2,7 @@
 //! stalls the session's audio loop. Commands run in order; every answer
 //! carries the turn it belongs to.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
 
 use tokio::sync::mpsc;
@@ -16,7 +16,8 @@ pub const MAX_BACKLOG: usize = 16_000 * 20;
 
 enum Command {
     Begin(u32),
-    Audio(Vec<f32>),
+    /// Samples and the epoch (see [`SttWorker::epoch`]) they were queued in.
+    Audio(Vec<f32>, u64),
     Finish,
     Cancel,
 }
@@ -43,6 +44,9 @@ pub struct SttWorker {
     commands: std_mpsc::Sender<Command>,
     /// Samples sent and not yet processed.
     backlog: Arc<AtomicUsize>,
+    /// Bumped by `begin` and `cancel`: audio queued in an older epoch belongs
+    /// to a turn that is over, and the worker skips it instead of decoding it.
+    epoch: Arc<AtomicU64>,
     pub outputs: mpsc::UnboundedReceiver<Output>,
 }
 
@@ -52,6 +56,8 @@ impl SttWorker {
         let (out, outputs) = mpsc::unbounded_channel();
         let backlog = Arc::new(AtomicUsize::new(0));
         let queued = backlog.clone();
+        let epoch = Arc::new(AtomicU64::new(0));
+        let current = epoch.clone();
         std::thread::Builder::new()
             .name("wavix-stt".into())
             .spawn(move || {
@@ -69,11 +75,13 @@ impl SttWorker {
                             stt.reset();
                             Ok(())
                         }
-                        Command::Audio(samples) if broken => {
+                        Command::Audio(samples, queued_in)
+                            if broken || queued_in != current.load(Ordering::Acquire) =>
+                        {
                             queued.fetch_sub(samples.len(), Ordering::Relaxed);
                             Ok(())
                         }
-                        Command::Audio(samples) => {
+                        Command::Audio(samples, _) => {
                             let result = stt.push(&samples);
                             queued.fetch_sub(samples.len(), Ordering::Relaxed);
                             match result {
@@ -101,24 +109,32 @@ impl SttWorker {
         Self {
             commands,
             backlog,
+            epoch,
             outputs,
         }
     }
 
     /// A new turn starts; whatever was in progress is dropped.
     pub fn begin(&self, turn: u32) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
         let _ = self.commands.send(Command::Begin(turn));
     }
 
     /// Queues audio for the model. False: the model is more than
-    /// [`MAX_BACKLOG`] behind and this audio was dropped.
+    /// [`MAX_BACKLOG`] behind and this audio was dropped; the caller ends the
+    /// utterance (`finish`) rather than leave a hole in it.
     pub fn audio(&self, samples: Vec<f32>) -> bool {
         let n = samples.len();
+        let queued_in = self.epoch.load(Ordering::Acquire);
         if self.backlog.load(Ordering::Relaxed) + n > MAX_BACKLOG {
             return false;
         }
         self.backlog.fetch_add(n, Ordering::Relaxed);
-        if self.commands.send(Command::Audio(samples)).is_err() {
+        if self
+            .commands
+            .send(Command::Audio(samples, queued_in))
+            .is_err()
+        {
             self.backlog.fetch_sub(n, Ordering::Relaxed);
         }
         true
@@ -134,8 +150,9 @@ impl SttWorker {
         let _ = self.commands.send(Command::Finish);
     }
 
-    /// The turn was a blip: no transcript.
+    /// The turn was a blip: no transcript. Audio of it still queued is skipped.
     pub fn cancel(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
         let _ = self.commands.send(Command::Cancel);
     }
 }
@@ -176,6 +193,33 @@ mod tests {
         assert!(accepted <= 21, "{accepted} chunks queued");
         assert!(accepted >= 20, "{accepted} chunks queued");
         assert!(worker.backlog_ms() <= 20_000);
+    }
+
+    #[test]
+    fn a_cancelled_turn_has_its_queued_audio_skipped_not_decoded() {
+        let seen = Arc::new(Mutex::new(0));
+        let worker = SttWorker::spawn(Box::new(Slow {
+            pause: Duration::from_millis(100),
+            seen: seen.clone(),
+        }));
+        worker.begin(1);
+        for _ in 0..10 {
+            assert!(worker.audio(vec![0.0; 16_000]));
+        }
+        worker.cancel();
+        for _ in 0..100 {
+            if worker.backlog_ms() == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(worker.backlog_ms(), 0, "the queue was purged");
+        // At most the chunk already being decoded when `cancel` came.
+        assert!(
+            *seen.lock().unwrap() <= 16_000 * 2,
+            "decoded {}",
+            *seen.lock().unwrap()
+        );
     }
 
     #[test]

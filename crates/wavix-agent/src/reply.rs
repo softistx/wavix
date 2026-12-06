@@ -58,9 +58,8 @@ impl ReplySlot {
     /// so `speech_start` found nothing to open one on).
     pub fn start(&mut self, reply: ActiveReply, user_speaking: bool) {
         self.reply = Some(reply);
-        if user_speaking {
-            self.barge = Some(Candidate::new());
-        }
+        // A candidate left by speech that has ended must not cut the new reply.
+        self.barge = user_speaking.then(Candidate::new);
     }
 
     /// A new reply is about to replace the one in the slot: when that one is
@@ -222,6 +221,18 @@ mod tests {
             turn,
             group,
         }
+    }
+
+    #[tokio::test]
+    async fn a_new_reply_clears_a_stale_barge_candidate_when_the_user_is_silent() {
+        let mut slot = ReplySlot::default();
+        slot.start(playing(1, 1, Duration::ZERO), true);
+        assert!(slot.barge.is_some());
+        slot.start(playing(2, 2, Duration::ZERO), false);
+        assert!(
+            slot.barge.is_none(),
+            "a stale candidate would cut the reply"
+        );
     }
 
     #[tokio::test]

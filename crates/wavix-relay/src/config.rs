@@ -339,6 +339,12 @@ fn parse_layered(
                 .map_err(|e| anyhow::anyhow!("trusted proxy: {e}"))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
+    if trusted_proxies.iter().any(Cidr::matches_everything) {
+        eprintln!(
+            "wavix-relay: WARNING a trusted proxy of 0.0.0.0/0 or ::/0 trusts every peer: any client \
+             can forge the forwarded address and dodge the per-address rate limit"
+        );
+    }
     Ok(Mode::Production(Box::new(Production {
         bind,
         jwks,

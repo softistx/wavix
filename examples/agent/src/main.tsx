@@ -63,12 +63,15 @@ async function getSession(
   started: { current: Started | undefined },
   request: SessionRequest,
 ): Promise<VoiceCredentials> {
-  // Idempotent: a reconnect keeps the room, so the agent is not started twice.
-  if (request.reconnect && request.previous) return request.previous;
-  const response = await fetch("/api/start", { method: "POST" });
-  if (!response.ok) throw new Error(`the agent said ${response.status}`);
-  const next = (await response.json()) as Started;
-  started.current = next;
+  // A reconnect keeps the agent and its room (only they are reused), but it
+  // always gets a new grant: the previous token was single use and is burnt.
+  let next = request.reconnect ? started.current : undefined;
+  if (!next) {
+    const response = await fetch("/api/start", { method: "POST" });
+    if (!response.ok) throw new Error(`the agent said ${response.status}`);
+    next = (await response.json()) as Started;
+    started.current = next;
+  }
   // `?transport=websocket` runs the WebSocket fallback: the browser is told
   // it has no WebTransport, and the dev relay's plain-HTTP listener carries
   // the socket. For the headless latency run.

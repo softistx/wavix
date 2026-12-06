@@ -32,14 +32,21 @@ const minter = await createMinter({
 const agentUrl = "http://agent.internal:7451";
 const agentSecret = (await Bun.file("/run/secrets/wavix-agent").text()).trim();
 
-// One agent per conversation: the browser calls this again when it reconnects
-// (`reconnect: true`), and that must not start a second agent.
+// "Idempotent per conversation" means: one live agent per room at a time. A
+// reconnect (`reconnect: true`, after a network drop) reuses the running agent
+// and only mints a new token. A fresh start (`reconnect: false`) always starts a
+// new agent, because the previous one is gone or about to leave (the call ended,
+// or it left after 30 s alone). The entry is dropped when the session ends.
 const agents = new Map<string, string>();
 
-export async function startVoice(user: { id: string; language: "en" | "fr" }, conversation: string) {
+export async function startVoice(
+  user: { id: string; language: "en" | "fr" },
+  conversation: string,
+  reconnect: boolean,
+) {
   const room = `conversation-${conversation}`;
   const grant = { sub: `u-${user.id}`, room, pubs: [`u-${user.id}`], subs: ["agent"] };
-  let agentSessionId = agents.get(room);
+  let agentSessionId = reconnect ? agents.get(room) : undefined;
   if (agentSessionId === undefined) {
     agentSessionId = await startAgent(user, room);
     agents.set(room, agentSessionId);
@@ -87,14 +94,18 @@ Mind these rules:
 
 - A token lives 60 seconds at most and is single use. Mint a new one for every
   attempt; the React hook calls your endpoint again on a reconnect for that
-  reason, so the endpoint must be safe to call several times (reuse the room,
-  or stop the previous agent session first).
+  reason, so the endpoint must be safe to call several times (reuse the agent
+  only when `reconnect` is true; otherwise start a new one, see `startVoice`).
 - The agent's control API is authenticated by its bearer secret and stays on
   your internal network. Only your API talks to it.
+- `mintForTransports` (the user's tokens) refuses `sub: "agent"`: that id
+  belongs to the agent's own token, minted with `mint`.
 - Check that the user may join this conversation before you mint anything: the
   token is the authorisation the relay trusts.
 - Stop the agent session when the user ends it: `DELETE {agentUrl}/sessions/{id}`
-  (the session also leaves by itself after 30 s alone in the room).
+  (the session also leaves by itself after 30 s alone in the room). Drop it
+  from your `agents` map at the same time (`agents.delete(room)`), so the next
+  fresh start does not reuse a dead agent.
 
 Return only `credentials` to the browser.
 
@@ -195,12 +206,13 @@ import {
 // `conversationId` is yours: the route that calls `startVoice` on your API.
 // Called for the first connection (`reconnect: false`) and again for each
 // automatic retry (`reconnect: true`, with the `previous` credentials). Your API
-// must be idempotent per conversation: a retry gets a fresh token for the same
-// room, never a second agent.
+// is idempotent per conversation on a retry only: it gets a fresh token for the
+// same room and the same agent. A new `start()` (`reconnect: false`) starts a
+// new agent.
 async function getSession({ reconnect }: SessionRequest) {
   const response = await fetch(`/api/conversations/${conversationId}/voice`, {
     method: "POST",
-    headers: { "x-voice-reconnect": String(reconnect) },
+    headers: { "x-voice-reconnect": String(reconnect) }, // your route passes it to startVoice
   });
   if (!response.ok) throw new Error(`start refused: ${response.status}`);
   return response.json(); // the `credentials` of step 1
