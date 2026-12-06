@@ -1,7 +1,15 @@
 import { type MicPublisher, Session } from "@softistx/wavix-client";
 import { median } from "./stats";
 
-const ROOM = "wavix/echo/room";
+/**
+ * Dev mode (`wavix-relay --dev`) is anonymous and the paths are absolute.
+ * Token mode (`?app=&room=&tokenA=&tokenB=`, see scripts/mint-dev-token.ts)
+ * dials `/wavix/<app>/<room>`, so the paths are relative to that room.
+ */
+const params = new URLSearchParams(location.search);
+const TOKENS = params.has("tokenA") && params.has("tokenB");
+const ROOM = TOKENS ? "" : "wavix/echo/room";
+const at = (id: string): string => (ROOM ? `${ROOM}/${id}` : id);
 const PROBES = 20;
 
 function element(id: string): HTMLElement {
@@ -42,26 +50,34 @@ async function fingerprint(relayUrl: string): Promise<string> {
   return (await response.text()).trim();
 }
 
+function tokenOf(name: string): { token: string } | Record<string, never> {
+  const token = params.get(name);
+  return token ? { token } : {};
+}
+
 async function start(): Promise<void> {
   startButton.disabled = true;
   try {
     setStatus("connecting");
-    const url = urlInput.value;
-    const certificateFingerprint = await fingerprint(url);
+    const base = urlInput.value;
+    const url = TOKENS
+      ? `${base.replace(/\/$/, "")}/wavix/${params.get("app")}/${params.get("room")}`
+      : base;
+    const certificateFingerprint = await fingerprint(base);
     // Two sessions of this page: "a" talks, "b" is the far end that hears a and answers pings.
-    const a = await Session.connect({ url, certificateFingerprint });
-    const b = await Session.connect({ url, certificateFingerprint });
+    const a = await Session.connect({ url, certificateFingerprint, ...tokenOf("tokenA") });
+    const b = await Session.connect({ url, certificateFingerprint, ...tokenOf("tokenB") });
     results.transport = a.transport;
     show("transport", a.transport);
 
-    const localA = a.publish(`${ROOM}/u-a`);
-    const localB = b.publish(`${ROOM}/u-b`);
+    const localA = a.publish(at("u-a"));
+    const localB = b.publish(at("u-b"));
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 },
     });
     const mic: MicPublisher = await localA.publishMic(stream);
 
-    const remoteA = await b.subscribe(`${ROOM}/u-a`);
+    const remoteA = await b.subscribe(at("u-a"));
     const delays: number[] = [];
     remoteA.playAudio({
       onFrame: (frame) => {
@@ -80,7 +96,7 @@ async function start(): Promise<void> {
       if (event.type === "ping") localB.sendEvent({ type: "pong", id: event.id, t: event.t });
     });
 
-    const remoteB = await a.subscribe(`${ROOM}/u-b`);
+    const remoteB = await a.subscribe(at("u-b"));
     const pending = new Map<number, (rtt: number) => void>();
     remoteB.onEvent((event) => {
       if (event.type !== "pong") return;

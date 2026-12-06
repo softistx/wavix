@@ -127,9 +127,17 @@ library can mint or read it. Header: `{ alg: "EdDSA", typ: "wavix+jwt", kid }`.
 | `exp`  | `iat + ≤ 60 s`; the relay refuses a longer lifetime                     |
 | `jti`  | random id (the relay keeps a short replay set for the token's lifetime) |
 | `room` | the room                                                                |
-| `pubs` | track paths the holder may publish (relative to the room), e.g. `["u-42/audio", "u-42/catalog", "u-42/events"]` |
-| `subs` | track paths the holder may subscribe to, e.g. `["agent/*"]` |
-| `lim`  | optional limits: max kbit/s per track, max session seconds              |
+| `pubs` | broadcast paths the holder may publish (relative to the room), e.g. `["u-42"]`; `*` is one segment, `**` any run |
+| `subs` | broadcast paths the holder may subscribe to, e.g. `["agent/*"]` |
+| `lim`  | optional limits: `maxKbps` (carried, not enforced in v0), `maxSeconds` (session length, default 7200) |
+
+`pubs` and `subs` name **broadcasts**, not tracks, because the relay authorizes
+per broadcast: a broadcast carries `audio`, `catalog` and `events` tracks, so
+`u-42` covers all three. The client dials `wavix/<iss>/<room>` and the relay
+refuses any other path; the grant is rooted there. The token travels as the
+`jwt` query parameter or in the SETUP message. A `jti` is accepted once per
+relay: a client that races WebTransport and WebSocket with one token gets one
+session.
 
 The token is checked **once, when the session is set up**; the session then
 lives on (expiry ends the right to connect, not a live call). A session that

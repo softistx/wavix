@@ -1,39 +1,127 @@
-//! Relay configuration for dev mode.
+//! Relay configuration: an explicit dev mode, or a production mode that
+//! needs its public keys.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 use moq_relay::Config;
 use moq_tokio::listen::Bind;
 
 const DEFAULT_BIND: &str = "127.0.0.1:4443";
 
-/// Reads `--bind <addr>` (or `--bind=<addr>`); anything else is refused.
-pub fn bind_from_args(args: impl Iterator<Item = String>) -> anyhow::Result<SocketAddr> {
-    let mut bind = DEFAULT_BIND.to_string();
+const USAGE: &str = "usage: wavix-relay --dev [--bind <addr:port>]\n       \
+wavix-relay --jwks <file> --audience <origin> (--tls-cert <pem> --tls-key <pem> | --tls-self-signed) \
+[--bind <addr:port>] [--ops-bind <addr:port>]";
+
+/// Where the relay's certificate comes from.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Tls {
+    Files { cert: PathBuf, key: PathBuf },
+    SelfSigned,
+}
+
+/// What the command line asked for.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Anonymous access, self-signed certificate. Never for production.
+    Dev { bind: SocketAddr },
+    /// Every session needs a token signed by a key of the JWKS file.
+    Production {
+        bind: SocketAddr,
+        jwks: PathBuf,
+        audience: String,
+        tls: Tls,
+        ops_bind: Option<SocketAddr>,
+    },
+}
+
+/// Parses the command line. Without `--dev`, the keys and the audience are
+/// required: the relay never starts open by omission.
+pub fn parse_args(args: impl Iterator<Item = String>) -> anyhow::Result<Mode> {
     let mut args = args;
+    let (mut dev, mut self_signed) = (false, false);
+    let (mut bind, mut jwks, mut audience, mut cert, mut key, mut ops) =
+        (None, None, None, None, None, None);
     while let Some(arg) = args.next() {
-        if let Some(value) = arg.strip_prefix("--bind=") {
-            bind = value.to_string();
-        } else if arg == "--bind" {
-            bind = args
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("--bind needs an address"))?;
-        } else {
-            anyhow::bail!("unknown argument {arg:?}; usage: wavix-relay [--bind <addr:port>]");
+        let (name, inline) = match arg.split_once('=') {
+            Some((n, v)) => (n.to_string(), Some(v.to_string())),
+            None => (arg.clone(), None),
+        };
+        let mut value = |what: &str| -> anyhow::Result<String> {
+            inline
+                .clone()
+                .or_else(|| args.next())
+                .ok_or_else(|| anyhow::anyhow!("{what} needs a value"))
+        };
+        match name.as_str() {
+            "--dev" => dev = true,
+            "--tls-self-signed" => self_signed = true,
+            "--bind" => bind = Some(value("--bind")?),
+            "--jwks" => jwks = Some(PathBuf::from(value("--jwks")?)),
+            "--audience" => audience = Some(value("--audience")?),
+            "--tls-cert" => cert = Some(PathBuf::from(value("--tls-cert")?)),
+            "--tls-key" => key = Some(PathBuf::from(value("--tls-key")?)),
+            "--ops-bind" => ops = Some(value("--ops-bind")?.parse::<SocketAddr>()?),
+            _ => anyhow::bail!("unknown argument {arg:?}\n{USAGE}"),
         }
     }
-    Ok(bind.parse()?)
+    let bind: SocketAddr = bind.as_deref().unwrap_or(DEFAULT_BIND).parse()?;
+    if dev {
+        anyhow::ensure!(
+            jwks.is_none()
+                && audience.is_none()
+                && cert.is_none()
+                && key.is_none()
+                && !self_signed
+                && ops.is_none(),
+            "--dev is anonymous and self-signed; it takes no other option than --bind"
+        );
+        return Ok(Mode::Dev { bind });
+    }
+    let (Some(jwks), Some(audience)) = (jwks, audience) else {
+        anyhow::bail!(
+            "production mode needs --jwks and --audience (or pass --dev for local work)\n{USAGE}"
+        );
+    };
+    let tls = match (cert, key, self_signed) {
+        (Some(cert), Some(key), false) => Tls::Files { cert, key },
+        (None, None, true) => Tls::SelfSigned,
+        _ => anyhow::bail!("choose --tls-cert with --tls-key, or --tls-self-signed\n{USAGE}"),
+    };
+    Ok(Mode::Production {
+        bind,
+        jwks,
+        audience,
+        tls,
+        ops_bind: ops,
+    })
+}
+
+fn base_config(bind: SocketAddr, tls: &Tls) -> Config {
+    let mut config = Config::default();
+    config.listen.bind = Some(Bind::Addr(bind));
+    match tls {
+        Tls::SelfSigned => config.listen.tls.generate = vec!["localhost".into()],
+        Tls::Files { cert, key } => {
+            config.listen.tls.cert = vec![cert.clone()];
+            config.listen.tls.key = vec![key.clone()];
+        }
+    }
+    config.web.http.listen = Some(bind);
+    config
 }
 
 /// Self-signed `localhost` certificate, no authentication, QUIC on `bind` and
 /// the certificate fingerprint over HTTP on the same port (TCP).
 pub fn dev_config(bind: SocketAddr) -> Config {
-    let mut config = Config::default();
-    config.listen.bind = Some(Bind::Addr(bind));
-    config.listen.tls.generate = vec!["localhost".into()];
-    config.web.http.listen = Some(bind);
+    let mut config = base_config(bind, &Tls::SelfSigned);
     config.auth.public = vec![moq_auth::Pattern::all()];
     config
+}
+
+/// No public path: every session goes through the token admission hook.
+pub fn production_config(bind: SocketAddr, tls: &Tls) -> Config {
+    base_config(bind, tls)
 }
 
 #[cfg(test)]
@@ -48,33 +136,90 @@ mod tests {
     }
 
     #[test]
-    fn defaults_to_loopback_4443() {
+    fn dev_defaults_to_loopback_4443() {
         assert_eq!(
-            bind_from_args(args(&[])).unwrap().to_string(),
-            "127.0.0.1:4443"
+            parse_args(args(&["--dev"])).unwrap(),
+            Mode::Dev {
+                bind: "127.0.0.1:4443".parse().unwrap()
+            }
         );
     }
 
     #[test]
     fn reads_both_bind_forms() {
-        assert_eq!(
-            bind_from_args(args(&["--bind", "127.0.0.1:9000"]))
-                .unwrap()
-                .port(),
-            9000
-        );
-        assert_eq!(
-            bind_from_args(args(&["--bind=127.0.0.1:9001"]))
-                .unwrap()
-                .port(),
-            9001
-        );
+        for list in [
+            ["--dev", "--bind", "127.0.0.1:9000"],
+            ["--dev", "--bind=127.0.0.1:9000", ""],
+        ] {
+            let list: Vec<&str> = list.into_iter().filter(|s| !s.is_empty()).collect();
+            assert!(
+                matches!(parse_args(args(&list)), Ok(Mode::Dev { bind }) if bind.port() == 9000)
+            );
+        }
     }
 
     #[test]
-    fn refuses_unknown_arguments() {
-        assert!(bind_from_args(args(&["--nope"])).is_err());
-        assert!(bind_from_args(args(&["--bind"])).is_err());
+    fn no_flag_is_not_dev_and_needs_its_keys() {
+        assert!(parse_args(args(&[])).is_err());
+        assert!(parse_args(args(&["--bind", "127.0.0.1:1"])).is_err());
+        assert!(parse_args(args(&["--jwks", "k.json", "--tls-self-signed"])).is_err());
+        assert!(parse_args(args(&["--audience", "https://r", "--tls-self-signed"])).is_err());
+    }
+
+    #[test]
+    fn production_needs_a_certificate_choice() {
+        let base = ["--jwks", "k.json", "--audience", "https://r"];
+        let with = |extra: &[&str]| {
+            let mut v = base.to_vec();
+            v.extend_from_slice(extra);
+            parse_args(args(&v))
+        };
+        assert!(with(&[]).is_err());
+        assert!(with(&["--tls-cert", "c.pem"]).is_err());
+        assert!(
+            with(&[
+                "--tls-cert",
+                "c.pem",
+                "--tls-key",
+                "k.pem",
+                "--tls-self-signed"
+            ])
+            .is_err()
+        );
+        assert!(matches!(
+            with(&[
+                "--tls-cert",
+                "c.pem",
+                "--tls-key=k.pem",
+                "--ops-bind",
+                "127.0.0.1:9100"
+            ]),
+            Ok(Mode::Production {
+                tls: Tls::Files { .. },
+                ops_bind: Some(_),
+                ..
+            })
+        ));
+        assert!(matches!(
+            with(&["--tls-self-signed"]),
+            Ok(Mode::Production {
+                tls: Tls::SelfSigned,
+                ops_bind: None,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn dev_refuses_production_options() {
+        assert!(parse_args(args(&["--dev", "--jwks", "k.json"])).is_err());
+        assert!(parse_args(args(&["--dev", "--tls-self-signed"])).is_err());
+    }
+
+    #[test]
+    fn refuses_unknown_arguments_and_missing_values() {
+        assert!(parse_args(args(&["--nope"])).is_err());
+        assert!(parse_args(args(&["--dev", "--bind"])).is_err());
     }
 
     #[test]
@@ -84,5 +229,20 @@ mod tests {
         assert_eq!(config.listen.bind, Some(Bind::Addr(bind)));
         assert_eq!(config.listen.tls.generate, vec!["localhost".to_string()]);
         assert!(!config.auth.public.is_empty());
+    }
+
+    #[test]
+    fn production_config_has_no_public_path() {
+        let bind: SocketAddr = "127.0.0.1:4443".parse().unwrap();
+        let config = production_config(
+            bind,
+            &Tls::Files {
+                cert: "c.pem".into(),
+                key: "k.pem".into(),
+            },
+        );
+        assert!(config.auth.public.is_empty());
+        assert_eq!(config.listen.tls.cert, vec![PathBuf::from("c.pem")]);
+        assert!(config.listen.tls.generate.is_empty());
     }
 }
