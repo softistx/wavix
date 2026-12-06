@@ -142,6 +142,11 @@ pub struct Cidr {
 }
 
 impl Cidr {
+    /// True for `0.0.0.0/0` and `::/0`, which match every address.
+    pub fn matches_everything(&self) -> bool {
+        self.prefix == 0
+    }
+
     pub fn contains(&self, ip: IpAddr) -> bool {
         match (self.addr, ip.to_canonical()) {
             (IpAddr::V4(net), IpAddr::V4(ip)) => {
@@ -173,8 +178,16 @@ impl std::str::FromStr for Cidr {
             .trim()
             .parse()
             .map_err(|_| format!("{text:?} is not an IP address or a CIDR range"))?;
-        let addr = addr.to_canonical();
-        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let mapped = matches!(addr, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some());
+        let canonical = addr.to_canonical();
+        // The prefix counts the 96 bits of `::ffff:0:0/96` for a mapped address.
+        let max = if mapped {
+            128
+        } else if canonical.is_ipv4() {
+            32
+        } else {
+            128
+        };
         let prefix = match prefix {
             None => max,
             Some(p) => p
@@ -184,7 +197,19 @@ impl std::str::FromStr for Cidr {
                 .filter(|p| *p <= max)
                 .ok_or_else(|| format!("{text:?} has a bad prefix length"))?,
         };
-        Ok(Self { addr, prefix })
+        // Peers are matched in their IPv4 form, so a mapped range is written
+        // as the IPv4 range it covers: `::ffff:10.0.0.0/104` is `10.0.0.0/8`.
+        let prefix = if mapped {
+            prefix.checked_sub(96).ok_or_else(|| {
+                format!("{text:?} is shorter than /96 and cannot be mapped to IPv4")
+            })?
+        } else {
+            prefix
+        };
+        Ok(Self {
+            addr: canonical,
+            prefix,
+        })
     }
 }
 
@@ -441,6 +466,17 @@ mod tests {
         assert!(v6.contains("fd12::1".parse().unwrap()));
         // An IPv4 peer seen through a dual-stack socket still matches.
         assert!(one.contains("::ffff:172.18.0.2".parse().unwrap()));
+        let mapped: Cidr = "::ffff:10.1.0.0/112".parse().unwrap();
+        assert!(mapped.contains("10.1.200.3".parse().unwrap()));
+        assert!(mapped.contains("::ffff:10.1.200.3".parse().unwrap()));
+        assert!(!mapped.contains("10.2.0.1".parse().unwrap()));
+        let mapped_one: Cidr = "::ffff:172.18.0.2".parse().unwrap();
+        assert!(mapped_one.contains("172.18.0.2".parse().unwrap()));
+        assert!(!mapped_one.contains("172.18.0.3".parse().unwrap()));
+        assert!("::ffff:10.0.0.0/80".parse::<Cidr>().is_err());
+        assert!("0.0.0.0/0".parse::<Cidr>().unwrap().matches_everything());
+        assert!("::/0".parse::<Cidr>().unwrap().matches_everything());
+        assert!(!mapped.matches_everything());
         let all: Cidr = "0.0.0.0/0".parse().unwrap();
         assert!(all.contains("203.0.113.9".parse().unwrap()));
         for bad in ["nope", "10.0.0.0/33", "10.0.0.0/x", "::1/129"] {

@@ -48,13 +48,19 @@ export interface TransportTokens {
 
 export interface Minter {
   mint(input: MintInput): Promise<string>;
-  /** Two tokens for the same grant, for a client that races its transports. */
+  /**
+   * Two tokens for the same grant, for a client that races its transports.
+   * This is the user's call: it refuses `sub: "agent"`, the id only the agent's
+   * own token (`mint`) carries, so a user can never publish as the agent.
+   */
   mintForTransports(input: MintInput): Promise<TransportTokens>;
   /** The public key to mount in the relay's JWKS. */
   publicJwk(): PublicJwk;
   /** The ready-made JWKS document for this one key. */
   jwks(): { keys: PublicJwk[] };
 }
+
+const AGENT_ID = "agent";
 
 function encode(value: unknown): string {
   return Buffer.from(JSON.stringify(value)).toString("base64url");
@@ -108,6 +114,9 @@ export async function createMinter(options: MinterOptions): Promise<Minter> {
   return {
     mint,
     async mintForTransports(input) {
+      if (input.sub === AGENT_ID) {
+        throw new Error(`cannot mint a user token: "${AGENT_ID}" is the agent's id`);
+      }
       const [webtransport, websocket] = await Promise.all([mint(input), mint(input)]);
       return { webtransport, websocket };
     },

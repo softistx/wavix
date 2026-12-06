@@ -19,7 +19,9 @@ pub const CATALOG: &str =
 
 /// How long a fresh connection must stay open to count as admitted.
 const ADMISSION_GRACE: Duration = Duration::from_millis(300);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Shorter than the shutdown grace (5 s, `main.rs`), so a start still dialling
+/// the relay cannot keep the agent from stopping.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// The relay learns of the user's broadcast a moment after the user connects,
 /// so the agent asks again at this pace until it is routable.
 const RETRY_EVERY: Duration = Duration::from_millis(250);

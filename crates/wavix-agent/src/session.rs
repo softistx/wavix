@@ -185,11 +185,15 @@ fn wire(event: VadEvent) -> Event {
 }
 
 /// Hands audio to the speech to text, counting what it was too far behind to take.
-fn feed(stt: &SttWorker, metrics: &Metrics, samples: Vec<f32>) {
-    if !stt.audio(samples) {
+/// False when the audio was dropped: the caller ends the utterance there
+/// instead of leaving a silent hole in the middle of it.
+fn feed(stt: &SttWorker, metrics: &Metrics, samples: Vec<f32>) -> bool {
+    let accepted = stt.audio(samples);
+    if !accepted {
         metrics.stt_dropped();
     }
     metrics.stt_backlog(stt.backlog_ms());
+    accepted
 }
 
 /// Runs the session until it ends. `stop` ends it from outside.
@@ -384,7 +388,7 @@ pub async fn run(
                             stt.begin(turn);
                             let mut lead = std::mem::take(&mut preroll);
                             lead.extend_from_slice(&samples);
-                            feed(&stt, &metrics, lead);
+                            let _ = feed(&stt, &metrics, lead);
                             feeding = true;
                             fed = true;
                         }
@@ -394,7 +398,7 @@ pub async fn run(
                         } => {
                             slot.observe(speech_ms);
                             if feeding && !fed {
-                                feed(&stt, &metrics, samples.clone());
+                                let _ = feed(&stt, &metrics, samples.clone());
                             }
                             fed = true;
                             if feeding && !counts {
@@ -416,7 +420,14 @@ pub async fn run(
                     }
                 }
                 if feeding && !fed {
-                    feed(&stt, &metrics, samples.clone());
+                    if !feed(&stt, &metrics, samples.clone()) {
+                        // The model is too far behind: end the utterance here
+                        // with what it has (a forced final); the rest of the
+                        // speech is not fed, so no hole is left in the middle.
+                        turn_end = Some(std::time::Instant::now());
+                        stt.finish();
+                        feeding = false;
+                    }
                 } else if !feeding {
                     preroll.extend_from_slice(&samples);
                     if preroll.len() > PREROLL_SAMPLES {

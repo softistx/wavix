@@ -110,6 +110,11 @@ are safe).
   sessions already. End the old ones (a tab left open) or raise it.
 - `relay-full`: `--max-sessions` (256) reached. Add capacity.
 
+A trusted proxy of `0.0.0.0/0` or `::/0` makes the relay trust every peer's
+forwarded address, so any client can dodge `rate-limited`. The relay logs a
+warning at start; list only your proxy's address or range. An IPv4-mapped range
+(`::ffff:10.0.0.0/104`) is read as the IPv4 range it covers (`10.0.0.0/8`).
+
 ## Starting the agent (control API)
 
 Your API calls `POST /sessions` on the agent. The answer is `{ "error": "<code>" }`
@@ -258,6 +263,16 @@ If neither connects (`connect-failed`):
   last `**` any run).
 
 ## No sound, or sound cuts
+
+### Words missing from a long utterance (`wavix_agent_stt_dropped_total` grows)
+
+The speech-to-text model fell more than 20 s behind real time (an overloaded
+machine, or a model too slow for the load), so the agent dropped audio. It never
+leaves a silent hole in the middle of a sentence: at the first drop it ends the
+current utterance with what the model has (a forced final transcript), and the
+rest of that speech is not transcribed. A turn the VAD cancelled has its queued
+audio skipped, not decoded. Fix the load: fewer sessions per agent, or a faster
+machine; `wavix_agent_stt_backlog_max_ms` shows how close to the limit it runs.
 
 - The page must have had a user gesture before `start()`; start from a click.
 - The agent started without `--models-dir` answers in text only (no audio

@@ -183,7 +183,7 @@ export function createVoiceController(
       },
       onAgentLeft: () => {
         if (signal.aborted) return;
-        if (connection) agentLeft();
+        if (connection) deferAgentLeft(connection, signal);
         else early = { reason: null };
       },
     });
@@ -202,6 +202,19 @@ export function createVoiceController(
     connection = next;
     next.setMuted(muted);
     set({ state: agentState, transport: next.transport, error: undefined });
+  }
+
+  /**
+   * A dropped link also ends the agent's broadcast, and the two reports can
+   * arrive in either order. Agent-left is final only while the link is still
+   * open one tick later: a drop that settles `closed` with an error in between
+   * reconnects instead of ending the call.
+   */
+  function deferAgentLeft(lost: VoiceConnection, signal: AbortSignal): void {
+    setTimeout(() => {
+      if (signal.aborted || connection !== lost) return;
+      agentLeft();
+    }, 0);
   }
 
   /** The agent's broadcast ended: the session is over, the microphone is released. */

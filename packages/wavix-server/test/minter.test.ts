@@ -103,6 +103,15 @@ describe("createMinter", () => {
 });
 
 describe("mintForTransports", () => {
+  test("refuses to mint a user token with the agent's id", async () => {
+    const minter = await createMinter(options());
+    await expect(minter.mintForTransports({ ...input, sub: "agent" })).rejects.toThrow(
+      "agent's id",
+    );
+    // The agent's own token is minted with `mint`.
+    await expect(minter.mint({ ...input, sub: "agent", pubs: ["agent"] })).resolves.toBeString();
+  });
+
   test("two tokens with the same grant and two jtis", async () => {
     const minter = await createMinter({ ...options(), now: () => 1000 });
     const tokens = await minter.mintForTransports(input);
