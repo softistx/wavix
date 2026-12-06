@@ -1,0 +1,5 @@
+[
+  { "sequence": 0, "timestamp": 0, "bytes": "0000000000000000" },
+  { "sequence": 1, "timestamp": 960, "bytes": "00000001000003c0" },
+  { "sequence": 4294967295, "timestamp": 4294967295, "bytes": "ffffffffffffffff" }
+]

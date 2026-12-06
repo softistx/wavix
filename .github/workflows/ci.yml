@@ -1,0 +1,64 @@
+name: CI
+
+# One light job, on pull requests only (never on push). Browser runs and model
+# downloads never happen here.
+on:
+  pull_request:
+    branches: [develop, "feat/**"]
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: What changed
+        id: changed
+        run: |
+          base="origin/${{ github.base_ref }}"
+          files="$(git diff --name-only "$base"...HEAD)"
+          echo "$files"
+          if echo "$files" | grep -qE '^(crates/|Cargo\.(toml|lock)$)'; then echo "rust=true" >> "$GITHUB_OUTPUT"; fi
+          if echo "$files" | grep -qE '^(packages/|examples/|package\.json$|bun\.lock$|biome\.json$|tsconfig)'; then echo "ts=true" >> "$GITHUB_OUTPUT"; fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.changed.outputs.rust == 'true'
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        if: steps.changed.outputs.rust == 'true'
+      - name: Rust
+        if: steps.changed.outputs.rust == 'true'
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+      - uses: oven-sh/setup-bun@v2
+        if: steps.changed.outputs.ts == 'true'
+        with:
+          bun-version: 1.4.5
+      - uses: actions/cache@v4
+        if: steps.changed.outputs.ts == 'true'
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+      - name: TypeScript
+        if: steps.changed.outputs.ts == 'true'
+        run: |
+          bun install --frozen-lockfile
+          bunx biome ci .
+          bun run typecheck
+          bun run build
+          bun test
