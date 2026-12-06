@@ -73,3 +73,9 @@ key, switching `kid`, and removing the old key after 60 seconds.
 - A token is single use (`jti`): mint a new one for every connection attempt, and
   use `mintForTransports` for a client that races WebTransport and WebSocket.
 - `verifyToken` applies the relay's rules in TypeScript, for tests and tools.
+
+## Next
+
+[Add a voice agent to your app](../../docs/guide/add-a-voice-agent.md) walks
+through minting, starting the agent, the brain endpoint and the React hook;
+[troubleshooting](../../docs/troubleshooting.md) lists every refusal reason.

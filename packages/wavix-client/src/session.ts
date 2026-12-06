@@ -103,6 +103,15 @@ export class Session {
     return this.info.fallbackReason;
   }
 
+  /**
+   * Settles when the session ends: `null` for a clean close (this side or the
+   * relay's), an `Error` when the relay closed it with a code or the transport
+   * failed. Never rejects.
+   */
+  get closed(): Promise<Error | null> {
+    return this.#connection.closed;
+  }
+
   /** The transport in use (`webtransport` or `websocket`). */
   get transport(): string {
     return this.#connection.transport;

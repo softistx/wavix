@@ -15,18 +15,7 @@
     </style>
   </head>
   <body>
-    <h1>Wavix agent</h1>
-    <p>Speak: the agent hears you, answers aloud, and reports each step.</p>
-    <button id="start" type="button">Start</button>
-    <button id="stop" type="button" disabled>Stop</button>
-    <dl>
-      <dt>Status</dt><dd id="status">idle</dd>
-      <dt>Agent</dt><dd><span id="state" data-speaking="false">-</span></dd>
-      <dt>Turns heard</dt><dd id="turns">0</dd>
-      <dt>Reply audio</dt><dd id="heard">none yet</dd>
-    </dl>
-    <h2>Events</h2>
-    <ol id="log" aria-live="polite"></ol>
-    <script type="module" src="./src/main.ts"></script>
+    <div id="root"></div>
+    <script type="module" src="./src/main.tsx"></script>
   </body>
 </html>

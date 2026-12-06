@@ -12,7 +12,7 @@ Wavix is a small stack you run yourself:
 - **@softistx/wavix-client**, **@softistx/wavix-server**, **@softistx/wavix-react**:
   the browser session, token minting on your API, and React hooks.
 
-Status: v0 is being built. Read [the architecture](docs/architecture.md), the
+Status: v0 is being built. Start with [adding a voice agent](docs/guide/add-a-voice-agent.md) and [troubleshooting](docs/troubleshooting.md). Read [the architecture](docs/architecture.md), the
 [decisions](docs/adr/) and [the roadmap](docs/roadmap.md).
 
 ## License
