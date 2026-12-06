@@ -72,7 +72,8 @@ See ADR 0001.
 ### 2.2 Framing of audio
 
 - Codec: **Opus**, 48 kHz mono, 20 ms frames, 16–24 kbit/s, **DTX on**
-  (silence costs about one frame every 400 ms), in-band FEC on.
+  (silence costs about one frame every 400 ms), in-band FEC on (both set on the encoder in
+  `crates/wavix-agent/src/publish.rs`, with an expected loss of 5 %).
 - One Opus frame is one MoQ **object**. A **group** is one talk spurt (the
   publisher starts a new group after a silence or after a barge-in), so a late
   subscriber or a subscriber that skipped ahead starts at a clean boundary.
@@ -111,7 +112,8 @@ whether it ended a turn),
 `transcript` (`partial` / `final` user text), `reply` (text being spoken, by
 sentence), `interrupted` (`groupId`, `playedMs`), `latency` (per-stage
 milliseconds of the last turn), `error` (a code, never a provider's text),
-`ping` / `pong` (round-trip probes for the echo page and the metrics).
+`ping` / `pong` (round-trip probes for the echo page). The probes do not feed
+client metrics in v0: see section 11.
 
 The agent writes the events of one turn into one MoQ group (a new group starts
 at each `speech` start, or after 64 events), because a subscriber that falls
@@ -135,7 +137,7 @@ library can mint or read it. Header: `{ alg: "EdDSA", typ: "wavix+jwt", kid }`.
 | `jti`  | random id (the relay keeps a short replay set for the token's lifetime) |
 | `room` | the room                                                                |
 | `pubs` | broadcast paths the holder may publish (relative to the room), e.g. `["u-42"]`; `*` is one segment, `**` any run |
-| `subs` | broadcast paths the holder may subscribe to, e.g. `["agent/*"]` |
+| `subs` | broadcast paths the holder may subscribe to, e.g. `["agent"]` |
 | `lim`  | optional limits: `maxKbps` (media rate the session may publish, enforced by the relay, lowered by the operator's ceiling), `maxSeconds` (session length, default 7200) |
 
 `pubs` and `subs` name **broadcasts**, not tracks, because the relay authorizes
@@ -178,7 +180,7 @@ See ADR 0003.
    shared bearer secret held in a file) with the agent token, the room, the
    brain URL key and the language.
 2. The browser connects to the relay with its token and publishes `u-<id>/audio`;
-   it subscribes to `agent/*`.
+   it subscribes to `agent`.
 3. The agent connects, subscribes to `u-<id>/audio`, publishes `agent/audio` and
    `agent/events`.
 4. Either side leaving ends the room; the agent stops after 30 s alone.
@@ -194,7 +196,7 @@ See ADR 0003.
   (the library defaults are 500 ms in `@moq/net` and 200 ms in `moq-native`),
   and remembers per relay (origin and path, not the token) when the WebSocket
   won, so the next race starts it at once. Every fallback increments `wavix_client_fallback_total{reason}`
-  (reported by the client through the `events` track at session end).
+  (kept in the client for now; reporting it through the `events` track is on the roadmap, not in v0).
 - **Safari**: Safari ships WebTransport since **26.4 (March 2026)**, but the
   moq-dev client keeps Safari on the WebSocket path because WebKit bugs stall
   long sessions. Wavix follows the library: Safari users get the WebSocket path
@@ -375,8 +377,11 @@ named with the house telemetry conventions; TypeScript packages use
   stage of section 9), `wavix_agent_first_audio_ms`, `wavix_agent_barge_in_total`,
   `wavix_agent_brain_errors_total{code}`. The speech-to-text real-time factor
   (`wavix_agent_rtf{model}`) is logged for now, not exported.
-- Client: `fallback_total{reason}`, `rtt_ms`, `jitter_ms`, reported through
-  `events` and counted by the agent.
+- Agent, also: `wavix_agent_stt_dropped_total` (audio dropped when the
+  speech-to-text backlog passes 20 s) and `wavix_agent_stt_backlog_max_ms`.
+- Client: `fallback_total{reason}`, `rtt_ms`, `jitter_ms`. **Not implemented in
+  v0**: the client does not report them through `events` or ping/pong and the
+  agent does not count them; this is on the roadmap.
 
 ## 12. Threat model
 

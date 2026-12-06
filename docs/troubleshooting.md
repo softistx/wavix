@@ -124,7 +124,7 @@ with a status.
 | `400 unsupported-language` | no voice for `language`; English and French are built in. |
 | `503 busy` | the agent holds `--max-sessions` (4) sessions already. Stop idle ones (`DELETE /sessions/{id}`) or add an agent. |
 | `502 relay-unreachable` | the agent could not join the relay (its log line says why: a refused token, a wrong `relay`, TLS). The agent's token is single use: do not reuse one. |
-| `503 vad-unavailable`, `503 stt-unavailable` | a model failed to load. Run `scripts/fetch-models.sh` and check `--models-dir`. |
+| `503 vad-unavailable`, `503 stt-unavailable` | a model failed to load. Run `scripts/fetch-models.ts` and check `--models-dir`. |
 | `404 no-such-session` | `DELETE /sessions/{id}` for a session that already ended. Harmless. |
 
 A session also ends by itself with the reason `alone` (30 s with nobody in the

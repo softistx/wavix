@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use moq_auth::{Grant, Patterns, Request};
 use wavix_proto::{Claims, Jwks, TokenError, VerifyOptions};
 
-use crate::limits::Limits;
+use crate::limits::{Limits, SubKey};
 
 /// How often the JWKS file is looked at for a change.
 const RELOAD_EVERY: Duration = Duration::from_secs(2);
@@ -22,6 +22,11 @@ struct ReplaySet {
 }
 
 impl ReplaySet {
+    /// Whether `jti` is recorded and still inside its lifetime.
+    fn contains(&self, jti: &str, now: u64) -> bool {
+        self.seen.get(jti).is_some_and(|expiry| *expiry >= now)
+    }
+
     /// Records `jti` until `until`; `false` when it was already recorded.
     fn insert(&mut self, jti: &str, until: u64, now: u64) -> bool {
         if now >= self.last_prune + 10 {
@@ -111,10 +116,14 @@ pub struct TokenAuth {
 /// What a verified token admits, and what the admission layer needs of it.
 pub struct Decision {
     pub grant: Grant,
-    /// The participant id, the key of the sessions-per-`sub` cap.
-    pub sub: String,
+    /// Whose sessions the per-participant cap counts this one with.
+    pub sub: SubKey,
     /// The token's own `lim.maxKbps`.
     pub token_kbps: Option<u32>,
+    /// The token's `jti` and the time until which it must stay recorded.
+    /// [`TokenAuth::record`] burns it, once the session is really admitted.
+    jti: String,
+    until: u64,
 }
 
 impl TokenAuth {
@@ -150,12 +159,31 @@ impl TokenAuth {
     }
 
     /// Decides a session at unix time `now`: the grant, or the refusal label.
+    /// The token is burnt, as an admitted session burns it.
     #[cfg(test)]
     pub fn decide(&self, request: &Request, now: u64) -> Result<Grant, &'static str> {
-        self.decide_full(request, now).map(|d| d.grant)
+        let decision = self.decide_full(request, now)?;
+        self.record(&decision, now)?;
+        Ok(decision.grant)
     }
 
-    /// Like `decide`, with the claims the limits need.
+    /// Burns the token's `jti`. Called once every limit has said yes, so a
+    /// session a limit refused leaves its token usable for a retry.
+    pub fn record(&self, decision: &Decision, now: u64) -> Result<(), &'static str> {
+        if self
+            .replay
+            .lock()
+            .expect("replay lock")
+            .insert(&decision.jti, decision.until, now)
+        {
+            Ok(())
+        } else {
+            Err("replayed")
+        }
+    }
+
+    /// Verifies the token and builds its grant, with the claims the limits
+    /// need. Nothing is recorded: see [`Self::record`].
     pub fn decide_full(&self, request: &Request, now: u64) -> Result<Decision, &'static str> {
         let token = presented_token(request).ok_or("no-token")?;
         let claims = wavix_proto::verify(&token, &self.keys.current(), &self.options, now)
@@ -164,19 +192,21 @@ impl TokenAuth {
             return Err("wrong-room");
         }
         let until = claims.exp.saturating_add(self.options.skew_secs);
-        if !self
+        if self
             .replay
             .lock()
             .expect("replay lock")
-            .insert(&claims.jti, until, now)
+            .contains(&claims.jti, now)
         {
             return Err("replayed");
         }
         let grant = grant_for(&claims, now, &self.limits).ok_or("bad-claims")?;
         Ok(Decision {
             grant,
-            sub: claims.sub.clone(),
+            sub: SubKey::new(&claims.iss, &claims.sub, &claims.room),
             token_kbps: claims.lim.as_ref().and_then(|l| l.max_kbps),
+            jti: claims.jti.clone(),
+            until,
         })
     }
 

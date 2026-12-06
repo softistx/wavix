@@ -5,7 +5,7 @@ Talk to the agent, hear it answer, and watch its `state`, `speech`, `transcript`
 
 ```sh
 cargo run -p wavix-relay -- --dev &
-scripts/fetch-models.sh
+scripts/fetch-models.ts
 head -c 32 /dev/urandom | base64 > /tmp/wavix-secret
 # A stand-in brain that echoes what it heard (see @softistx/wavix-server's createFakeBrain)
 bun -e 'import { createFakeBrain } from "./packages/wavix-server/src"; const b = createFakeBrain(); Bun.serve({ port: 8788, fetch: (r) => b.handle(r) })' &

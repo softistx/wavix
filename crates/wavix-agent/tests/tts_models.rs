@@ -1,7 +1,7 @@
 //! The real voices (Piper French, Kokoro English): each sentence is
 //! synthesized, resampled to 16 kHz and read back by Parakeet; the word error
 //! rate bounds how intelligible the voice is. Runs when
-//! `scripts/fetch-models.sh` has fetched the models and `espeak-ng` is
+//! `scripts/fetch-models.ts` has fetched the models and `espeak-ng` is
 //! installed; says so and skips otherwise.
 
 #![cfg(all(feature = "parakeet", feature = "piper", feature = "kokoro"))]
@@ -32,7 +32,7 @@ fn available(files: &[&str]) -> Option<PathBuf> {
         || !MODEL_FILES.iter().all(|f| dir.join(f).exists())
     {
         eprintln!(
-            "SKIPPED: model files are absent from {}; run scripts/fetch-models.sh",
+            "SKIPPED: model files are absent from {}; run scripts/fetch-models.ts",
             dir.display()
         );
         return None;

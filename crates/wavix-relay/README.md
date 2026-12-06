@@ -76,10 +76,24 @@ a limit off, except `max_sessions`).
 | Flag | Default | What it does |
 | ---- | ------- | ------------ |
 | `--max-kbps` | 256 | ceiling on the media a session publishes, averaged over 5 s; a token's `lim.maxKbps` can only lower it. A session over it is closed (`sessions_ended{reason="bitrate"}`) |
-| `--max-sessions-per-sub` | 4 | live sessions one `sub` may hold; the next is refused (`limit_refused{reason="too-many-sessions"}`) |
+| `--max-sessions-per-sub` | 4 | live sessions one participant (`iss` and `sub`) may hold; the next is refused (`limit_refused{reason="too-many-sessions"}`). The agent (`sub` `agent`) is the same participant in every room, so it is counted per room |
 | `--max-session-secs` | 7200 | session length; a token's `lim.maxSeconds` can only shorten it (`sessions_ended{reason="duration"}`) |
 | `--connections-per-minute` | 60 | sessions one source address may open per minute (`limit_refused{reason="rate-limited"}`) |
 | `--max-sessions` | 256 | live sessions on the relay (`limit_refused{reason="relay-full"}`) |
+| `--trusted-proxy` | none | an IP or CIDR range, repeatable (`WAVIX_RELAY_TRUSTED_PROXIES`, comma separated; `trusted_proxies = [...]` in the file): WebSocket sessions from it skip the per-address rate (see below) |
+
+**Behind a proxy.** The relay sees the peer address of the TCP connection, and
+the `moq-relay` library does not hand it the `X-Forwarded-For` header. Behind a
+TLS-terminating proxy or tunnel every WebSocket client therefore shows up with
+the proxy's address and would share one `--connections-per-minute` bucket.
+List the proxy with `--trusted-proxy` (for example the Docker bridge range,
+`172.18.0.0/16`): WebSocket sessions from it are not counted per address. They
+are still bound by the token, the sessions-per-participant cap and
+`--max-sessions`. WebTransport sessions come straight from the client and are
+always counted per address.
+
+A token is burnt (`replayed` on a second use) only once the session is
+admitted: a session refused by a limit leaves its token usable for a retry.
 
 The bitrate cap counts bytes received from the publisher; what a session
 receives is not capped. QUIC address validation (Retry) is not a setting of the

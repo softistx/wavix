@@ -24,7 +24,7 @@ pub struct SileroVad {
 }
 
 impl SileroVad {
-    /// Loads the model file (see `scripts/fetch-models.sh`).
+    /// Loads the model file (see `scripts/fetch-models.ts`).
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let session = Session::builder(environment()?)
             .map_err(ort_err)?

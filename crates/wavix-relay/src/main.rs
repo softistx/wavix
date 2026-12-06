@@ -45,9 +45,10 @@ async fn main() -> anyhow::Result<()> {
             let admissions = relay
                 .admissions()
                 .ok_or_else(|| anyhow::anyhow!("the relay refused to hand over its admissions"))?;
-            let admitter = admit::Admitter::new(
+            let admitter = admit::Admitter::behind(
                 token_auth.clone(),
                 p.limits,
+                p.trusted_proxies.clone(),
                 Arc::new(metrics::Metrics::default()),
                 relay.cluster().stats.clone(),
             );

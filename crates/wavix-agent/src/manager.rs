@@ -55,6 +55,43 @@ struct Entry {
     stop: Arc<Notify>,
 }
 
+/// Most finished sessions kept for `ended()`; older ones are dropped.
+const ENDED_KEPT: usize = 256;
+
+fn record_end(ended: &Mutex<Vec<(String, EndReason)>>, id: String, reason: EndReason) {
+    let mut ended = ended.lock().expect("ended lock");
+    if ended.len() >= ENDED_KEPT {
+        ended.remove(0);
+    }
+    ended.push((id, reason));
+}
+
+/// A reserved slot, given back when dropped unless the session task took it
+/// over. A request cancelled while it dials (the client hung up) would
+/// otherwise keep its slot forever.
+struct Reservation {
+    live: Arc<Mutex<HashMap<String, Entry>>>,
+    id: String,
+    armed: bool,
+}
+
+impl Reservation {
+    /// The session task now owns the slot and removes it itself.
+    fn hand_over(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(mut live) = self.live.lock()
+        {
+            live.remove(&self.id);
+        }
+    }
+}
+
 /// Runs sessions up to `max` at a time.
 pub struct Manager {
     max: usize,
@@ -132,12 +169,13 @@ impl Manager {
             );
             id
         };
-        let release = |why: StartError| {
-            self.live.lock().expect("sessions lock").remove(&id);
-            why
+        let reservation = Reservation {
+            live: self.live.clone(),
+            id: id.clone(),
+            armed: true,
         };
         let Some(brain) = self.brains.get(&request.brain) else {
-            return Err(release(StartError::UnknownBrain));
+            return Err(StartError::UnknownBrain);
         };
         // No voices at all: the agent answers in text (development without
         // models). Voices without this language: the session is refused.
@@ -146,17 +184,17 @@ impl Manager {
         } else {
             match self.voices.for_tag(&request.language) {
                 Some(voice) => Some(voice),
-                None => return Err(release(StartError::NoVoice)),
+                None => return Err(StartError::NoVoice),
             }
         };
         let vad = self
             .vads
             .make()
-            .map_err(|e| release(StartError::Vad(e.to_string())))?;
+            .map_err(|e| StartError::Vad(e.to_string()))?;
         let stt = self
             .stts
             .make(&request.language)
-            .map_err(|e| release(StartError::Stt(e.to_string())))?;
+            .map_err(|e| StartError::Stt(e.to_string()))?;
         let context = SessionContext {
             session: id.clone(),
             room: request.room.clone(),
@@ -166,7 +204,7 @@ impl Manager {
             .connector
             .connect(request)
             .await
-            .map_err(|e| release(StartError::Connect(e.to_string())))?;
+            .map_err(|e| StartError::Connect(e.to_string()))?;
         let stop = self
             .live
             .lock()
@@ -180,6 +218,7 @@ impl Manager {
         let options = self.options;
         let metrics = self.metrics.clone();
         let task_id = id.clone();
+        reservation.hand_over();
         tokio::spawn(async move {
             let parts = Parts {
                 vad,
@@ -191,7 +230,7 @@ impl Manager {
             };
             let reason = run(link, parts, clock, options, stop).await;
             live.lock().expect("sessions lock").remove(&task_id);
-            ended.lock().expect("ended lock").push((task_id, reason));
+            record_end(&ended, task_id, reason);
         });
         Ok(id)
     }
@@ -214,6 +253,18 @@ impl Manager {
         for entry in self.live.lock().expect("sessions lock").values() {
             entry.stop.notify_one();
         }
+    }
+
+    /// Ends every session and waits, at most `wait`, for them to finish, so a
+    /// shutdown closes each room's audio group instead of cutting the link.
+    /// Returns how many were still running when the wait ran out.
+    pub async fn drain(&self, wait: std::time::Duration) -> usize {
+        self.stop_all();
+        let deadline = tokio::time::Instant::now() + wait;
+        while self.active() > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        self.active()
     }
 }
 
@@ -256,5 +307,117 @@ pub struct ParakeetFactory(pub Arc<crate::stt::Parakeet>);
 impl SttFactory for ParakeetFactory {
     fn make(&self, _: &str) -> anyhow::Result<Box<dyn SpeechToText>> {
         Ok(Box::new(crate::stt::ChunkedStt::new(self.0.recognizer())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{ManualClock, ScriptedBrain, one_brain};
+
+    /// A connector that never answers (a relay that accepts and stalls).
+    struct Stalled;
+    impl Connector for Stalled {
+        fn connect(
+            &self,
+            _: StartRequest,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<Link>> + Send>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    fn manager(max: usize) -> Manager {
+        Manager::new(
+            max,
+            Arc::new(Stalled),
+            Arc::new(RmsFactory),
+            Arc::new(NoSttFactory),
+            one_brain("main", ScriptedBrain::default()),
+            Voices::new(),
+            Arc::new(ManualClock::default()),
+            Options::default(),
+        )
+    }
+
+    fn request() -> StartRequest {
+        StartRequest {
+            token: "a.b.c".into(),
+            relay: url::Url::parse("https://relay.test/wavix/pilot/r-1").unwrap(),
+            room: "r-1".into(),
+            user: "u-1".into(),
+            brain: "main".into(),
+            language: "fr".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_dropped_while_dialling_gives_its_slot_back() {
+        let manager = manager(1);
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            manager.start(request()),
+        )
+        .await;
+        assert!(waited.is_err(), "the connector never answers");
+        assert_eq!(manager.active(), 0, "the cancelled start freed its slot");
+        let again = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            manager.start(request()),
+        )
+        .await;
+        assert!(again.is_err(), "the slot is reusable, not Busy");
+    }
+
+    /// A connector whose link stays open and silent.
+    struct Open;
+    impl Connector for Open {
+        fn connect(
+            &self,
+            _: StartRequest,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<Link>> + Send>> {
+            Box::pin(async {
+                let (tx, inbound) = tokio::sync::mpsc::channel(1);
+                let (events, rx) = tokio::sync::mpsc::channel(8);
+                std::mem::forget(tx);
+                std::mem::forget(rx);
+                Ok(Link {
+                    inbound,
+                    events,
+                    audio: None,
+                    guard: Box::new(()),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_stops_every_session_and_waits_for_them() {
+        let mut manager = manager(4);
+        manager.connector = Arc::new(Open);
+        manager.start(request()).await.unwrap();
+        manager.start(request()).await.unwrap();
+        assert_eq!(manager.active(), 2);
+        let left = manager.drain(std::time::Duration::from_secs(2)).await;
+        assert_eq!(left, 0);
+        assert_eq!(manager.active(), 0);
+        assert_eq!(manager.ended().len(), 2);
+        assert!(
+            manager
+                .ended()
+                .iter()
+                .all(|(_, r)| *r == EndReason::Stopped)
+        );
+    }
+
+    #[test]
+    fn the_ended_list_is_bounded_and_keeps_the_newest() {
+        let ended = Mutex::new(Vec::new());
+        for i in 0..ENDED_KEPT + 10 {
+            record_end(&ended, format!("s-{i}"), EndReason::Stopped);
+        }
+        let ended = ended.lock().unwrap();
+        assert_eq!(ended.len(), ENDED_KEPT);
+        assert_eq!(ended[0].0, "s-10");
+        assert_eq!(ended.last().unwrap().0, format!("s-{}", ENDED_KEPT + 9));
     }
 }

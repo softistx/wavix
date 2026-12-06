@@ -20,6 +20,8 @@ services:
       dockerfile: crates/wavix-relay/Dockerfile
     image: wavix-relay:local
     restart: unless-stopped
+    # A minimal init as PID 1 forwards the stop signal and reaps children.
+    init: true
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -28,6 +30,10 @@ services:
       - --audience=${WAVIX_AUDIENCE:?set the origin tokens are minted for}
       - --tls-cert=/etc/wavix/tls/fullchain.pem
       - --tls-key=/etc/wavix/tls/privkey.pem
+      # The WebSocket fallback reaches the relay through the host's proxy or
+      # tunnel; name its address (or the bridge's range) so its clients do not
+      # share one per-address rate. See crates/wavix-relay/README.md.
+      # - --trusted-proxy=172.18.0.0/16
     ports:
       # QUIC / WebTransport.
       - "443:4443/udp"
@@ -50,13 +56,14 @@ services:
 
   # The voice agent. Its control API (7451) is for the app's server on this
   # host only: it carries session tokens and /metrics, so it is published on the loopback only.
-  # The models (scripts/fetch-models.sh) and the secrets are mounted, never baked in.
+  # The models (scripts/fetch-models.ts) and the secrets are mounted, never baked in.
   agent:
     build:
       context: ..
       dockerfile: crates/wavix-agent/Dockerfile
     image: wavix-agent:local
     restart: unless-stopped
+    init: true
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

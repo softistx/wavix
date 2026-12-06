@@ -2,7 +2,7 @@
 #   docker build -f crates/wavix-agent/Dockerfile -t wavix-agent .
 # Both base images are pinned by digest; bump them together with the relay's.
 # The models are never baked in: mount them read-only at /models
-# (scripts/fetch-models.sh fills a directory with them).
+# (scripts/fetch-models.ts fills a directory with them).
 
 # Debian 13 (trixie), not 12: the prebuilt ONNX Runtime that `ort` links needs
 # a libstdc++ newer than bookworm's (undefined `__cxa_call_terminate`).

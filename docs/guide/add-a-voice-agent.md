@@ -38,7 +38,7 @@ const agents = new Map<string, string>();
 
 export async function startVoice(user: { id: string; language: "en" | "fr" }, conversation: string) {
   const room = `conversation-${conversation}`;
-  const grant = { sub: `u-${user.id}`, room, pubs: [`u-${user.id}`], subs: ["agent/*"] };
+  const grant = { sub: `u-${user.id}`, room, pubs: [`u-${user.id}`], subs: ["agent"] };
   let agentSessionId = agents.get(room);
   if (agentSessionId === undefined) {
     agentSessionId = await startAgent(user, room);
@@ -58,12 +58,11 @@ export async function startVoice(user: { id: string; language: "en" | "fr" }, co
 }
 
 async function startAgent(user: { id: string; language: "en" | "fr" }, room: string) {
-
-  // The agent joins as itself: it publishes `agent/*` and subscribes to the user.
+  // The agent joins as itself: it publishes the broadcast `agent` and subscribes to the user.
   const agentToken = await minter.mint({
     sub: "agent",
     room,
-    pubs: ["agent/*"],
+    pubs: ["agent"],
     subs: [`u-${user.id}`],
   });
   const answer = await fetch(`${agentUrl}/sessions`, {

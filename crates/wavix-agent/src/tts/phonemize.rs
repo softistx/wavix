@@ -12,8 +12,9 @@
 //! it, so the text is cut at `, . ; : ? !` first, each part phonemized, and
 //! the mark put back after its part.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 
@@ -28,7 +29,12 @@ pub trait Phonemizer: Send + Sync {
 pub struct EspeakCli {
     program: String,
     voice: String,
+    timeout: Duration,
 }
+
+/// How long one run of the program may take before it is killed (a hung
+/// `espeak-ng` would otherwise hold a synthesis thread for ever).
+const RUN_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl EspeakCli {
     /// `program` is the `espeak-ng` executable; `voice` its voice (`fr`,
@@ -37,7 +43,14 @@ impl EspeakCli {
         Self {
             program: program.into(),
             voice: voice.into(),
+            timeout: RUN_TIMEOUT,
         }
+    }
+
+    /// The same, with another limit on one run.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     /// Checks the program runs, so a missing install fails at start.
@@ -70,14 +83,31 @@ impl EspeakCli {
         // Written from a thread: a long text must not block on a full pipe
         // while the program waits for its output to be read.
         let writer = std::thread::spawn(move || stdin.write_all(text.as_bytes()));
-        let output = child.wait_with_output().context("waiting for espeak-ng")?;
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        let reader = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = stdout.read_to_end(&mut bytes);
+            bytes
+        });
+        let deadline = Instant::now() + self.timeout;
+        let status = loop {
+            if let Some(status) = child.try_wait().context("waiting for espeak-ng")? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                // Killing it closes its pipes, which ends both threads.
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = writer.join();
+                let _ = reader.join();
+                anyhow::bail!("{} did not answer within {:?}", self.program, self.timeout);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
         let _ = writer.join();
-        anyhow::ensure!(
-            output.status.success(),
-            "espeak-ng failed: {}",
-            output.status
-        );
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        let stdout = reader.join().unwrap_or_default();
+        anyhow::ensure!(status.success(), "espeak-ng failed: {status}");
+        Ok(String::from_utf8_lossy(&stdout).into_owned())
     }
 }
 
@@ -182,6 +212,28 @@ fn join(parts: &[(String, Option<char>)], phonemes: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_espeak_is_killed_after_the_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("wavix-espeak-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("hang.sh");
+        std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let espeak = EspeakCli::new(script.to_string_lossy(), "en-us")
+            .with_timeout(Duration::from_millis(300));
+        let start = Instant::now();
+        let err = espeak.phonemize("hello there").unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(err.to_string().contains("did not answer"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn punctuation_ends_a_part_and_is_kept() {

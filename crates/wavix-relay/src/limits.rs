@@ -59,38 +59,63 @@ impl Limits {
     }
 }
 
-/// Live sessions per `sub`. A guard releases its place on drop.
+/// The participant id the application gives its voice agent (`sub`). The
+/// same id is minted in every room, so its sessions are counted per room.
+pub const AGENT_SUB: &str = "agent";
+
+/// Whose sessions are counted: one participant of one application. Two
+/// applications that share a relay may reuse a `sub` without sharing a count,
+/// and the agent, whose `sub` is the same in every room, is counted per room.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SubKey {
+    iss: String,
+    sub: String,
+    /// Only for [`AGENT_SUB`].
+    room: Option<String>,
+}
+
+impl SubKey {
+    pub fn new(iss: &str, sub: &str, room: &str) -> Self {
+        Self {
+            iss: iss.to_string(),
+            sub: sub.to_string(),
+            room: (sub == AGENT_SUB).then(|| room.to_string()),
+        }
+    }
+}
+
+/// Live sessions per participant. A guard releases its place on drop.
 #[derive(Clone, Default)]
 pub struct SubCounter {
-    live: Arc<Mutex<HashMap<String, u32>>>,
+    live: Arc<Mutex<HashMap<SubKey, u32>>>,
 }
 
 pub struct SubGuard {
-    live: Arc<Mutex<HashMap<String, u32>>>,
-    sub: String,
+    live: Arc<Mutex<HashMap<SubKey, u32>>>,
+    key: SubKey,
 }
 
 impl SubCounter {
-    /// A place for `sub`, or `None` when it already holds `max` (`0` = no cap).
-    pub fn acquire(&self, sub: &str, max: u32) -> Option<SubGuard> {
+    /// A place for `key`, or `None` when it already holds `max` (`0` = no cap).
+    pub fn acquire(&self, key: &SubKey, max: u32) -> Option<SubGuard> {
         let mut live = self.live.lock().expect("sub counter lock");
-        let count = live.entry(sub.to_string()).or_insert(0);
+        let count = live.entry(key.clone()).or_insert(0);
         if max > 0 && *count >= max {
             return None;
         }
         *count += 1;
         Some(SubGuard {
             live: self.live.clone(),
-            sub: sub.to_string(),
+            key: key.clone(),
         })
     }
 
     #[cfg(test)]
-    fn held(&self, sub: &str) -> u32 {
+    fn held(&self, key: &SubKey) -> u32 {
         self.live
             .lock()
             .expect("sub counter lock")
-            .get(sub)
+            .get(key)
             .copied()
             .unwrap_or(0)
     }
@@ -99,12 +124,67 @@ impl SubCounter {
 impl Drop for SubGuard {
     fn drop(&mut self) {
         let mut live = self.live.lock().expect("sub counter lock");
-        if let Some(count) = live.get_mut(&self.sub) {
+        if let Some(count) = live.get_mut(&self.key) {
             *count -= 1;
             if *count == 0 {
-                live.remove(&self.sub);
+                live.remove(&self.key);
             }
         }
+    }
+}
+
+/// An IP address or a CIDR range (`10.0.0.0/8`), for the proxies the relay
+/// trusts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cidr {
+    addr: IpAddr,
+    prefix: u8,
+}
+
+impl Cidr {
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.addr, ip.to_canonical()) {
+            (IpAddr::V4(net), IpAddr::V4(ip)) => {
+                let mask = u32::MAX
+                    .checked_shl(32 - u32::from(self.prefix))
+                    .unwrap_or(0);
+                u32::from(net) & mask == u32::from(ip) & mask
+            }
+            (IpAddr::V6(net), IpAddr::V6(ip)) => {
+                let mask = u128::MAX
+                    .checked_shl(128 - u32::from(self.prefix))
+                    .unwrap_or(0);
+                u128::from(net) & mask == u128::from(ip) & mask
+            }
+            _ => false,
+        }
+    }
+}
+
+impl std::str::FromStr for Cidr {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let (addr, prefix) = match text.split_once('/') {
+            Some((a, p)) => (a, Some(p)),
+            None => (text, None),
+        };
+        let addr: IpAddr = addr
+            .trim()
+            .parse()
+            .map_err(|_| format!("{text:?} is not an IP address or a CIDR range"))?;
+        let addr = addr.to_canonical();
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix {
+            None => max,
+            Some(p) => p
+                .trim()
+                .parse::<u8>()
+                .ok()
+                .filter(|p| *p <= max)
+                .ok_or_else(|| format!("{text:?} has a bad prefix length"))?,
+        };
+        Ok(Self { addr, prefix })
     }
 }
 
@@ -112,15 +192,31 @@ impl Drop for SubGuard {
 /// evenly. Idle addresses are forgotten.
 pub struct AddrLimiter {
     per_minute: u32,
-    buckets: Mutex<HashMap<IpAddr, (f64, Instant)>>,
+    state: Mutex<Buckets>,
 }
+
+#[derive(Default)]
+struct Buckets {
+    by_ip: HashMap<IpAddr, (f64, Instant)>,
+    last_sweep: Option<Instant>,
+}
+
+/// How often the idle addresses are forgotten, once there are many.
+const SWEEP_EVERY: Duration = Duration::from_secs(30);
+/// Addresses held before the sweep starts to run.
+const SWEEP_ABOVE: usize = 4096;
 
 impl AddrLimiter {
     pub fn new(per_minute: u32) -> Self {
         Self {
             per_minute,
-            buckets: Mutex::default(),
+            state: Mutex::default(),
         }
+    }
+
+    #[cfg(test)]
+    fn tracked(&self) -> usize {
+        self.state.lock().expect("addr limiter lock").by_ip.len()
     }
 
     /// Whether `ip` may open a session at `now`.
@@ -130,14 +226,21 @@ impl AddrLimiter {
         }
         let capacity = f64::from(self.per_minute);
         let rate = capacity / 60.0;
-        let mut buckets = self.buckets.lock().expect("addr limiter lock");
-        if buckets.len() > 4096 {
+        let mut state = self.state.lock().expect("addr limiter lock");
+        // Forgetting idle addresses walks the whole map, so it runs at most
+        // every SWEEP_EVERY, not on every admission past the threshold.
+        if state.by_ip.len() > SWEEP_ABOVE
+            && state
+                .last_sweep
+                .is_none_or(|at| now.saturating_duration_since(at) >= SWEEP_EVERY)
+        {
+            state.last_sweep = Some(now);
             // An address idle long enough to be full again is the default.
-            buckets.retain(|_, (tokens, at)| {
+            state.by_ip.retain(|_, (tokens, at)| {
                 *tokens + now.saturating_duration_since(*at).as_secs_f64() * rate < capacity
             });
         }
-        let (tokens, at) = buckets.entry(ip).or_insert((capacity, now));
+        let (tokens, at) = state.by_ip.entry(ip).or_insert((capacity, now));
         let elapsed = now.saturating_duration_since(*at).as_secs_f64();
         *tokens = (*tokens + elapsed * rate).min(capacity);
         *at = now;
@@ -269,22 +372,104 @@ mod tests {
     #[test]
     fn a_sub_cannot_pass_its_cap_and_gets_the_place_back() {
         let counter = SubCounter::default();
-        let a = counter.acquire("u-1", 2).unwrap();
-        let _b = counter.acquire("u-1", 2).unwrap();
-        assert!(counter.acquire("u-1", 2).is_none());
-        assert!(counter.acquire("u-2", 2).is_some());
+        let u1 = SubKey::new("pilot", "u-1", "r-1");
+        let u2 = SubKey::new("pilot", "u-2", "r-1");
+        let a = counter.acquire(&u1, 2).unwrap();
+        let _b = counter.acquire(&u1, 2).unwrap();
+        assert!(counter.acquire(&u1, 2).is_none());
+        assert!(counter.acquire(&u2, 2).is_some());
         drop(a);
-        assert_eq!(counter.held("u-1"), 1);
-        assert!(counter.acquire("u-1", 2).is_some());
+        assert_eq!(counter.held(&u1), 1);
+        assert!(counter.acquire(&u1, 2).is_some());
     }
 
     #[test]
     fn a_zero_cap_means_no_cap() {
         let counter = SubCounter::default();
-        let guards: Vec<_> = (0..50).map(|_| counter.acquire("u", 0).unwrap()).collect();
-        assert_eq!(counter.held("u"), 50);
+        let key = SubKey::new("pilot", "u", "r-1");
+        let guards: Vec<_> = (0..50).map(|_| counter.acquire(&key, 0).unwrap()).collect();
+        assert_eq!(counter.held(&key), 50);
         drop(guards);
-        assert_eq!(counter.held("u"), 0);
+        assert_eq!(counter.held(&key), 0);
+    }
+
+    #[test]
+    fn two_applications_sharing_a_relay_do_not_share_a_participant_count() {
+        let counter = SubCounter::default();
+        let _a = counter
+            .acquire(&SubKey::new("app-a", "u-1", "r-1"), 1)
+            .unwrap();
+        assert!(
+            counter
+                .acquire(&SubKey::new("app-b", "u-1", "r-1"), 1)
+                .is_some()
+        );
+        assert!(
+            counter
+                .acquire(&SubKey::new("app-a", "u-1", "r-2"), 1)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_agent_is_counted_per_room_not_across_the_relay() {
+        let counter = SubCounter::default();
+        let held: Vec<_> = (0..8)
+            .map(|room| {
+                counter
+                    .acquire(&SubKey::new("pilot", AGENT_SUB, &format!("r-{room}")), 1)
+                    .expect("one agent session per room")
+            })
+            .collect();
+        assert!(
+            counter
+                .acquire(&SubKey::new("pilot", AGENT_SUB, "r-0"), 1)
+                .is_none()
+        );
+        drop(held);
+    }
+
+    #[test]
+    fn a_trusted_proxy_is_an_address_or_a_range() {
+        let range: Cidr = "10.1.0.0/16".parse().unwrap();
+        assert!(range.contains("10.1.200.3".parse().unwrap()));
+        assert!(!range.contains("10.2.0.1".parse().unwrap()));
+        let one: Cidr = "172.18.0.2".parse().unwrap();
+        assert!(one.contains("172.18.0.2".parse().unwrap()));
+        assert!(!one.contains("172.18.0.3".parse().unwrap()));
+        let v6: Cidr = "fd00::/8".parse().unwrap();
+        assert!(v6.contains("fd12::1".parse().unwrap()));
+        // An IPv4 peer seen through a dual-stack socket still matches.
+        assert!(one.contains("::ffff:172.18.0.2".parse().unwrap()));
+        let all: Cidr = "0.0.0.0/0".parse().unwrap();
+        assert!(all.contains("203.0.113.9".parse().unwrap()));
+        for bad in ["nope", "10.0.0.0/33", "10.0.0.0/x", "::1/129"] {
+            assert!(bad.parse::<Cidr>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn idle_addresses_are_swept_at_most_every_half_minute() {
+        let limiter = AddrLimiter::new(60);
+        let t0 = Instant::now();
+        let addr = |n: u32| IpAddr::from(std::net::Ipv4Addr::from(n + 0x0a00_0000));
+        for n in 0..5000 {
+            limiter.allow(addr(n), t0);
+        }
+        // Everyone is idle and refilled a minute later; the first call past
+        // the threshold sweeps them (all but the caller are forgotten).
+        let later = t0 + Duration::from_secs(120);
+        limiter.allow(addr(9999), later);
+        assert!(limiter.tracked() < 10, "swept: {}", limiter.tracked());
+        // Within the sweep interval no pass runs again, whatever the size.
+        for n in 0..5000 {
+            limiter.allow(addr(20_000 + n), later);
+        }
+        let size = limiter.tracked();
+        limiter.allow(addr(30_000), later + Duration::from_secs(1));
+        assert_eq!(limiter.tracked(), size + 1, "no second sweep");
+        limiter.allow(addr(30_001), later + Duration::from_secs(150));
+        assert!(limiter.tracked() < size, "swept again after the interval");
     }
 
     #[test]

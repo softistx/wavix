@@ -1,6 +1,6 @@
 //! The detectors on fixture audio: generated tone and noise, and the
 //! synthetic speech clip (`fixtures/README.md`). The loudness gate always
-//! runs; the Silero model runs when `scripts/fetch-models.sh` has fetched it,
+//! runs; the Silero model runs when `scripts/fetch-models.ts` has fetched it,
 //! and says so when it did not.
 
 use wavix_agent::testing::{noise, read_wav, resample_linear, tone};
@@ -61,7 +61,7 @@ mod silero {
         let path = dir.join("silero_vad.onnx");
         if !path.exists() {
             eprintln!(
-                "SKIPPED: {} is absent; run scripts/fetch-models.sh to run the Silero specs",
+                "SKIPPED: {} is absent; run scripts/fetch-models.ts to run the Silero specs",
                 path.display()
             );
             return None;

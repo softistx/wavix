@@ -21,6 +21,12 @@ const GAP_TOLERANCE: i64 = 480;
 const STALE_AFTER: i64 = SAMPLE_RATE as i64 * 120 / 1000;
 /// Gaps longer than this (30 s) are cut: the VAD has long since ended its turn.
 const MAX_GAP: i64 = SAMPLE_RATE as i64 * 30;
+/// After this many stale frames in a row (500 ms) the sender's clock is taken
+/// to have restarted (a rejoin, a new sender) and the stream is re-based on it
+/// instead of dropping everything for ever.
+const RESYNC_AFTER_STALE: u32 = 25;
+/// Slack added to the wall-clock bound of a gap (200 ms of jitter).
+const WALL_SLACK: usize = SAMPLE_RATE as usize / 5;
 
 /// Why an object could not be turned into audio.
 #[derive(Debug, PartialEq, Eq)]
@@ -105,6 +111,8 @@ pub struct Pipeline {
     resampler: Resampler,
     /// The 48 kHz timestamp the next frame should carry.
     expected: Option<u32>,
+    /// Consecutive frames refused as stale.
+    stale_run: u32,
     scratch: Vec<f32>,
 }
 
@@ -116,6 +124,7 @@ impl Pipeline {
             decoder,
             resampler: Resampler::new(),
             expected: None,
+            stale_run: 0,
             scratch: vec![0.0; MAX_FRAME],
         })
     }
@@ -123,6 +132,20 @@ impl Pipeline {
     /// Decodes one object (header and Opus payload) and appends its 16 kHz
     /// samples, after the silence of any gap before it, to `out`.
     pub fn push_object(&mut self, object: &[u8], out: &mut Vec<f32>) -> Result<(), AudioError> {
+        self.push_bounded(object, out, MAX_GAP as usize)
+    }
+
+    /// Like [`push_object`](Self::push_object), but a gap is filled with at
+    /// most `elapsed` samples (48 kHz) of silence plus a little slack: the
+    /// time that really passed since the last frame. A timestamp that jumps
+    /// further than that is not silence, the sender's clock moved, so the
+    /// stream is re-based on it without feeding the detector the difference.
+    pub fn push_bounded(
+        &mut self,
+        object: &[u8],
+        out: &mut Vec<f32>,
+        elapsed: usize,
+    ) -> Result<(), AudioError> {
         if object.len() <= HEADER_LEN || object.len() - HEADER_LEN > MAX_PACKET {
             return Err(AudioError::Malformed);
         }
@@ -130,10 +153,20 @@ impl Pipeline {
         if let Some(expected) = self.expected {
             let delta = i64::from(header.timestamp.wrapping_sub(expected) as i32);
             if delta < -STALE_AFTER {
-                return Err(AudioError::Stale);
-            }
-            if delta > GAP_TOLERANCE {
-                self.silence(delta.min(MAX_GAP) as usize, out);
+                self.stale_run += 1;
+                if self.stale_run < RESYNC_AFTER_STALE {
+                    return Err(AudioError::Stale);
+                }
+                // The sender's clock restarted: start over on this frame.
+                self.expected = None;
+            } else if delta > GAP_TOLERANCE {
+                let bound = elapsed.saturating_add(WALL_SLACK).min(MAX_GAP as usize);
+                if delta as usize > bound {
+                    // Not a silence that could have happened: a jump.
+                    self.expected = None;
+                } else {
+                    self.silence(delta as usize, out);
+                }
             }
         }
         let decoded = self
@@ -142,6 +175,7 @@ impl Pipeline {
             .map_err(|_| AudioError::Decode)?;
         self.resampler.process(&self.scratch[..decoded], out);
         self.expected = Some(header.timestamp.wrapping_add(decoded as u32));
+        self.stale_run = 0;
         Ok(())
     }
 
@@ -232,5 +266,56 @@ mod tests {
         assert_eq!(p.push_object(&objects[0], &mut out), Err(AudioError::Stale));
         // A frame only a little behind is kept.
         p.push_object(&objects[9], &mut out).unwrap();
+    }
+
+    #[test]
+    fn a_rejoining_sender_whose_clock_restarted_is_heard_again() {
+        let mut p = Pipeline::new().unwrap();
+        let mut out = Vec::new();
+        for o in &encode_object_stream(&tone(48_000, 500.0, 0.3, 2.0), 1_000_000) {
+            p.push_object(o, &mut out).unwrap();
+        }
+        // The same user comes back with a clock that restarts near zero.
+        let again = encode_object_stream(&tone(48_000, 500.0, 0.3, 1.0), 0);
+        let mut refused = 0;
+        let before = out.len();
+        for o in &again {
+            if p.push_object(o, &mut out).is_err() {
+                refused += 1;
+            }
+        }
+        assert!(refused < 30, "{refused} frames lost before the resync");
+        assert!(out.len() - before > 7_000, "{}", out.len() - before);
+    }
+
+    #[test]
+    fn a_timestamp_jump_is_not_filled_with_silence_the_clock_did_not_see() {
+        let mut p = Pipeline::new().unwrap();
+        let mut out = Vec::new();
+        let first = encode_object_stream(&tone(48_000, 500.0, 0.3, 0.1), 0);
+        for o in &first {
+            p.push_bounded(o, &mut out, 0).unwrap();
+        }
+        // 20 s ahead, 20 ms after the last frame in real time.
+        let jumped = encode_object_stream(&tone(48_000, 500.0, 0.3, 0.1), 48_000 * 20);
+        let before = out.len();
+        for o in &jumped {
+            p.push_bounded(o, &mut out, 960).unwrap();
+        }
+        assert!(out.len() - before < 3_000, "{}", out.len() - before);
+    }
+
+    #[test]
+    fn a_real_pause_within_the_elapsed_time_is_still_silence() {
+        let mut p = Pipeline::new().unwrap();
+        let mut out = Vec::new();
+        for o in &encode_object_stream(&tone(48_000, 500.0, 0.3, 0.2), 0) {
+            p.push_bounded(o, &mut out, 0).unwrap();
+        }
+        let later = encode_object_stream(&tone(48_000, 500.0, 0.3, 0.2), 9_600 + 48_000);
+        for o in &later {
+            p.push_bounded(o, &mut out, 48_000).unwrap();
+        }
+        assert!((out.len() as i64 - 22_400).abs() < 400, "{}", out.len());
     }
 }

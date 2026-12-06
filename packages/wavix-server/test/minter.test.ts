@@ -12,7 +12,7 @@ const options = () => ({
   app: "pilot",
   audience: "https://relay.example",
 });
-const input = { sub: "u-1", room: "r-1", pubs: ["u-1"], subs: ["agent/*"] };
+const input = { sub: "u-1", room: "r-1", pubs: ["u-1"], subs: ["agent"] };
 
 beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), "wavix-minter-"));
