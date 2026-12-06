@@ -110,10 +110,15 @@ are safe).
   sessions already. End the old ones (a tab left open) or raise it.
 - `relay-full`: `--max-sessions` (256) reached. Add capacity.
 
-A trusted proxy of `0.0.0.0/0` or `::/0` makes the relay trust every peer's
-forwarded address, so any client can dodge `rate-limited`. The relay logs a
-warning at start; list only your proxy's address or range. An IPv4-mapped range
-(`::ffff:10.0.0.0/104`) is read as the IPv4 range it covers (`10.0.0.0/8`).
+A trusted proxy of `0.0.0.0/0` makes the relay trust every IPv4 peer's
+forwarded address, so any client can dodge `rate-limited`; `::/0` does the same
+for IPv6 peers only (it does not match an IPv4 peer, so list both to trust
+everything, which you should not). The relay logs a warning at start for either;
+list only your proxy's address or range. An IPv4-mapped range
+(`::ffff:10.0.0.0/104`) is read as the IPv4 range it covers (`10.0.0.0/8`). A
+mapped range shorter than `/96` (`::ffff:0.0.0.0/64`, say) cannot be expressed
+as IPv4: the relay refuses to start with `... is shorter than /96 and cannot be
+mapped to IPv4`. Write the IPv4 range, or a plain IPv6 one.
 
 ## Starting the agent (control API)
 
@@ -128,7 +133,7 @@ with a status.
 | `400 unknown-brain` | `brain` is not a name the agent was started with (`--brain main=<url>`). |
 | `400 unsupported-language` | no voice for `language`; English and French are built in. |
 | `503 busy` | the agent holds `--max-sessions` (4) sessions already. Stop idle ones (`DELETE /sessions/{id}`) or add an agent. |
-| `502 relay-unreachable` | the agent could not join the relay (its log line says why: a refused token, a wrong `relay`, TLS). The agent's token is single use: do not reuse one. |
+| `502 relay-unreachable` | the agent could not join the relay (its log line says why: a refused token, a wrong `relay`, TLS). The agent's token is single use: do not reuse one. The agent gives up dialling after `--relay-connect-timeout` seconds (default 3, `WAVIX_AGENT_RELAY_CONNECT_TIMEOUT`, 1 to 30): a relay across a slow link needs a higher value. |
 | `503 vad-unavailable`, `503 stt-unavailable` | a model failed to load. Run `scripts/fetch-models.ts` and check `--models-dir`. |
 | `404 no-such-session` | `DELETE /sessions/{id}` for a session that already ended. Harmless. |
 
@@ -174,6 +179,10 @@ Ask for a current browser; see the browser matrix in
 Check the `url` (https, the relay's name, `/wavix/<app>/<room>` path), the
 certificate (a self-signed one needs `certificateFingerprint`, dev only), and
 the token refusals above. If WebTransport is blocked see the next section.
+This is the browser's side. The agent's own dial to the relay is bounded too
+(`--relay-connect-timeout`, 3 s by default): when it runs out the start answers
+`502 relay-unreachable` (see "Starting the agent") and the browser never sees
+the agent, so it ends in `agent-timeout`.
 
 ### `agent-timeout`
 

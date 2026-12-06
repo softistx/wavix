@@ -25,6 +25,7 @@ fn manager_with(max: usize, voices: wavix_agent::tts::Voices) -> Manager {
         Arc::new(RelayConnector(LinkOptions {
             insecure_tls: true,
             anonymous: false,
+            ..LinkOptions::default()
         })),
         Arc::new(RmsFactory),
         Arc::new(wavix_agent::testing::ScriptedSttFactory(

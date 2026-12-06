@@ -34,9 +34,9 @@ const agentSecret = (await Bun.file("/run/secrets/wavix-agent").text()).trim();
 
 // "Idempotent per conversation" means: one live agent per room at a time. A
 // reconnect (`reconnect: true`, after a network drop) reuses the running agent
-// and only mints a new token. A fresh start (`reconnect: false`) always starts a
-// new agent, because the previous one is gone or about to leave (the call ended,
-// or it left after 30 s alone). The entry is dropped when the session ends.
+// and only mints a new token. A fresh start (`reconnect: false`) stops the
+// agent of the room it knows (so the room never holds two) and starts a new one.
+// The entry is dropped when the session ends (see `endVoice`).
 const agents = new Map<string, string>();
 
 export async function startVoice(
@@ -48,6 +48,10 @@ export async function startVoice(
   const grant = { sub: `u-${user.id}`, room, pubs: [`u-${user.id}`], subs: ["agent"] };
   let agentSessionId = reconnect ? agents.get(room) : undefined;
   if (agentSessionId === undefined) {
+    const previous = agents.get(room);
+    // `reconnect: false` with an agent already on record: stop it first, or
+    // two agents would share the room. A 404 (it already left) is harmless.
+    if (previous !== undefined) await stopAgent(previous);
     agentSessionId = await startAgent(user, room);
     agents.set(room, agentSessionId);
   }
@@ -62,6 +66,22 @@ export async function startVoice(
       user: `u-${user.id}`,
     },
   };
+}
+
+async function stopAgent(id: string) {
+  const answer = await fetch(`${agentUrl}/sessions/${id}`, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${agentSecret}` },
+  });
+  if (!answer.ok && answer.status !== 404) throw new Error(`the agent would not stop: ${answer.status}`);
+}
+
+// Call it when the user ends the conversation (or your API learns the agent left).
+export async function endVoice(conversation: string) {
+  const room = `conversation-${conversation}`;
+  const id = agents.get(room);
+  agents.delete(room);
+  if (id !== undefined) await stopAgent(id);
 }
 
 async function startAgent(user: { id: string; language: "en" | "fr" }, room: string) {
@@ -99,13 +119,16 @@ Mind these rules:
 - The agent's control API is authenticated by its bearer secret and stays on
   your internal network. Only your API talks to it.
 - `mintForTransports` (the user's tokens) refuses `sub: "agent"`: that id
-  belongs to the agent's own token, minted with `mint`.
+  belongs to the agent's own token, minted with `mint`. Only
+  `mintForTransports` refuses it; `mint` mints any `sub`, so build the grant
+  of a user token on your side (`u-${user.id}`), never from client input.
 - Check that the user may join this conversation before you mint anything: the
   token is the authorisation the relay trusts.
 - Stop the agent session when the user ends it: `DELETE {agentUrl}/sessions/{id}`
-  (the session also leaves by itself after 30 s alone in the room). Drop it
-  from your `agents` map at the same time (`agents.delete(room)`), so the next
-  fresh start does not reuse a dead agent.
+  (the session also leaves by itself after 30 s alone in the room). `endVoice`
+  above does it and drops the room from your `agents` map
+  (`agents.delete(room)`), so the next fresh start does not reuse a dead agent.
+  Call it on the agent's end too, when your API learns it left.
 
 Return only `credentials` to the browser.
 
@@ -207,8 +230,10 @@ import {
 // Called for the first connection (`reconnect: false`) and again for each
 // automatic retry (`reconnect: true`, with the `previous` credentials). Your API
 // is idempotent per conversation on a retry only: it gets a fresh token for the
-// same room and the same agent. A new `start()` (`reconnect: false`) starts a
-// new agent.
+// same room and the same agent. A new `start()` (`reconnect: false`) stops the
+// old agent and starts a new one. `x-voice-reconnect` is a client hint only:
+// your route decides from its own record (the `agents` map) and the user's
+// rights, never from the header alone.
 async function getSession({ reconnect }: SessionRequest) {
   const response = await fetch(`/api/conversations/${conversationId}/voice`, {
     method: "POST",

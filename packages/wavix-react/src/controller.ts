@@ -14,6 +14,14 @@ import {
   type VoiceSnapshot,
 } from "./types";
 
+/**
+ * How long agent-left waits for the link's own report before it is final. A
+ * network drop ends the agent's broadcast and closes the link, in either
+ * order and a few milliseconds apart; this is long enough to see the second
+ * report and short enough not to be felt.
+ */
+export const AGENT_LEFT_GRACE_MS = 150;
+
 const ACTIVE = new Set(["connecting", "listening", "thinking", "speaking"]);
 
 const INITIAL: VoiceSnapshot = {
@@ -88,6 +96,8 @@ export function createVoiceController(
   let snapshot = INITIAL;
   const listeners = new Set<() => void>();
   let connection: VoiceConnection | undefined;
+  /** The connection whose agent-left is waiting out its grace window. */
+  let agentLeftOn: VoiceConnection | undefined;
   let run: AbortController | undefined;
   let conversation = new Conversation();
   let agentState: "listening" | "thinking" | "speaking" = "listening";
@@ -211,10 +221,12 @@ export function createVoiceController(
    * reconnects instead of ending the call.
    */
   function deferAgentLeft(lost: VoiceConnection, signal: AbortSignal): void {
+    agentLeftOn = lost;
     setTimeout(() => {
+      if (agentLeftOn === lost) agentLeftOn = undefined;
       if (signal.aborted || connection !== lost) return;
       agentLeft();
-    }, 0);
+    }, AGENT_LEFT_GRACE_MS);
   }
 
   /** The agent's broadcast ended: the session is over, the microphone is released. */
@@ -231,10 +243,19 @@ export function createVoiceController(
     agentState = "listening";
     // A clean close is the room ending (the agent left, or the session's time ran out).
     if (reason === null) {
+      // Agent-left was reported first and its grace window is still open: the
+      // call ended because the agent left, and keeps saying so.
+      const agentGone = lost !== undefined && agentLeftOn === lost;
+      agentLeftOn = undefined;
       teardown();
-      set({ state: "ended", userSpeaking: false });
+      set({
+        state: "ended",
+        userSpeaking: false,
+        ...(agentGone ? { endReason: "agent-left" as const } : {}),
+      });
       return;
     }
+    agentLeftOn = undefined;
     await retry(
       { code: "connection-lost", message: reason.message || "the connection dropped" },
       signal,

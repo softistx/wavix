@@ -50,8 +50,10 @@ export interface Minter {
   mint(input: MintInput): Promise<string>;
   /**
    * Two tokens for the same grant, for a client that races its transports.
-   * This is the user's call: it refuses `sub: "agent"`, the id only the agent's
-   * own token (`mint`) carries, so a user can never publish as the agent.
+   * This is the user's call, and the only one that refuses `sub: "agent"` (the
+   * id the agent's own token carries): it never hands a user token that could
+   * publish as the agent. `mint` does not refuse it, since it is how the
+   * agent's own token is made, so never pass a user-supplied `sub` to `mint`.
    */
   mintForTransports(input: MintInput): Promise<TransportTokens>;
   /** The public key to mount in the relay's JWKS. */
