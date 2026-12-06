@@ -22,7 +22,7 @@ await local.publishMic(await navigator.mediaDevices.getUserMedia({ audio: true }
 const agent = await session.subscribe("wavix/app/room/agent");
 const audio = agent.playAudio({ jitterMs: 60 });
 audio.stats(); // { received, played, dropped, underruns, peakLevel, level, firstPlayAt }
-audio.flush(); // forget queued audio (an interruption)
+audio.flush(); // stop scheduled sources and reset the playout; frames that arrive later play normally
 audio.interrupt(groupId); // stop sources, refuse late frames of that reply group and earlier
 ```
 

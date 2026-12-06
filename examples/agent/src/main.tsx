@@ -1,6 +1,7 @@
 import type { PlayoutStats, WavixEvent } from "@softistx/wavix-client";
 import {
   createBrowserClient,
+  type SessionRequest,
   useAudioLevel,
   useVoiceSession,
   type VoiceCredentials,
@@ -58,7 +59,12 @@ async function fingerprint(relay: string): Promise<string> {
  * Asks the back end to start the agent in a fresh room. The hook calls it for
  * every connection attempt, so each one gets its own room and credentials.
  */
-async function getSession(started: { current: Started | undefined }): Promise<VoiceCredentials> {
+async function getSession(
+  started: { current: Started | undefined },
+  request: SessionRequest,
+): Promise<VoiceCredentials> {
+  // Idempotent: a reconnect keeps the room, so the agent is not started twice.
+  if (request.reconnect && request.previous) return request.previous;
   const response = await fetch("/api/start", { method: "POST" });
   if (!response.ok) throw new Error(`the agent said ${response.status}`);
   const next = (await response.json()) as Started;
@@ -122,7 +128,7 @@ function Agent() {
   const readStats = useRef<() => PlayoutStats | undefined>(() => undefined);
   const [log, setLog] = useState<string[]>([]);
   const session = useVoiceSession({
-    getSession: () => getSession(started),
+    getSession: (request) => getSession(started, request),
     reconnect: false,
     onEvent: (event) => {
       const at = performance.now();

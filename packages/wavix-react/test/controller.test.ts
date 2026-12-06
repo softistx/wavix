@@ -311,3 +311,71 @@ describe("release", () => {
     expect(controller.getSnapshot().state).toBe("listening");
   });
 });
+
+describe("review fixes", () => {
+  test("getSession learns whether it is a reconnect and what the last credentials were", async () => {
+    const seen: { reconnect: boolean; previous: string | undefined }[] = [];
+    const { client, controller } = setup({
+      getSession: async ({ reconnect, previous }) => {
+        seen.push({ reconnect, previous: previous?.user });
+        return credentials(seen.length);
+      },
+    });
+    await controller.start();
+    client.last.drop(new Error("relay gone"));
+    await tick(30);
+    expect(seen[0]).toEqual({ reconnect: false, previous: undefined });
+    expect(seen[1]).toEqual({ reconnect: true, previous: "u-1" });
+    controller.end();
+  });
+
+  test("the agent's broadcast ending ends the session as agent-left and closes the connection", async () => {
+    const { client, controller, calls } = setup();
+    await controller.start();
+    client.last.agentLeft();
+    const snapshot = controller.getSnapshot();
+    expect(snapshot.state).toBe("ended");
+    expect(snapshot.endReason).toBe("agent-left");
+    expect(client.last.closed).toBe(true);
+    await tick(20);
+    expect(calls()).toBe(1); // not retried
+  });
+
+  test("a throwing onEvent does not break the session", async () => {
+    const original = console.error;
+    console.error = () => {};
+    try {
+      const { client, controller } = setup({
+        onEvent: () => {
+          throw new Error("listener bug");
+        },
+      });
+      await controller.start();
+      client.last.emit({ type: "state", state: "thinking" });
+      expect(controller.getSnapshot().state).toBe("thinking");
+    } finally {
+      console.error = original;
+    }
+  });
+
+  test("an unsupported browser is final: reported once, never retried", async () => {
+    const client = new FakeClient();
+    client.failures = [new VoiceSessionError("unsupported-browser", "no AudioEncoder")];
+    let calls = 0;
+    const codes: string[] = [];
+    const controller = createVoiceController(
+      {
+        client,
+        getSession: async () => credentials(++calls),
+        reconnect: { attempts: 2, delayMs: 1 },
+        onError: (error) => codes.push(error.code),
+      },
+      () => client,
+    );
+    await controller.start();
+    await tick(20);
+    expect(controller.getSnapshot().state).toBe("error");
+    expect(codes).toEqual(["unsupported-browser"]);
+    expect(client.connections).toHaveLength(0);
+  });
+});

@@ -8,7 +8,7 @@ export {
   SAMPLE_RATE,
 } from "./header";
 export { LocalBroadcast } from "./local";
-export { MicPublisher } from "./mic";
+export { type MicOptions, MicPublisher } from "./mic";
 export {
   type PlayoutStats,
   type ReceivedFrame,
@@ -25,3 +25,4 @@ export {
 } from "./race";
 export { RemoteBroadcast } from "./remote";
 export { type ConnectOptions, Session } from "./session";
+export { assertBrowserSupport, UnsupportedBrowserError } from "./support";

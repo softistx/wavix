@@ -9,6 +9,17 @@ export interface RemoteAudioOptions {
   maxAheadMs?: number;
   /** Called for every received frame, before it plays. */
   onFrame?: (frame: ReceivedFrame) => void;
+  /**
+   * The output `AudioContext` (48 kHz). Create it inside the user gesture that
+   * starts the session so the browser lets it run; the caller closes it.
+   * Without one, `RemoteAudio` makes its own and closes it.
+   */
+  context?: AudioContext;
+  /**
+   * The decoder or the playout failed and the audio stopped for good. Called
+   * once; the `RemoteAudio` has already released what it held.
+   */
+  onError?: (error: Error) => void;
 }
 
 export interface ReceivedFrame {
@@ -58,7 +69,8 @@ const ID_STEP_US = 20_000;
 
 /** Decodes Opus objects with WebCodecs and plays them through a jitter buffer. */
 export class RemoteAudio {
-  readonly #context = new AudioContext({ sampleRate: SAMPLE_RATE, latencyHint: "interactive" });
+  readonly #context: AudioContext;
+  readonly #ownsContext: boolean;
   readonly #decoder: AudioDecoder;
   readonly #options: RemoteAudioOptions;
   /**
@@ -86,24 +98,27 @@ export class RemoteAudio {
 
   constructor(track: Moq.Track.Consumer, options: RemoteAudioOptions = {}) {
     this.#options = options;
+    this.#ownsContext = options.context === undefined;
+    this.#context =
+      options.context ?? new AudioContext({ sampleRate: SAMPLE_RATE, latencyHint: "interactive" });
     this.#playout = new Playout({
       jitterS: (options.jitterMs ?? 60) / 1000,
       maxAheadS: (options.maxAheadMs ?? 1000) / 1000,
     });
     this.#decoder = new AudioDecoder({
       output: (data) => this.#play(data),
-      error: (error) => console.error("wavix: decoder error", error),
+      error: (error) => this.#fail(error),
     });
     this.#decoder.configure({ codec: "opus", sampleRate: SAMPLE_RATE, numberOfChannels: 1 });
-    void this.#context.resume();
-    void this.#read(track.subscribe());
+    this.#context.resume().catch(() => {});
+    this.#read(track.subscribe()).catch((cause) => this.#fail(cause));
   }
 
   async #read(subscriber: Moq.Track.Subscriber): Promise<void> {
     while (!this.#closed) {
       const group = await subscriber.recvGroup().catch(() => undefined);
       if (!group) return;
-      void this.#readGroup(group);
+      this.#readGroup(group).catch((cause) => this.#fail(cause));
     }
   }
 
@@ -112,7 +127,15 @@ export class RemoteAudio {
       if (!this.#playout.accepts(group.sequence)) return;
       const frame = await group.readFrame().catch(() => undefined);
       if (!frame || !this.#playout.accepts(group.sequence)) return;
-      const { header, payload } = decodeObject(frame.payload);
+      let object: ReturnType<typeof decodeObject>;
+      try {
+        object = decodeObject(frame.payload);
+      } catch {
+        continue; // a malformed object is skipped, the reply goes on
+      }
+      const { header, payload } = object;
+      // Nothing to decode into once the decoder closed (an error, or `close()`).
+      if (this.#closed || this.#decoder.state !== "configured") return;
       this.#stats.received += 1;
       const id = this.#nextId++ * ID_STEP_US;
       this.#pending.set(id, { header, groupId: group.sequence, receivedAt: performance.now() });
@@ -127,11 +150,18 @@ export class RemoteAudio {
   }
 
   #play(data: AudioData): void {
-    const meta = this.#match(data.timestamp);
-    if (meta && !this.#playout.accepts(meta.groupId)) {
-      data.close();
-      return;
+    try {
+      this.#schedule(data);
+    } catch (cause) {
+      this.#fail(cause);
+    } finally {
+      closeQuietly(data);
     }
+  }
+
+  #schedule(data: AudioData): void {
+    const meta = this.#match(data.timestamp);
+    if (meta && !this.#playout.accepts(meta.groupId)) return;
     const receivedAt = meta?.receivedAt ?? performance.now();
     const context = this.#context;
     const buffer = context.createBuffer(1, data.numberOfFrames, SAMPLE_RATE);
@@ -139,7 +169,6 @@ export class RemoteAudio {
     data.copyTo(samples, { planeIndex: 0, format: "f32-planar" });
     buffer.copyToChannel(samples, 0);
     const duration = data.numberOfFrames / SAMPLE_RATE;
-    data.close();
 
     let sum = 0;
     for (const x of samples) sum += x * x;
@@ -213,8 +242,13 @@ export class RemoteAudio {
     return { ...this.#stats };
   }
 
-  /** Stops waiting for queued audio: the next frame starts a fresh buffer. */
+  /**
+   * Drops everything queued: every scheduled source stops at once and the next
+   * frame starts a fresh buffer, so old and new audio never overlap. It does
+   * not refuse late frames of the reply; `interrupt(groupId)` does that.
+   */
   flush(): void {
+    this.#stopSources();
     this.#playout.reset();
   }
 
@@ -239,9 +273,46 @@ export class RemoteAudio {
     this.#playout.interrupt(groupId, keepUntil);
   }
 
-  close(): void {
+  #stopSources(): void {
+    for (const source of this.#sources.keys()) {
+      try {
+        source.stop();
+      } catch {
+        // already ended
+      }
+    }
+  }
+
+  /** Stops reading and releases the decoder and the context; each step on its own, so one failure skips none. */
+  #release(): void {
     this.#closed = true;
-    this.#decoder.close();
-    void this.#context.close();
+    this.#stopSources();
+    try {
+      if (this.#decoder.state !== "closed") this.#decoder.close();
+    } catch {
+      // already closed
+    }
+    if (this.#ownsContext && this.#context.state !== "closed") {
+      this.#context.close().catch(() => {});
+    }
+  }
+
+  #fail(cause: unknown): void {
+    if (this.#closed) return;
+    this.#release();
+    this.#options.onError?.(cause instanceof Error ? cause : new Error(String(cause)));
+  }
+
+  /** Stops playing and releases the decoder. Safe to call twice, or after a decode error. */
+  close(): void {
+    this.#release();
+  }
+}
+
+function closeQuietly(data: AudioData): void {
+  try {
+    data.close();
+  } catch {
+    // already closed
   }
 }

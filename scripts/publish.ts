@@ -11,7 +11,7 @@
  */
 
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { $ } from "bun";
@@ -116,6 +116,31 @@ export function missingEntryPoints(pkg: Pkg): string[] {
   return pkg.files.filter((f) => !existsSync(join(pkg.dir, f)));
 }
 
+/** A 0.0.0 package was never versioned: refuse it rather than publish a placeholder. */
+export function unversioned(pkgs: Pkg[]): Pkg[] {
+  return pkgs.filter((p) => p.version === "0.0.0");
+}
+
+/** Changeset files waiting to be turned into a version (the README and config are not). */
+export async function pendingChangesets(root: string = ROOT): Promise<string[]> {
+  const dir = join(root, ".changeset");
+  if (!existsSync(dir)) return [];
+  return (await readdir(dir)).filter((f) => f.endsWith(".md") && f !== "README.md").sort();
+}
+
+export async function publishBlockers(pkgs: Pkg[], root: string = ROOT): Promise<string[]> {
+  const problems = unversioned(pkgs).map(
+    (p) => `${p.name} is at 0.0.0: run \`bunx changeset version\` and merge the Version PR first`,
+  );
+  const pending = await pendingChangesets(root);
+  if (pending.length > 0) {
+    problems.push(
+      `${pending.length} changeset(s) are still pending (${pending.join(", ")}): merge the Version PR first`,
+    );
+  }
+  return problems;
+}
+
 async function publishOne(pkg: Pkg): Promise<{ ok: boolean; output: string }> {
   const dir = await mkdtemp(join(tmpdir(), "wavix-publish-"));
   const bunfig = join(dir, "bunfig.toml");
@@ -140,6 +165,11 @@ async function publishOne(pkg: Pkg): Promise<{ ok: boolean; output: string }> {
 
 async function main(): Promise<void> {
   const packages = inDependencyOrder(await readPackages());
+  const blockers = await publishBlockers(packages);
+  if (blockers.length > 0) {
+    for (const b of blockers) console.error(`  REFUSED   ${b}`);
+    process.exit(1);
+  }
   const bad = new Set<string>();
   let published = 0;
   let failed = 0;

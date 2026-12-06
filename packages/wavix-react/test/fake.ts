@@ -27,6 +27,10 @@ export class FakeConnection implements VoiceConnection {
   emit(event: WavixEvent) {
     this.handlers.onEvent(event);
   }
+  /** The agent's broadcast ended (it left or crashed). */
+  agentLeft() {
+    this.handlers.onAgentLeft();
+  }
   /** The relay dropped the connection. */
   drop(reason: Error | null) {
     this.handlers.onClosed(reason);

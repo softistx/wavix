@@ -1,7 +1,7 @@
 import type * as Moq from "@moq/net";
 import type { WavixEvent } from "./events";
 import { encodeObject, type ObjectHeader, SAMPLE_RATE } from "./header";
-import { MicPublisher } from "./mic";
+import { type MicOptions, MicPublisher } from "./mic";
 import { audioTimescale, audioTimestamp } from "./time";
 
 /** The writer side of a participant's broadcast: `catalog`, `audio` and `events` tracks. */
@@ -41,8 +41,8 @@ export class LocalBroadcast {
   }
 
   /** Captures the microphone and publishes it as the `audio` track. */
-  publishMic(stream: MediaStream): Promise<MicPublisher> {
-    return MicPublisher.start(this, stream);
+  publishMic(stream: MediaStream, options?: MicOptions): Promise<MicPublisher> {
+    return MicPublisher.start(this, stream, options);
   }
 
   close(): void {

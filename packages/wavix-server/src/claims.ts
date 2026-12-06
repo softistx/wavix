@@ -1,6 +1,6 @@
 /** Limits on the session a token admits. */
 export interface Limits {
-  /** Most kbit/s per track (carried to the relay; not enforced in v0). */
+  /** Most kbit/s for the whole session, all its tracks together; the relay enforces it. */
   maxKbps?: number;
   /** Longest session in seconds (the relay's default is 2 h). */
   maxSeconds?: number;

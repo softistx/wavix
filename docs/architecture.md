@@ -204,6 +204,25 @@ See ADR 0003.
   through the host's existing HTTPS reverse proxy on TCP 443, routed by host
   name to the relay's TCP web listener on the internal network.
 
+### 6.1 Browser support
+
+The client needs WebCodecs audio (`AudioEncoder`, `AudioDecoder`, `AudioData`),
+`AudioContext` and `getUserMedia`. When one is missing `start()` fails at once
+with the code `unsupported-browser`, before the microphone prompt.
+
+| Browser | Capture | Status |
+| --- | --- | --- |
+| Chromium (Chrome, Edge) | `MediaStreamTrackProcessor` | verified by the e2e run |
+| Firefox 130+ | AudioWorklet fallback | expected from the vendor's documentation, not tested here |
+| Safari 26+ | AudioWorklet fallback | expected from the vendor's documentation, not tested here |
+
+`MediaStreamTrackProcessor` is Chromium-only. Elsewhere the microphone goes
+through an AudioWorklet (a `blob:` module, so a strict CSP needs `script-src
+blob:`) that hands 128-sample blocks to a resampler producing 20 ms frames at
+48 kHz for the same Opus encoder. The playout context runs at 48 kHz; the
+capture context keeps the device rate. Both are created and resumed inside the
+user's click.
+
 See ADR 0004.
 
 ## 7. The voice-agent pipeline

@@ -23,8 +23,11 @@ const browserClient = () => {
 
 /**
  * One voice session: state, transcript and reply text, mute, end. `getSession`
- * is called for every connection attempt (a token is single use), so it must
- * ask your API for a fresh one each time.
+ * is called for every connection attempt (a token is single use) as
+ * `getSession({ reconnect, previous })`: start the agent on the first call and,
+ * when `reconnect` is true, mint a fresh user token for the same room.
+ * A `VoiceSessionProvider` serves one session; a second `useVoiceSession`
+ * below the same provider throws.
  */
 export function useVoiceSession(options: VoiceSessionOptions): VoiceSession {
   const provider = useProvider();
@@ -45,11 +48,11 @@ export function useVoiceSession(options: VoiceSessionOptions): VoiceSession {
 
   const autoStart = options.autoStart === true;
   useEffect(() => {
-    register?.(controller);
+    const unregister = register?.(controller);
     if (autoStart) void controller.start();
     return () => {
       controller.release();
-      register?.(undefined);
+      unregister?.();
     };
   }, [controller, register, autoStart]);
 
