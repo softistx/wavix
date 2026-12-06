@@ -1,6 +1,6 @@
 {
   "name": "@softistx/wavix-server",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Mint Wavix session tokens (Ed25519) on an application's API",
   "license": "MIT",
   "repository": {
