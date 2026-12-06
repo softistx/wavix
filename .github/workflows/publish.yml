@@ -1,0 +1,61 @@
+name: Publish
+
+# Every @softistx/wavix-* package publishes to registry.npmjs.org, and nowhere
+# else, from a tag. Versions are made locally (`bunx changeset version`, merged
+# as a "Version packages" PR). The release owner then tags from an up-to-date
+# `develop` (`bunx changeset tag && git push --follow-tags`): a tag `v*` or
+# `<pkg>@<x.y.z>` publishes every public package whose version is not on npm
+# yet. GitHub creates no push event when more than three tags are pushed at
+# once, so then run `gh workflow run publish.yml --ref develop` (idempotent,
+# and the sha concurrency group dedupes it with any tag-triggered run).
+# scripts/publish.ts skips versions already on npmjs, so a re-run resumes.
+# The Rust crates are not published here.
+on:
+  push:
+    tags: ["v*", "**@*"]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+concurrency:
+  group: publish-${{ github.sha }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # Only a commit already on develop publishes (a tag on a branch that was
+      # never reviewed must not reach npm).
+      - name: Require the commit on develop
+        run: |
+          git fetch origin develop
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/develop
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+      - name: Install
+        run: bun install --frozen-lockfile
+      - name: Build packages
+        run: bun run build
+      - name: Verify the artifacts
+        run: bun run verify:artifacts
+      # The softistx org secret; no `environment:`, no repository secret.
+      - name: Publish to npmjs
+        run: bun run scripts/publish.ts
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
