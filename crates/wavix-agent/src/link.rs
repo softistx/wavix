@@ -92,20 +92,46 @@ pub async fn connect(request: &StartRequest, options: LinkOptions) -> anyhow::Re
 
     let writer: JoinHandle<()> = tokio::spawn(async move {
         let _keep = (broadcast, catalog, publish);
+        // Events of one turn share a group: a subscriber that is a little
+        // behind skips to the newest *group*, and a burst (final transcript,
+        // thinking, replies) must not lose events. A new group starts with
+        // the user's speech, and every 64 events so a late joiner reads little.
+        let mut group: Option<moq_net::group::Producer> = None;
+        let mut in_group = 0usize;
         while let Some(event) = events_rx.recv().await {
             let Ok(json) = serde_json::to_vec(&event) else {
                 continue;
             };
-            let Ok(mut group) = events.append_group() else {
-                break;
-            };
-            if group
+            let starts_turn = matches!(
+                event,
+                Event::Speech {
+                    phase: wavix_proto::SpeechPhase::Start,
+                    ..
+                }
+            );
+            if starts_turn || in_group >= 64 {
+                if let Some(done) = group.take() {
+                    let _ = done.finish();
+                }
+                in_group = 0;
+            }
+            if group.is_none() {
+                let Ok(next) = events.append_group() else {
+                    break;
+                };
+                group = Some(next);
+            }
+            let Some(open) = group.as_mut() else { break };
+            if open
                 .write_frame(moq_net::Timestamp::ZERO, json.as_slice())
                 .is_err()
             {
                 break;
             }
-            let _ = group.finish();
+            in_group += 1;
+        }
+        if let Some(done) = group.take() {
+            let _ = done.finish();
         }
     });
 

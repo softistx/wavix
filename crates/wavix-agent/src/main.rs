@@ -2,10 +2,11 @@
 
 use std::sync::Arc;
 
+use wavix_agent::brain;
 use wavix_agent::config;
 use wavix_agent::control::Control;
 use wavix_agent::link::{LinkOptions, RelayConnector};
-use wavix_agent::manager::{Manager, RmsFactory, VadFactory};
+use wavix_agent::manager::{Manager, NoSttFactory, RmsFactory, SttFactory, VadFactory};
 use wavix_agent::session::{Options, SystemClock};
 
 #[tokio::main]
@@ -32,6 +33,32 @@ async fn main() -> anyhow::Result<()> {
             Arc::new(RmsFactory)
         }
     };
+    let stts: Arc<dyn SttFactory> = match &config.models_dir {
+        #[cfg(feature = "parakeet")]
+        Some(dir) => {
+            // Fail at start, not at the first session.
+            let model = wavix_agent::stt::Parakeet::load(dir)?;
+            eprintln!(
+                "wavix-agent: Parakeet TDT 0.6B v3 (int8) from {}",
+                dir.display()
+            );
+            Arc::new(wavix_agent::manager::ParakeetFactory(model))
+        }
+        #[cfg(not(feature = "parakeet"))]
+        Some(_) => anyhow::bail!("built without the parakeet feature; drop --models-dir"),
+        None => {
+            eprintln!("wavix-agent: no --models-dir, no speech to text (development only)");
+            Arc::new(NoSttFactory)
+        }
+    };
+    let brains = brain::directory(&config.brains, brain::Limits::default())?;
+    for b in &config.brains {
+        eprintln!(
+            "wavix-agent: brain {} at {}",
+            b.name,
+            b.url.origin().ascii_serialization()
+        );
+    }
     if config.insecure_tls {
         eprintln!("wavix-agent: certificate verification is OFF (--insecure-tls)");
     }
@@ -42,6 +69,8 @@ async fn main() -> anyhow::Result<()> {
             anonymous: config.anonymous,
         })),
         vads,
+        stts,
+        Arc::new(brains),
         Arc::new(SystemClock::new()),
         Options::default(),
     ));

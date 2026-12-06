@@ -9,9 +9,11 @@ repository.workspace = true
 publish = false
 
 [features]
-default = ["silero"]
+default = ["silero", "parakeet"]
 # The Silero VAD adapter, over ONNX Runtime (downloaded at build time).
 silero = ["dep:ort"]
+# The Parakeet TDT 0.6B v3 speech-to-text adapter, over ONNX Runtime.
+parakeet = ["dep:ort"]
 
 [dependencies]
 anyhow.workspace = true
@@ -21,6 +23,7 @@ moq-net.workspace = true
 moq-tokio = { workspace = true, features = ["noq", "websocket", "aws-lc-rs"] }
 opus-pure = "0.2"
 ort = { version = "2.0.0-rc.15", optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true

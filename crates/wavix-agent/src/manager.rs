@@ -7,9 +7,11 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
 
+use crate::brain::BrainDirectory;
 use crate::request::StartRequest;
 use crate::session::Clock;
-use crate::session::{EndReason, Link, Options, run};
+use crate::session::{EndReason, Link, Options, Parts, SessionContext, run};
+use crate::stt::SpeechToText;
 use crate::vad::Vad;
 
 /// Opens the link to a room. A port, so the manager's specs need no relay.
@@ -25,6 +27,11 @@ pub trait VadFactory: Send + Sync + 'static {
     fn make(&self) -> anyhow::Result<Box<dyn Vad>>;
 }
 
+/// Builds the speech-to-text of a new session for its language.
+pub trait SttFactory: Send + Sync + 'static {
+    fn make(&self, language: &str) -> anyhow::Result<Box<dyn SpeechToText>>;
+}
+
 /// Why a session could not start.
 #[derive(Debug)]
 pub enum StartError {
@@ -34,6 +41,10 @@ pub enum StartError {
     Connect(String),
     /// The detector could not be built.
     Vad(String),
+    /// The speech-to-text could not be built.
+    Stt(String),
+    /// No brain of that name is configured.
+    UnknownBrain,
 }
 
 struct Entry {
@@ -45,6 +56,8 @@ pub struct Manager {
     max: usize,
     connector: Arc<dyn Connector>,
     vads: Arc<dyn VadFactory>,
+    stts: Arc<dyn SttFactory>,
+    brains: Arc<dyn BrainDirectory>,
     clock: Arc<dyn Clock>,
     options: Options,
     next: Mutex<u64>,
@@ -57,6 +70,8 @@ impl Manager {
         max: usize,
         connector: Arc<dyn Connector>,
         vads: Arc<dyn VadFactory>,
+        stts: Arc<dyn SttFactory>,
+        brains: Arc<dyn BrainDirectory>,
         clock: Arc<dyn Clock>,
         options: Options,
     ) -> Self {
@@ -64,6 +79,8 @@ impl Manager {
             max,
             connector,
             vads,
+            stts,
+            brains,
             clock,
             options,
             next: Mutex::new(0),
@@ -104,10 +121,22 @@ impl Manager {
             self.live.lock().expect("sessions lock").remove(&id);
             why
         };
+        let Some(brain) = self.brains.get(&request.brain) else {
+            return Err(release(StartError::UnknownBrain));
+        };
         let vad = self
             .vads
             .make()
             .map_err(|e| release(StartError::Vad(e.to_string())))?;
+        let stt = self
+            .stts
+            .make(&request.language)
+            .map_err(|e| release(StartError::Stt(e.to_string())))?;
+        let context = SessionContext {
+            session: id.clone(),
+            room: request.room.clone(),
+            language: request.language.clone(),
+        };
         let link = self
             .connector
             .connect(request)
@@ -126,7 +155,13 @@ impl Manager {
         let options = self.options;
         let task_id = id.clone();
         tokio::spawn(async move {
-            let reason = run(link, vad, clock, options, stop).await;
+            let parts = Parts {
+                vad,
+                stt,
+                brain,
+                context,
+            };
+            let reason = run(link, parts, clock, options, stop).await;
             live.lock().expect("sessions lock").remove(&task_id);
             ended.lock().expect("ended lock").push((task_id, reason));
         });
@@ -173,5 +208,25 @@ pub struct SileroFactory {
 impl VadFactory for SileroFactory {
     fn make(&self) -> anyhow::Result<Box<dyn Vad>> {
         Ok(Box::new(crate::vad::SileroVad::load(&self.path)?))
+    }
+}
+
+/// No model: every turn transcribes to nothing (development without models).
+pub struct NoSttFactory;
+
+impl SttFactory for NoSttFactory {
+    fn make(&self, _: &str) -> anyhow::Result<Box<dyn SpeechToText>> {
+        Ok(Box::new(crate::testing::SilentStt))
+    }
+}
+
+/// One Parakeet model shared by every session.
+#[cfg(feature = "parakeet")]
+pub struct ParakeetFactory(pub Arc<crate::stt::Parakeet>);
+
+#[cfg(feature = "parakeet")]
+impl SttFactory for ParakeetFactory {
+    fn make(&self, _: &str) -> anyhow::Result<Box<dyn SpeechToText>> {
+        Ok(Box::new(crate::stt::ChunkedStt::new(self.0.recognizer())))
     }
 }

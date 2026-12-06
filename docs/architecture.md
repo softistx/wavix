@@ -113,6 +113,11 @@ sentence), `interrupted` (`groupId`, `playedMs`), `latency` (per-stage
 milliseconds of the last turn), `error` (a code, never a provider's text),
 `ping` / `pong` (round-trip probes for the echo page and the metrics).
 
+The agent writes the events of one turn into one MoQ group (a new group starts
+at each `speech` start, or after 64 events), because a subscriber that falls
+behind skips to the newest group and would lose burst events (partials, reply
+sentences) written one group each.
+
 ## 4. Tokens
 
 ### 4.1 Format and claims

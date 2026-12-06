@@ -5,9 +5,12 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::sync::{Notify, mpsc};
-use wavix_proto::{AgentState, Event, SpeechPhase};
+use wavix_proto::{AgentState, Event, SpeechPhase, TranscriptKind};
 
 use crate::audio::Pipeline;
+use crate::brain::{Brain, BrainRequest};
+use crate::stt::{Output, SpeechToText, SttWorker};
+use crate::turn::relay_reply;
 use crate::vad::{Listener, TurnRules, Vad, VadEvent};
 
 /// A source of milliseconds, injected so tests move time by hand.
@@ -77,6 +80,40 @@ impl EndReason {
             Self::LinkClosed => "link-closed",
             Self::VadFailed => "vad-failed",
         }
+    }
+}
+
+/// Who a session is, for the brain's requests.
+#[derive(Clone, Debug)]
+pub struct SessionContext {
+    pub session: String,
+    pub room: String,
+    pub language: String,
+}
+
+/// The models and the brain a session runs on.
+pub struct Parts {
+    pub vad: Box<dyn Vad>,
+    pub stt: Box<dyn SpeechToText>,
+    pub brain: Arc<dyn Brain>,
+    pub context: SessionContext,
+}
+
+/// Audio kept from before the detector fired, so the first word is not cut.
+const PREROLL_SAMPLES: usize = 16_000 * 4 / 10;
+
+/// Stops a task when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl AbortOnDrop {
+    fn running(&self) -> bool {
+        !self.0.is_finished()
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -152,7 +189,7 @@ fn wire(event: VadEvent) -> Event {
 /// Runs the session until it ends. `stop` ends it from outside.
 pub async fn run(
     mut link: Link,
-    vad: Box<dyn Vad>,
+    parts: Parts,
     clock: Arc<dyn Clock>,
     options: Options,
     stop: Arc<Notify>,
@@ -160,7 +197,21 @@ pub async fn run(
     let Ok(mut pipeline) = Pipeline::new() else {
         return EndReason::VadFailed;
     };
+    let Parts {
+        vad,
+        stt,
+        brain,
+        context,
+    } = parts;
     let mut listener = Listener::new(vad, options.rules);
+    let mut stt = SttWorker::spawn(stt);
+    // The turn the user is in (counted from 1), whether the STT is being fed,
+    // the audio before speech, and the brain's reply in flight.
+    let mut turn = 0u32;
+    let mut feeding = false;
+    let mut cancelled = false;
+    let mut preroll: Vec<f32> = Vec::new();
+    let mut reply: Option<AbortOnDrop> = None;
     let mut alone = AloneTimer::new(options.alone_after, clock.now_ms());
     let mut samples = Vec::new();
     // The clock reading up to which the stream has been accounted for.
@@ -191,6 +242,48 @@ pub async fn run(
                     }
                 }
             },
+            Some(output) = stt.outputs.recv() => {
+                match output {
+                    Output::Partial { turn: t, text } if t == turn && !cancelled => {
+                        let event = Event::Transcript { kind: TranscriptKind::Partial, turn: t, text };
+                        if link.events.send(event).await.is_err() {
+                            return EndReason::LinkClosed;
+                        }
+                    }
+                    Output::Partial { .. } => {}
+                    Output::Final { turn: t, text } => {
+                        let text = text.trim().to_string();
+                        if text.is_empty() {
+                            continue;
+                        }
+                        let event = Event::Transcript { kind: TranscriptKind::Final, turn: t, text: text.clone() };
+                        if link.events.send(event).await.is_err() {
+                            return EndReason::LinkClosed;
+                        }
+                        let thinking = Event::State { state: AgentState::Thinking };
+                        if link.events.send(thinking).await.is_err() {
+                            return EndReason::LinkClosed;
+                        }
+                        let request = BrainRequest {
+                            session: context.session.clone(),
+                            room: context.room.clone(),
+                            turn: t,
+                            language: context.language.clone(),
+                            text,
+                            interrupted: None,
+                        };
+                        let stream = brain.turn(request);
+                        reply = Some(AbortOnDrop(tokio::spawn(relay_reply(stream, t, link.events.clone()))));
+                    }
+                    Output::Failed { turn: t } => {
+                        let _ = link.events.send(Event::Error { code: "stt-failed".into() }).await;
+                        if t == turn {
+                            feeding = false;
+                        }
+                    }
+                }
+                continue;
+            }
             _ = ticker.tick() => {
                 let now = clock.now_ms();
                 if alone.expired(now) {
@@ -210,9 +303,52 @@ pub async fn run(
         }
         match listener.push(&samples) {
             Ok(edges) => {
+                let mut fed = false;
                 for edge in edges {
+                    match edge {
+                        VadEvent::SpeechStart => {
+                            // The user talking over a reply in flight cuts it off.
+                            if reply.take().is_some_and(|r| r.running()) {
+                                let listening = Event::State {
+                                    state: AgentState::Listening,
+                                };
+                                if link.events.send(listening).await.is_err() {
+                                    return EndReason::LinkClosed;
+                                }
+                            }
+                            turn += 1;
+                            cancelled = false;
+                            stt.begin(turn);
+                            let mut lead = std::mem::take(&mut preroll);
+                            lead.extend_from_slice(&samples);
+                            stt.audio(lead);
+                            feeding = true;
+                            fed = true;
+                        }
+                        VadEvent::SpeechEnd { turn: counts, .. } => {
+                            if feeding && !fed {
+                                stt.audio(samples.clone());
+                            }
+                            fed = true;
+                            if feeding && counts {
+                                stt.finish();
+                            } else if feeding {
+                                stt.cancel();
+                                cancelled = true;
+                            }
+                            feeding = false;
+                        }
+                    }
                     if link.events.send(wire(edge)).await.is_err() {
                         return EndReason::LinkClosed;
+                    }
+                }
+                if feeding && !fed {
+                    stt.audio(samples.clone());
+                } else if !feeding {
+                    preroll.extend_from_slice(&samples);
+                    if preroll.len() > PREROLL_SAMPLES {
+                        preroll.drain(..preroll.len() - PREROLL_SAMPLES);
                     }
                 }
             }
@@ -232,7 +368,10 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{ManualClock, encode_object_stream, noise, tone};
+    use crate::brain::BrainEvent;
+    use crate::testing::{
+        ManualClock, ScriptedBrain, ScriptedStt, encode_object_stream, noise, tone,
+    };
     use crate::vad::RmsVad;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -249,6 +388,14 @@ mod tests {
     }
 
     fn rig_with(vad: Box<dyn Vad>) -> Rig {
+        rig_full(
+            vad,
+            Box::new(crate::testing::SilentStt),
+            ScriptedBrain::default(),
+        )
+    }
+
+    fn rig_full(vad: Box<dyn Vad>, stt: Box<dyn SpeechToText>, brain: ScriptedBrain) -> Rig {
         let (inbound_tx, inbound) = mpsc::channel(512);
         let (events_tx, events) = mpsc::channel(512);
         let clock = Arc::new(ManualClock::default());
@@ -262,7 +409,17 @@ mod tests {
             tick: Duration::from_millis(5),
             ..Options::default()
         };
-        let task = tokio::spawn(run(link, vad, clock.clone(), options, stop.clone()));
+        let parts = Parts {
+            vad,
+            stt,
+            brain: Arc::new(brain),
+            context: SessionContext {
+                session: "s-1".into(),
+                room: "room".into(),
+                language: "en".into(),
+            },
+        };
+        let task = tokio::spawn(run(link, parts, clock.clone(), options, stop.clone()));
         Rig {
             inbound: inbound_tx,
             events,
@@ -460,5 +617,159 @@ mod tests {
         t.user_left(5_000);
         t.user_left(9_000); // a second "left" does not restart the wait
         assert!(t.expired(35_000));
+    }
+
+    async fn speak_one_turn(rig: &Rig) {
+        rig.inbound.send(Inbound::UserJoined).await.unwrap();
+        let mut pcm = tone(48_000, 600.0, 0.5, 0.8);
+        pcm.extend(noise(7, 0.001, 48_000 * 6 / 10));
+        rig.send(&pcm, 0).await;
+    }
+
+    /// Events up to and including the first one `f` accepts.
+    async fn until<F: Fn(&Event) -> bool>(rig: &mut Rig, f: F) -> Vec<Event> {
+        let mut seen = Vec::new();
+        loop {
+            let event = rig.next().await;
+            let done = f(&event);
+            seen.push(event);
+            if done {
+                return seen;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_is_transcribed_sent_to_the_brain_and_its_reply_relayed() {
+        let brain = ScriptedBrain {
+            events: vec![
+                BrainEvent::Delta("Hello there, ".into()),
+                BrainEvent::Delta("how can I help?".into()),
+                BrainEvent::Done,
+            ],
+            ..Default::default()
+        };
+        let asked = brain.asked.clone();
+        let mut rig = rig_full(
+            Box::new(RmsVad::default()),
+            Box::new(ScriptedStt::new("hel", "hello")),
+            brain,
+        );
+        speak_one_turn(&rig).await;
+        let seen = until(&mut rig, |e| matches!(e, Event::Reply { .. })).await;
+        let seen2 = until(&mut rig, |e| {
+            matches!(
+                e,
+                Event::State {
+                    state: AgentState::Listening
+                }
+            )
+        })
+        .await;
+        let all: Vec<_> = seen.into_iter().chain(seen2).collect();
+        let has = |want: &Event| all.contains(want);
+        assert!(
+            has(&Event::Transcript {
+                kind: TranscriptKind::Partial,
+                turn: 1,
+                text: "hel".into()
+            }),
+            "{all:?}"
+        );
+        assert!(
+            has(&Event::Transcript {
+                kind: TranscriptKind::Final,
+                turn: 1,
+                text: "hello".into()
+            }),
+            "{all:?}"
+        );
+        assert!(
+            has(&Event::State {
+                state: AgentState::Thinking
+            }),
+            "{all:?}"
+        );
+        let replies: Vec<_> = all
+            .iter()
+            .filter_map(|e| match e {
+                Event::Reply { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(replies.concat().replace(' ', ""), "Hellothere,howcanIhelp?");
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].text, "hello");
+        assert_eq!(asked[0].turn, 1);
+        rig.stop.notify_one();
+    }
+
+    #[tokio::test]
+    async fn an_empty_final_never_reaches_the_brain() {
+        let brain = ScriptedBrain::default();
+        let asked = brain.asked.clone();
+        let mut rig = rig_full(
+            Box::new(RmsVad::default()),
+            Box::new(ScriptedStt::new("", "  ")),
+            brain,
+        );
+        speak_one_turn(&rig).await;
+        until(&mut rig, |e| {
+            matches!(
+                e,
+                Event::Speech {
+                    phase: SpeechPhase::End,
+                    ..
+                }
+            )
+        })
+        .await;
+        settle().await;
+        settle().await;
+        assert!(asked.lock().unwrap().is_empty());
+        rig.stop.notify_one();
+    }
+
+    #[tokio::test]
+    async fn speaking_over_a_reply_aborts_the_brain_request() {
+        let brain = ScriptedBrain {
+            hang: true,
+            ..Default::default()
+        };
+        let dropped = brain.dropped.clone();
+        let asked = brain.asked.clone();
+        let mut rig = rig_full(
+            Box::new(RmsVad::default()),
+            Box::new(ScriptedStt::new("a", "hello")),
+            brain,
+        );
+        speak_one_turn(&rig).await;
+        until(&mut rig, |e| {
+            matches!(
+                e,
+                Event::State {
+                    state: AgentState::Thinking
+                }
+            )
+        })
+        .await;
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+        // The user speaks again over the pending reply.
+        rig.send(&tone(48_000, 600.0, 0.5, 0.8), 96_000).await;
+        until(&mut rig, |e| {
+            matches!(
+                e,
+                Event::Speech {
+                    phase: SpeechPhase::Start,
+                    ..
+                }
+            )
+        })
+        .await;
+        settle().await;
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        rig.stop.notify_one();
     }
 }

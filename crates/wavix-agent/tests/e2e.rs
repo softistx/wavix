@@ -12,7 +12,7 @@ use wavix_agent::manager::{Manager, RmsFactory, StartError};
 use wavix_agent::request::{StartBody, StartRequest};
 use wavix_agent::session::{Options, SystemClock};
 use wavix_agent::testing::{encode_object_stream, noise, tone};
-use wavix_proto::{AgentState, Event, SpeechPhase};
+use wavix_proto::{AgentState, Event, SpeechPhase, TranscriptKind};
 use wavix_relay::limits::Limits;
 
 fn manager(max: usize) -> Manager {
@@ -23,6 +23,21 @@ fn manager(max: usize) -> Manager {
             anonymous: false,
         })),
         Arc::new(RmsFactory),
+        Arc::new(wavix_agent::testing::ScriptedSttFactory(
+            "bonjour",
+            "bonjour le monde",
+        )),
+        wavix_agent::testing::one_brain(
+            "main",
+            wavix_agent::testing::ScriptedBrain {
+                events: vec![
+                    wavix_agent::brain::BrainEvent::Delta("Salut, ".into()),
+                    wavix_agent::brain::BrainEvent::Delta("ça va ? Oui.".into()),
+                    wavix_agent::brain::BrainEvent::Done,
+                ],
+                ..Default::default()
+            },
+        ),
         Arc::new(SystemClock::new()),
         Options::default(),
     )
@@ -91,17 +106,54 @@ async fn the_agent_reports_listening_and_the_edges_of_a_spoken_turn() {
             turn: false
         }
     );
-    match next(&mut events).await {
+    let _track = pump.await.unwrap();
+
+    // The turn is transcribed, goes to the scripted brain, and its text comes
+    // back as reply events, in order, before the agent listens again.
+    let mut seen = Vec::new();
+    let mut replies: Vec<String> = Vec::new();
+    let mut answered = false;
+    while !(answered
+        && matches!(
+            seen.last(),
+            Some(Event::State {
+                state: AgentState::Listening
+            })
+        ))
+    {
+        let event = next(&mut events).await;
+        if let Event::Reply { text, .. } = &event {
+            replies.push(text.clone());
+            answered = true;
+        }
+        seen.push(event);
+    }
+    let end = seen.iter().find_map(|e| match e {
         Event::Speech {
             phase: SpeechPhase::End,
             ms,
             turn,
-        } => {
-            assert!(turn && (600..=1_000).contains(&ms), "{ms}");
-        }
-        other => panic!("{other:?}"),
-    }
-    let _track = pump.await.unwrap();
+        } => Some((*ms, *turn)),
+        _ => None,
+    });
+    assert!(
+        matches!(end, Some((ms, true)) if (600..=1_000).contains(&ms)),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter().any(|e| matches!(
+            e,
+            Event::Transcript { kind: TranscriptKind::Final, text, .. } if text == "bonjour le monde"
+        )),
+        "{seen:?}"
+    );
+    assert!(
+        seen.contains(&Event::State {
+            state: AgentState::Thinking
+        }),
+        "{seen:?}"
+    );
+    assert_eq!(replies.join(" "), "Salut, ça va ? Oui.");
 
     assert!(manager.stop(&id));
     for _ in 0..100 {
