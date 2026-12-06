@@ -15,10 +15,12 @@ has a single French voice graded B- (under 11 h of data).
 
 - Three Rust traits: `Vad`, `SpeechToText` (partials and final), `TextToSpeech`
   (PCM by sentence). The pipeline never names a model.
-- Default adapters, ONNX Runtime on CPU: Silero VAD, Parakeet TDT 0.6B v3 (int8,
-  chunked), Kokoro-82M v1.0. A Moonshine adapter is an English-only option.
-- A Piper HTTP adapter of `TextToSpeech` ships in v0 as a per-language choice,
-  because Kokoro's French is weak.
+- Default adapters: Silero VAD and Parakeet TDT 0.6B v3 (int8, chunked) on ONNX
+  Runtime CPU. A Moonshine adapter is an English-only STT option.
+- Text to speech is chosen per language: **Piper (its ONNX voices, in process) is the default
+  for French**, **Kokoro-82M v1.0 (ONNX) for English**, both behind
+  `TextToSpeech` and both shipped in v0, because Kokoro's only French voice is
+  weak.
 - Model files are pinned by SHA-256 and fetched at build or first start.
 - The agent runs no LLM: what to say comes from the application's brain port
   (HTTP POST, SSE text).

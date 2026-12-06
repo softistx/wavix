@@ -199,7 +199,7 @@ user audio (Opus) ─► decode 16 kHz ─► VAD (Silero) ─► streaming STT 
                                                          ▼                ▼
                                                     sentence splitter (first clause early)
                                                                           │
-                                                          TTS (Kokoro) per sentence
+                                                          TTS (Piper fr / Kokoro en) per sentence
                                                                           │
                                          agent audio ◄─ Opus encode 20 ms ◄┘
 ```
@@ -214,7 +214,8 @@ backend. A model is an adapter; the pipeline never names one.
 | `Vad`          | Silero VAD (ONNX, about 2 MB)           | frame-level, 16 kHz        |
 | `SpeechToText` | **Parakeet TDT 0.6B v3** (ONNX export, int8) | 25 European languages, French included; CC BY 4.0; offline model, streamed by chunked inference (NVIDIA ships a chunked-streaming script, not a streaming API) |
 | `SpeechToText` (English-only option) | Moonshine streaming models | MIT; speech-to-text languages: English, Spanish, German, Mandarin, Japanese, Korean, Vietnamese, Tagalog, Ukrainian, Arabic — **no French** |
-| `TextToSpeech` | **Kokoro-82M v1.0** (ONNX)              | languages include French, but **one French voice** (`ff_siwis`, grade B-, under 11 h of training data) |
+| `TextToSpeech` (French) | **Piper** voices (ONNX, in process) | Piper voices are ONNX models; the default for French |
+| `TextToSpeech` (English and others) | **Kokoro-82M v1.0** (ONNX) | languages include French, but **one French voice** (`ff_siwis`, grade B-, under 11 h of training data), hence not the French default |
 
 Consequences for v0, recorded in ADR 0005:
 
@@ -222,9 +223,9 @@ Consequences for v0, recorded in ADR 0005:
   driven in overlapping chunks (about 1.0 s with 0.5 s of left context) so
   partials appear while the user speaks and only the last chunk is left to
   decode at the end of the turn.
-- Kokoro is the default TTS; its French quality is the weak point, so the
-  `TextToSpeech` port also gets a **Piper HTTP adapter** in v0 (a server the
-  operator may already run), selectable per language.
+- The TTS adapter is chosen per language: **Piper is the default for French**
+  and **Kokoro for English**, both behind the `TextToSpeech` port. Both adapters
+  ship in v0; neither is optional.
 
 ### 7.2 End of turn
 
@@ -283,10 +284,13 @@ Each piece is synthesized while the previous one plays; audio is resampled to
 | Opus encode and publish                       | 10          |
 | Downlink: relay forward, network              | 40          |
 | Client jitter buffer and playout start        | 30          |
-| **Total**                                     | **790**     |
+| **Total (pilot target)**                      | **790**     |
+| **Wavix's own budget (total minus the brain)** | **≤ 550**  |
 
-The brain's 250 ms is the application's allowance; Wavix reports it separately
-(`latency` event) so a slow model shows as such. The WebSocket path adds TCP
+The brain's 250 ms is the application's allowance, not Wavix's: it is reported
+separately (`latency` event) so a slow model shows as such. **Wavix's tests gate
+its own budget, ≤ 550 ms without the brain** (a fake brain answering at once,
+or its time subtracted). The 800 ms total is the pilot app's target. The WebSocket path adds TCP
 retransmission risk, not base latency; both paths are measured.
 
 ## 10. Bandwidth budget
@@ -336,12 +340,40 @@ named with the house telemetry conventions; TypeScript packages use
   own host name, read from a mounted file and reloaded on change. Since the
   relay owns UDP 443 and not TCP 80, the certificate is obtained by an ACME
   **DNS-01** challenge in a small sidecar (or by the host's existing ACME
-  client), never by the relay.
+  client), never by the relay. The DNS provider's API token is scoped to
+  **edit DNS records of that one zone only**, kept in a secret file (mode 0600),
+  never in the repository or in a compose file. **Owner action:** the owner
+  creates this token at the pilot app's deployment adoption slice.
 - The WebSocket fallback rides the host's existing HTTPS edge (section 6).
 - Reference limits (`deploy/compose.yaml`): relay `cpus: "1"`, `memory: 512M`;
   agent `cpus: "2"`, `memory: 2G` (Parakeet int8, Kokoro and Silero loaded
-  once, shared by sessions). Healthchecks call the binary's `health`
-  subcommand every 30 s.
+  once, shared by sessions; Piper's French voice too). Healthchecks
+  call the binary's `health` subcommand every 30 s.
+- **The agent runs on the same VPS** as the relay and the pilot app. When the
+  pilot app adopts Wavix, its separate speech-to-text container (2 CPU, 2G) and
+  text-to-speech container (1 CPU, 512M) are retired, since the agent runs
+  Piper's voices in process. Reserved limits: +3 CPU / 2.5G (relay and agent),
+  −3 CPU / 2.5G (the two retired containers), so the VPS ends **no higher than
+  before**, and lower in actual use (the old containers idle with their models
+  loaded; the agent's work replaces theirs).
+
+## Assumed, not answered (2026-12-06)
+
+Recommended options taken under the owner's rule; each can be reversed.
+
+1. **French TTS**: Piper is the default for French and Kokoro for English, both
+   behind `TextToSpeech` (section 7.1, ADR 0005).
+2. **Agent placement**: the agent runs on the same VPS at 2 CPU / 2G; the pilot
+   app's old STT (2 CPU / 2G) and TTS (1 CPU / 512M) containers are retired at
+   adoption; reserved limits net out to zero (section 13).
+3. **Relay certificate**: ACME DNS-01 with a DNS API token scoped to DNS edit on
+   the one zone, in a secret file, never in the repository or compose; the
+   owner creates it at the pilot app's deployment adoption slice (section 13).
+4. **Latency**: the brain's 250 ms stays the application's allowance, reported
+   separately; Wavix's own budget is ≤ 550 ms and is what Wavix's tests gate;
+   800 ms total is the pilot target (section 9).
+5. **Fallback delay**: stays at 1.5 s, the owner's choice during the design
+   review; rationale in section 6 and ADR 0004.
 
 ## Sources (checked 2026-12-06)
 
