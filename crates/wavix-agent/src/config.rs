@@ -18,6 +18,8 @@ pub struct Config {
     pub allow_relay: Vec<String>,
     /// Folder of the VAD model (`silero_vad.onnx`); none: the loudness gate.
     pub models_dir: Option<PathBuf>,
+    /// The `espeak-ng` program that phonemizes the voices' text.
+    pub espeak_ng: PathBuf,
     pub insecure_tls: bool,
     pub anonymous: bool,
     /// The brains a session may name, with the file of each one's bearer.
@@ -26,10 +28,10 @@ pub struct Config {
 
 const USAGE: &str = "usage: wavix-agent --secret-file <path> --allow-relay <host[:port]>... \
 --brain <name>=<url>... [--brain-secret <name>=<file>...] [--listen <addr>] \
-[--max-sessions <n>] [--models-dir <dir>] [--insecure-tls] [--anonymous]\n\
+[--max-sessions <n>] [--models-dir <dir>] [--espeak-ng <program>] [--insecure-tls] [--anonymous]\n\
 environment: WAVIX_AGENT_SECRET_FILE, WAVIX_AGENT_LISTEN, WAVIX_AGENT_MAX_SESSIONS, \
 WAVIX_AGENT_ALLOW_RELAY, WAVIX_AGENT_BRAINS, WAVIX_AGENT_BRAIN_SECRETS (comma separated), \
-WAVIX_AGENT_MODELS_DIR";
+WAVIX_AGENT_MODELS_DIR, WAVIX_AGENT_ESPEAK_NG";
 
 /// Parses `args` (without the program name); flags win over `env`.
 pub fn parse(
@@ -40,6 +42,7 @@ pub fn parse(
     let mut secret = env("WAVIX_AGENT_SECRET_FILE");
     let mut max = env("WAVIX_AGENT_MAX_SESSIONS");
     let mut models = env("WAVIX_AGENT_MODELS_DIR");
+    let mut espeak = env("WAVIX_AGENT_ESPEAK_NG");
     let mut allow: Vec<String> = env("WAVIX_AGENT_ALLOW_RELAY")
         .map(|v| {
             v.split(',')
@@ -73,6 +76,7 @@ pub fn parse(
             "--secret-file" => secret = Some(value("--secret-file")?),
             "--max-sessions" => max = Some(value("--max-sessions")?),
             "--models-dir" => models = Some(value("--models-dir")?),
+            "--espeak-ng" => espeak = Some(value("--espeak-ng")?),
             "--allow-relay" => allow.push(value("--allow-relay")?),
             "--brain" => brains.push(value("--brain")?),
             "--brain-secret" => brain_secrets.push(value("--brain-secret")?),
@@ -103,6 +107,7 @@ pub fn parse(
         max_sessions,
         allow_relay: allow,
         models_dir: models.map(PathBuf::from),
+        espeak_ng: PathBuf::from(espeak.as_deref().unwrap_or("espeak-ng")),
         insecure_tls,
         anonymous,
         brains,

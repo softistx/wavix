@@ -1,0 +1,59 @@
+import { describe, expect, test } from "bun:test";
+import { Playout } from "../src/playout";
+
+const FRAME = 0.02;
+
+describe("Playout", () => {
+  test("the first frame waits for the jitter target", () => {
+    const p = new Playout({ jitterS: 0.06 });
+    expect(p.schedule(1, FRAME)).toEqual({ start: 1.06, restarted: true });
+  });
+
+  test("frames that arrive in time follow one another with no gap", () => {
+    const p = new Playout();
+    const first = p.schedule(1, FRAME);
+    let end = (first?.start ?? 0) + FRAME;
+    for (let i = 1; i < 10; i++) {
+      // Arrives every 20 ms, always before the previous one has finished.
+      const slot = p.schedule(1 + i * FRAME, FRAME);
+      expect(slot?.restarted).toBe(false);
+      expect(slot?.start).toBeCloseTo(end, 9);
+      end += FRAME;
+    }
+  });
+
+  test("a frame that arrives after the buffer ran dry restarts it at the jitter target", () => {
+    const p = new Playout({ jitterS: 0.06 });
+    p.schedule(1, FRAME);
+    const late = p.schedule(2, FRAME);
+    expect(late).toEqual({ start: 2.06, restarted: true });
+  });
+
+  test("a burst is spread out in order, not played at once", () => {
+    const p = new Playout();
+    const starts = Array.from({ length: 5 }, () => p.schedule(1, FRAME)?.start ?? 0);
+    let previous = starts[0] ?? 0;
+    for (const start of starts.slice(1)) {
+      expect(start).toBeCloseTo(previous + FRAME, 9);
+      previous = start;
+    }
+  });
+
+  test("a frame is dropped once the buffer is too deep", () => {
+    const p = new Playout({ maxAheadS: 0.1 });
+    let dropped = 0;
+    for (let i = 0; i < 20; i++) if (!p.schedule(1, FRAME)) dropped++;
+    expect(dropped).toBeGreaterThan(10);
+    expect(p.queued(1)).toBeLessThanOrEqual(0.1 + 0.06 + FRAME);
+  });
+
+  test("reset forgets the queue, so the next reply starts at the jitter target", () => {
+    const p = new Playout({ jitterS: 0.06 });
+    p.schedule(1, 0.5);
+    p.reset();
+    const slot = p.schedule(1.1, FRAME);
+    expect(slot?.restarted).toBe(true);
+    expect(slot?.start).toBeCloseTo(1.16, 9);
+    expect(p.queued(1.1)).toBeCloseTo(0.08, 9);
+  });
+});

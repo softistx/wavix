@@ -12,6 +12,7 @@ use crate::request::StartRequest;
 use crate::session::Clock;
 use crate::session::{EndReason, Link, Options, Parts, SessionContext, run};
 use crate::stt::SpeechToText;
+use crate::tts::Voices;
 use crate::vad::Vad;
 
 /// Opens the link to a room. A port, so the manager's specs need no relay.
@@ -45,6 +46,8 @@ pub enum StartError {
     Stt(String),
     /// No brain of that name is configured.
     UnknownBrain,
+    /// The agent has voices, none for the session's language.
+    NoVoice,
 }
 
 struct Entry {
@@ -58,6 +61,7 @@ pub struct Manager {
     vads: Arc<dyn VadFactory>,
     stts: Arc<dyn SttFactory>,
     brains: Arc<dyn BrainDirectory>,
+    voices: Voices,
     clock: Arc<dyn Clock>,
     options: Options,
     next: Mutex<u64>,
@@ -66,12 +70,14 @@ pub struct Manager {
 }
 
 impl Manager {
+    #[allow(clippy::too_many_arguments)] // one port per collaborator, wired once in main
     pub fn new(
         max: usize,
         connector: Arc<dyn Connector>,
         vads: Arc<dyn VadFactory>,
         stts: Arc<dyn SttFactory>,
         brains: Arc<dyn BrainDirectory>,
+        voices: Voices,
         clock: Arc<dyn Clock>,
         options: Options,
     ) -> Self {
@@ -81,6 +87,7 @@ impl Manager {
             vads,
             stts,
             brains,
+            voices,
             clock,
             options,
             next: Mutex::new(0),
@@ -124,6 +131,16 @@ impl Manager {
         let Some(brain) = self.brains.get(&request.brain) else {
             return Err(release(StartError::UnknownBrain));
         };
+        // No voices at all: the agent answers in text (development without
+        // models). Voices without this language: the session is refused.
+        let tts = if self.voices.is_empty() {
+            None
+        } else {
+            match self.voices.for_tag(&request.language) {
+                Some(voice) => Some(voice),
+                None => return Err(release(StartError::NoVoice)),
+            }
+        };
         let vad = self
             .vads
             .make()
@@ -159,6 +176,7 @@ impl Manager {
                 vad,
                 stt,
                 brain,
+                tts,
                 context,
             };
             let reason = run(link, parts, clock, options, stop).await;

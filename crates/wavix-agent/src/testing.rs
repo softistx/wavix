@@ -258,3 +258,26 @@ pub fn one_brain(
     map.insert(name.to_string(), std::sync::Arc::new(brain));
     std::sync::Arc::new(map)
 }
+
+/// A voice with no model: a tone whose length follows the text (40 ms a
+/// letter), at a chosen rate. For specs of what speaks, not of how it sounds.
+pub struct FakeTts {
+    pub language: crate::tts::Language,
+    pub rate: u32,
+}
+
+impl crate::tts::TextToSpeech for FakeTts {
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+    fn language(&self) -> crate::tts::Language {
+        self.language
+    }
+    fn sample_rate(&self) -> u32 {
+        self.rate
+    }
+    fn synthesize(&self, text: &str) -> anyhow::Result<Vec<f32>> {
+        let letters = text.chars().filter(|c| c.is_alphanumeric()).count();
+        Ok(tone(self.rate, 440.0, 0.3, letters as f32 * 0.04))
+    }
+}

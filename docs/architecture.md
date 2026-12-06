@@ -274,6 +274,16 @@ Text deltas go through a splitter that emits the **first clause early**
 Each piece is synthesized while the previous one plays; audio is resampled to
 48 kHz and encoded into 20 ms Opus frames.
 
+As built: the agent publishes them on the `audio` track of its broadcast, one
+MoQ group per reply (a new reply ends the previous group), each object an
+8-byte header (sequence, 48 kHz timestamp) plus one Opus packet, sent about
+120 ms (`audio_lead`) ahead of real time so the client's jitter buffer fills
+without piling up seconds of audio. The first audio of a reply is reported in
+the `latency` event: `stt_final`, `brain_first_delta`, `first_clause`,
+`tts_first_audio`, `first_frame_sent`, `total` (ms from the end of speech). The
+client schedules frames with a pure jitter-buffer scheduler (`Playout`) and
+restarts the buffer after an underrun.
+
 ## 8. Barge-in
 
 - The browser keeps echo cancellation on (`getUserMedia` constraints), so the

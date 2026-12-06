@@ -9,7 +9,13 @@ export {
 } from "./header";
 export { LocalBroadcast } from "./local";
 export { MicPublisher } from "./mic";
-export { type ReceivedFrame, RemoteAudio, type RemoteAudioOptions } from "./playback";
+export {
+  type PlayoutStats,
+  type ReceivedFrame,
+  RemoteAudio,
+  type RemoteAudioOptions,
+} from "./playback";
+export { Playout, type PlayoutOptions, type PlayoutSlot } from "./playout";
 export {
   type FallbackReason,
   type TransportInfo,

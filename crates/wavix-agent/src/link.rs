@@ -9,11 +9,13 @@ use wavix_proto::Event;
 
 use crate::request::StartRequest;
 use crate::session::{Inbound, Link};
+use crate::turn::AudioOut;
 
 /// The agent's broadcast name inside the room.
 pub const AGENT_BROADCAST: &str = "agent";
-/// What the agent's `catalog` track says (it publishes events only for now).
-pub const CATALOG: &str = r#"{"events":{"format":"json"}}"#;
+/// What the agent's `catalog` track says: the reply audio and the events.
+pub const CATALOG: &str =
+    r#"{"audio":{"codec":"opus","sampleRate":48000,"channels":1},"events":{"format":"json"}}"#;
 
 /// How long a fresh connection must stay open to count as admitted.
 const ADMISSION_GRACE: Duration = Duration::from_millis(300);
@@ -56,6 +58,7 @@ pub async fn connect(request: &StartRequest, options: LinkOptions) -> anyhow::Re
     let broadcast = publish.create_broadcast(AGENT_BROADCAST)?;
     let catalog = broadcast.create_track("catalog", None)?;
     let events = broadcast.create_track("events", None)?;
+    let audio = broadcast.create_track("audio", None)?;
     broadcast.announce(Default::default())?;
     let subscribe = moq_tokio::origin::spawn();
     let consumer = subscribe.consume();
@@ -89,6 +92,49 @@ pub async fn connect(request: &StartRequest, options: LinkOptions) -> anyhow::Re
 
     let (inbound_tx, inbound) = mpsc::channel(256);
     let (events_tx, mut events_rx) = mpsc::channel::<Event>(64);
+
+    let (audio_tx, mut audio_rx) = mpsc::channel::<AudioOut>(256);
+    // One group per reply: a subscriber that starts late or falls behind
+    // skips to the newest reply, and a barge-in ends the group at once.
+    let audio_writer: JoinHandle<()> = tokio::spawn(async move {
+        let mut open: Option<(u64, moq_net::group::Producer)> = None;
+        while let Some(out) = audio_rx.recv().await {
+            match out {
+                AudioOut::Object { group, object } => {
+                    if open.as_ref().is_some_and(|(id, _)| *id != group)
+                        && let Some((_, done)) = open.take()
+                    {
+                        let _ = done.finish();
+                    }
+                    if open.is_none() {
+                        let Ok(next) = audio.append_group() else {
+                            break;
+                        };
+                        open = Some((group, next));
+                    }
+                    let Some((_, current)) = open.as_mut() else {
+                        break;
+                    };
+                    if current
+                        .write_frame(moq_net::Timestamp::ZERO, object.as_ref())
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                AudioOut::End { group } => {
+                    if open.as_ref().is_some_and(|(id, _)| *id == group)
+                        && let Some((_, done)) = open.take()
+                    {
+                        let _ = done.finish();
+                    }
+                }
+            }
+        }
+        if let Some((_, done)) = open.take() {
+            let _ = done.finish();
+        }
+    });
 
     let writer: JoinHandle<()> = tokio::spawn(async move {
         let _keep = (broadcast, catalog, publish);
@@ -150,8 +196,9 @@ pub async fn connect(request: &StartRequest, options: LinkOptions) -> anyhow::Re
     Ok(Link {
         inbound,
         events: events_tx,
+        audio: Some(audio_tx),
         guard: Box::new(Guard {
-            tasks: vec![writer, reader],
+            tasks: vec![writer, audio_writer, reader],
             _connection: connection,
         }),
     })
