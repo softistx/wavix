@@ -1,10 +1,11 @@
 {
   "extends": "./tsconfig.base.json",
-  "include": ["packages/*/src", "packages/*/test", "examples/*/src"],
+  "include": ["packages/*/src", "packages/*/test", "examples/*/src", "scripts"],
   "compilerOptions": {
     "noEmit": true,
     "paths": {
-      "@softistx/wavix-client": ["./packages/wavix-client/src/index.ts"]
+      "@softistx/wavix-client": ["./packages/wavix-client/src/index.ts"],
+      "@softistx/wavix-server": ["./packages/wavix-server/src/index.ts"]
     }
   }
 }

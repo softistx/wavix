@@ -7,6 +7,12 @@ export interface ConnectOptions {
   url: string;
   /** Hex SHA-256 of a self-signed relay certificate (dev mode only). */
   certificateFingerprint?: string;
+  /**
+   * A token minted by `@softistx/wavix-server`. The relay checks it once, at
+   * session setup; it is sent as the `jwt` query parameter of `url`, whose
+   * path must be the token's `wavix/<app>/<room>`.
+   */
+  token?: string;
 }
 
 function hexToBytes(hex: string): Uint8Array<ArrayBuffer> {
@@ -36,8 +42,10 @@ export class Session {
     const publishOrigin = new Moq.Origin.Producer();
     const consumeOrigin = new Moq.Origin.Producer();
     const fingerprint = options.certificateFingerprint;
+    const url = new URL(options.url);
+    if (options.token) url.searchParams.set("jwt", options.token);
     const connection = await Moq.Connection.connect({
-      url: new URL(options.url),
+      url,
       publish: publishOrigin.consume(),
       consume: consumeOrigin,
       ...(fingerprint

@@ -4134,6 +4134,8 @@ dependencies = [
 name = "wavix-proto"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
  "moq-net",
  "serde",
  "serde_json",
@@ -4144,10 +4146,12 @@ name = "wavix-relay"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "axum",
  "moq-auth",
  "moq-relay",
  "moq-tokio",
  "rustls",
+ "serde_json",
  "tokio",
  "wavix-proto",
 ]

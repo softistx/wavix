@@ -10,6 +10,9 @@ repository = "https://github.com/softistx/wavix"
 
 [workspace.dependencies]
 anyhow = "1"
+aws-lc-rs = "1"
+axum = "0.8"
+base64 = "0.23"
 moq-auth = "0.2.4"
 moq-net = "0.3.24"
 moq-tokio = { version = "0.19.38", default-features = false }

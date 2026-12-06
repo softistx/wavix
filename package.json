@@ -13,7 +13,8 @@
     "typecheck": "bun check",
     "build": "bun run --filter '*' build",
     "test": "bun test",
-    "changeset": "changeset"
+    "changeset": "changeset",
+    "fixtures": "bun scripts/gen-fixture-keys.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.10",
