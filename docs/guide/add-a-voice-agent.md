@@ -203,6 +203,11 @@ Bun.serve({
 
 Notes:
 
+- The examples use Bun for file reads and `Bun.serve`; `@softistx/wavix-server`
+  itself runs on Node 20+ and Bun. The brain is a web-standard
+  `(Request) => Response` handler: on Node, read the secret with
+  `node:fs/promises` and mount the handler through an adapter that speaks
+  `Request` / `Response` (for example `@hono/node-server`).
 - Stream the first words as soon as you have them: the agent starts speaking
   at the first clause, and your first token is the largest part of the delay
   you control.
@@ -223,10 +228,13 @@ import {
   type SessionRequest,
   useAudioLevel,
   useVoiceSession,
+  type VoiceCredentials,
   VoiceSessionProvider,
 } from "@softistx/wavix-react";
 
 // `conversationId` is yours: the route that calls `startVoice` on your API.
+declare const conversationId: string;
+
 // Called for the first connection (`reconnect: false`) and again for each
 // automatic retry (`reconnect: true`, with the `previous` credentials). Your API
 // is idempotent per conversation on a retry only: it gets a fresh token for the
@@ -234,13 +242,13 @@ import {
 // old agent and starts a new one. `x-voice-reconnect` is a client hint only:
 // your route decides from its own record (the `agents` map) and the user's
 // rights, never from the header alone.
-async function getSession({ reconnect }: SessionRequest) {
+async function getSession({ reconnect }: SessionRequest): Promise<VoiceCredentials> {
   const response = await fetch(`/api/conversations/${conversationId}/voice`, {
     method: "POST",
     headers: { "x-voice-reconnect": String(reconnect) }, // your route passes it to startVoice
   });
   if (!response.ok) throw new Error(`start refused: ${response.status}`);
-  return response.json(); // the `credentials` of step 1
+  return (await response.json()) as VoiceCredentials; // the `credentials` of step 1
 }
 
 function Voice() {

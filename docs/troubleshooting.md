@@ -8,7 +8,7 @@ Every code below is emitted by the code in this repository.
 
 | Where you see it | Codes |
 | --- | --- |
-| `VoiceSession.error.code` (React) | `get-session-failed`, `mic-denied`, `mic-unavailable`, `connect-failed`, `agent-timeout`, `connection-lost` |
+| `VoiceSession.error.code` (React) | `get-session-failed`, `mic-denied`, `mic-unavailable`, `unsupported-browser`, `connect-failed`, `agent-timeout`, `connection-lost` |
 | `wavix_relay_auth_refused_total{reason}` | `no-token`, `malformed`, `bad-header`, `unknown-kid`, `bad-signature`, `wrong-audience`, `wrong-issuer`, `expired`, `not-yet-valid`, `lifetime-too-long`, `bad-claims`, `wrong-room`, `replayed` |
 | `wavix_relay_limit_refused_total{reason}` | `rate-limited`, `too-many-sessions`, `relay-full` |
 | agent control API, `{ "error": ... }` | `unauthorized`, `invalid-body`, `invalid-field`, `busy`, `relay-unreachable`, `vad-unavailable`, `stt-unavailable`, `unknown-brain`, `unsupported-language`, `no-such-session` |
@@ -160,7 +160,10 @@ retried. Show how to re-enable it, then call `start()` again from a click.
 
 ### `mic-unavailable`
 
-No microphone exists, or capturing or encoding it failed. Not retried.
+No microphone exists, or capturing or encoding it failed. Not retried. The
+message says which: `this browser has no microphone access` (no
+`getUserMedia`, often a page not on https), `cannot encode the microphone: the
+stream has no audio track` (a device that gave no audio).
 
 ### `unsupported-browser`
 
@@ -196,7 +199,30 @@ joined. Check the control API call succeeded and the agent logs.
 The connection dropped and the reconnect attempts (default 2, with
 `getSession` called again each time) ran out. The relay restarted, the network
 changed, or a token was refused on retry. Raise `reconnect.attempts` or show a
-retry button that calls `start()`.
+retry button that calls `start()`. When the link closes while the connection is
+still opening, the message is `the connection dropped while opening` (the
+relay closed it, or the network changed between the token and the first
+frame): start again.
+
+### `wavix: a VoiceSessionProvider serves one useVoiceSession; give each session its own provider`
+
+**When:** a second `useVoiceSession` mounts below the same `VoiceSessionProvider`.
+**Why:** the provider holds one session so `useAudioLevel` knows which to read.
+**Fix:** wrap each session in its own provider.
+
+```tsx
+import type { ReactElement } from "react";
+import { VoiceSessionProvider } from "@softistx/wavix-react";
+
+declare const Call: (props: { id: string }) => ReactElement;
+
+export const Two = () => (
+  <>
+    <VoiceSessionProvider><Call id="a" /></VoiceSessionProvider>
+    <VoiceSessionProvider><Call id="b" /></VoiceSessionProvider>
+  </>
+);
+```
 
 ### `agentError`
 
@@ -267,11 +293,25 @@ If neither connects (`connect-failed`):
 - `ttlSeconds must be an integer from 1 to 60`: pass a whole number of seconds,
   60 at most.
 - `kid, app and audience are required`: `createMinter` needs all three.
+- `cannot mint a user token: "agent" is the agent's id`: `mintForTransports`
+  refuses `sub: "agent"`. Give users their own id (`u-${user.id}`); the agent's
+  own token is made with `mint({ sub: "agent", ... })`.
 - `cannot mint a token: invalid <field>`: `sub`, `room` or a path in `pubs` /
   `subs` is not valid (paths are `/`-separated segments, `*` is one segment, a
   last `**` any run).
 
 ## No sound, or sound cuts
+
+### Nothing is heard, or the meter stays flat
+
+- The page must have had a user gesture before `start()`; start from a click.
+- The agent started without `--models-dir` answers in text only (no audio
+  content): check its log at start-up.
+- `RemoteAudio.stats()` tells what reached the speaker: `received`, `played`,
+  `dropped` (the jitter buffer was too deep), `underruns` (it ran dry). Many
+  underruns point to a network that cannot keep up; raise `jitterMs`.
+- A meter that stays at 0: the track is muted (`voice.muted`), the wrong input
+  device is chosen, or the level is below the meter's floor (about -48 dBFS).
 
 ### Words missing from a long utterance (`wavix_agent_stt_dropped_total` grows)
 
@@ -282,12 +322,3 @@ current utterance with what the model has (a forced final transcript), and the
 rest of that speech is not transcribed. A turn the VAD cancelled has its queued
 audio skipped, not decoded. Fix the load: fewer sessions per agent, or a faster
 machine; `wavix_agent_stt_backlog_max_ms` shows how close to the limit it runs.
-
-- The page must have had a user gesture before `start()`; start from a click.
-- The agent started without `--models-dir` answers in text only (no audio
-  content): check its log at start-up.
-- `RemoteAudio.stats()` tells what reached the speaker: `received`, `played`,
-  `dropped` (the jitter buffer was too deep), `underruns` (it ran dry). Many
-  underruns point to a network that cannot keep up; raise `jitterMs`.
-- A meter that stays at 0: the track is muted (`voice.muted`), the wrong input
-  device is chosen, or the level is below the meter's floor (about -48 dBFS).

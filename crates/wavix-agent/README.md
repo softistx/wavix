@@ -28,6 +28,7 @@ Flags and the environment variables that stand for them (a flag wins):
 | `--brain-secret <name>=<file>` (repeatable) | `WAVIX_AGENT_BRAIN_SECRETS` (comma separated) | the bearer secret file of a brain |
 | `--models-dir` | `WAVIX_AGENT_MODELS_DIR` | the fetched models; without it the agent falls back to a loudness gate and answers in text only (no `audio` track content) |
 | `--espeak-ng` | `WAVIX_AGENT_ESPEAK_NG` | the phonemizer program (default `espeak-ng` on the PATH) |
+| `--relay-connect-timeout` | `WAVIX_AGENT_RELAY_CONNECT_TIMEOUT` | seconds the agent waits to join the relay before answering `502 relay-unreachable` (default 3, 1 to 30) |
 | `--insecure-tls`, `--anonymous` | none | local `wavix-relay --dev` only |
 
 ## Voices and phonemization
@@ -41,8 +42,7 @@ The voice of a session follows its `language`: French is **Piper**
 Both models take phonemes, which **espeak-ng** produces. espeak-ng is GPL-3, so
 it is **run as a separate process** (`espeak-ng -q --ipa -v <voice> --stdin`)
 and never linked: no GPL code is in the agent binary. The trade-offs are that
-`espeak-ng` must be installed beside the agent (the agent image, when it exists, must add the
-package) and each sentence costs one process spawn (a few milliseconds). A
+`espeak-ng` must be installed beside the agent (the Dockerfile's image installs it) and each sentence costs one process spawn (a few milliseconds). A
 missing espeak-ng stops the agent at start-up with a clear error. Piper's
 phoneme ids and Kokoro's tokenizer are the models' own; the agent only maps
 espeak's IPA to them.
@@ -62,12 +62,19 @@ All calls carry `Authorization: Bearer <secret>`.
 
 - `POST /sessions` with `{ token, relay, room, user, brain, language }`: `201 { id }`;
   `400` invalid body or field, `401`, `502 relay-unreachable`, `503 busy` at the cap.
+  An error answer is `{ "error": "<code>" }` (`unauthorized`, `invalid-body`,
+  `invalid-field`, `busy`, `relay-unreachable`, `vad-unavailable`,
+  `stt-unavailable`, `unknown-brain`, `unsupported-language`,
+  `no-such-session`); each code's cause and fix is in
+  [troubleshooting](../../docs/troubleshooting.md#starting-the-agent-control-api).
 - `DELETE /sessions/{id}`: `204` or `404`.
 - `GET /health`: `200` when the agent is up.
 - `GET /metrics` (no bearer: keep the port internal): Prometheus text with
   `wavix_agent_sessions`, `wavix_agent_stage_ms{stage}` and
   `wavix_agent_first_audio_ms` (histograms, buckets 10 ms to 5 s),
-  `wavix_agent_barge_in_total` and `wavix_agent_brain_errors_total{code}`.
+  `wavix_agent_barge_in_total`, `wavix_agent_brain_errors_total{code}`,
+  `wavix_agent_stt_dropped_total` (audio dropped because the speech-to-text
+  fell behind) and `wavix_agent_stt_backlog_max_ms` (the peak backlog).
   The real-time factor of the speech-to-text model is logged, not exported.
 
 `wavix-agent health [--listen <addr>]` probes `/health` on the agent's own
@@ -101,6 +108,8 @@ starts to speak; the cut itself follows the qualifying partial at once.
 docker build -f crates/wavix-agent/Dockerfile -t wavix-agent .
 ```
 
+There is no published image yet: build it from the Dockerfile.
+
 The image runs as a non-root user, has `espeak-ng` and expects the models at
 `/models` (mount them read-only; `scripts/fetch-models.ts` fills a folder).
 `deploy/compose.yaml` shows the service with its limits (2 CPUs, 2 GB) and
@@ -111,6 +120,11 @@ ones end for up to 5 seconds, then exits; compose runs it with `init: true` so
 the signal reaches it. If the speech-to-text backlog passes 20 s the agent drops
 new audio and counts it in `wavix_agent_stt_dropped_total`
 (`wavix_agent_stt_backlog_max_ms` shows the peak).
+
+## Troubleshooting
+
+Start-up errors, control API answers and brain failures are listed in
+[troubleshooting](../../docs/troubleshooting.md).
 
 ## Try it
 
