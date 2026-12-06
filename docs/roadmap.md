@@ -17,7 +17,10 @@ AI persona, in the browser:
 - a voice agent that hears the user (VAD, streaming speech to text), asks your
   API what to say through a simple HTTP + SSE "brain" endpoint, and answers in
   speech, sentence by sentence;
-- interruptions: the user can talk over the agent and it stops at once;
+- interruptions: the user can talk over the agent and it stops at once. A
+  cough, or speech with no words, while the agent is still thinking or
+  speaking does not cut the reply; only speech that lasts 300 ms and yields
+  words does, and the browser then silences exactly the cut reply's audio;
 - first audio within about 800 ms of the user's last word (your model's first
   token aside), with per-stage latency figures;
 - `@softistx/wavix-client` and `@softistx/wavix-react` for the browser (hooks for

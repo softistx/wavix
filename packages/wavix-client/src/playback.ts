@@ -13,6 +13,8 @@ export interface RemoteAudioOptions {
 
 export interface ReceivedFrame {
   header: ObjectHeader;
+  /** The reply's audio group (the MoQ group sequence): the `groupId` of its `interrupted` event. */
+  groupId: number;
   /** `performance.now()` (ms) when the object reached the client. */
   receivedAt: number;
   /** Time between now and the scheduled start of this frame's playout (ms). */
@@ -33,6 +35,10 @@ export interface PlayoutStats {
   dropped: number;
   /** Times the buffer ran dry and restarted. */
   underruns: number;
+  /** Frames still scheduled on the audio output (not yet played to their end or cut). */
+  scheduled: number;
+  /** Frames whose decoded output could not be matched to their metadata (should stay 0). */
+  unmatched: number;
   /** Loudest frame so far (RMS, 0 to 1). */
   peakLevel: number;
   /** Level of the latest frame (RMS, 0 to 1). */
@@ -41,16 +47,29 @@ export interface PlayoutStats {
   firstPlayAt: number | undefined;
 }
 
+interface Pending {
+  header: ObjectHeader;
+  groupId: number;
+  receivedAt: number;
+}
+
+/** Spacing of the ids the decoder carries, in microseconds (one Opus frame). */
+const ID_STEP_US = 20_000;
+
 /** Decodes Opus objects with WebCodecs and plays them through a jitter buffer. */
 export class RemoteAudio {
   readonly #context = new AudioContext({ sampleRate: SAMPLE_RATE, latencyHint: "interactive" });
   readonly #decoder: AudioDecoder;
   readonly #options: RemoteAudioOptions;
-  readonly #headers: ObjectHeader[] = [];
-  readonly #received: number[] = [];
-  /** Group of each frame handed to the decoder, in order (it outputs in order). */
-  readonly #groups: number[] = [];
-  readonly #sources = new Set<AudioBufferSourceNode>();
+  /**
+   * What each frame handed to the decoder was, by the unique timestamp it
+   * carries (the decoder gives it back with the decoded audio), so a frame
+   * is never matched to another's group or header.
+   */
+  readonly #pending = new Map<number, Pending>();
+  #nextId = 0;
+  /** The scheduled sources, with the reply they belong to and when they end (audio clock). */
+  readonly #sources = new Map<AudioBufferSourceNode, { groupId: number; end: number }>();
   readonly #playout: Playout;
   #closed = false;
   #stats: PlayoutStats = {
@@ -58,6 +77,8 @@ export class RemoteAudio {
     played: 0,
     dropped: 0,
     underruns: 0,
+    scheduled: 0,
+    unmatched: 0,
     peakLevel: 0,
     level: 0,
     firstPlayAt: undefined,
@@ -93,13 +114,12 @@ export class RemoteAudio {
       if (!frame || !this.#playout.accepts(group.sequence)) return;
       const { header, payload } = decodeObject(frame.payload);
       this.#stats.received += 1;
-      this.#headers.push(header);
-      this.#received.push(performance.now());
-      this.#groups.push(group.sequence);
+      const id = this.#nextId++ * ID_STEP_US;
+      this.#pending.set(id, { header, groupId: group.sequence, receivedAt: performance.now() });
       this.#decoder.decode(
         new EncodedAudioChunk({
           type: "key",
-          timestamp: Math.round((header.timestamp * 1_000_000) / SAMPLE_RATE),
+          timestamp: id,
           data: payload,
         }),
       );
@@ -107,13 +127,12 @@ export class RemoteAudio {
   }
 
   #play(data: AudioData): void {
-    const header = this.#headers.shift();
-    const receivedAt = this.#received.shift() ?? performance.now();
-    const groupId = this.#groups.shift();
-    if (groupId !== undefined && !this.#playout.accepts(groupId)) {
+    const meta = this.#match(data.timestamp);
+    if (meta && !this.#playout.accepts(meta.groupId)) {
       data.close();
       return;
     }
+    const receivedAt = meta?.receivedAt ?? performance.now();
     const context = this.#context;
     const buffer = context.createBuffer(1, data.numberOfFrames, SAMPLE_RATE);
     const samples = new Float32Array(data.numberOfFrames);
@@ -136,25 +155,57 @@ export class RemoteAudio {
     const source = context.createBufferSource();
     source.buffer = buffer;
     source.connect(context.destination);
-    this.#sources.add(source);
-    source.onended = () => this.#sources.delete(source);
+    // A frame without metadata (never expected) joins the newest reply's group.
+    const groupId = meta?.groupId ?? Number.MAX_SAFE_INTEGER;
+    this.#sources.set(source, { groupId, end: slot.start + duration });
+    source.onended = () => {
+      this.#sources.delete(source);
+      this.#stats.scheduled = this.#sources.size;
+    };
     source.start(slot.start);
 
     const playoutDelayMs = (slot.start - now) * 1000;
     const stats = this.#stats;
     stats.played += 1;
+    stats.scheduled = this.#sources.size;
     stats.level = level;
     stats.peakLevel = Math.max(stats.peakLevel, level);
     stats.firstPlayAt ??= receivedAt + playoutDelayMs;
-    if (header) {
+    if (meta) {
       this.#options.onFrame?.({
-        header,
+        header: meta.header,
+        groupId: meta.groupId,
         receivedAt,
         playoutDelayMs,
         outputLatencyMs: ((context.outputLatency || 0) + context.baseLatency) * 1000,
         level,
       });
     }
+  }
+
+  /**
+   * The metadata of the frame the decoder just output. The decoder returns
+   * the timestamp it was given (to the microsecond); frames it dropped (older ids) are forgotten.
+   * Without a match (a decoder that rewrites timestamps) the oldest pending
+   * frame stands in, and `unmatched` counts it.
+   */
+  #match(timestamp: number): Pending | undefined {
+    // The decoder rebuilds timestamps from sample counts, up to a microsecond off.
+    const id = Math.round(timestamp / ID_STEP_US) * ID_STEP_US;
+    const meta = this.#pending.get(id);
+    if (meta) {
+      for (const key of this.#pending.keys()) {
+        if (key > id) break;
+        this.#pending.delete(key);
+      }
+      return meta;
+    }
+    this.#stats.unmatched += 1;
+    const oldest = this.#pending.keys().next();
+    if (oldest.done) return undefined;
+    const fallback = this.#pending.get(oldest.value);
+    this.#pending.delete(oldest.value);
+    return fallback;
   }
 
   /** A snapshot of what the playout has done so far. */
@@ -172,15 +223,20 @@ export class RemoteAudio {
    * is already scheduled and drops the reply's frames still on their way.
    */
   interrupt(groupId: number): void {
-    this.#playout.interrupt(groupId);
-    for (const source of this.#sources) {
+    let keepUntil = 0;
+    for (const [source, info] of this.#sources) {
+      if (info.groupId > groupId) {
+        keepUntil = Math.max(keepUntil, info.end);
+        continue;
+      }
       try {
         source.stop();
       } catch {
         // already ended
       }
+      // Dropped from `scheduled` when the browser reports it ended.
     }
-    this.#sources.clear();
+    this.#playout.interrupt(groupId, keepUntil);
   }
 
   close(): void {

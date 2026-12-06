@@ -51,11 +51,13 @@ export class Playout {
 
   /**
    * The agent cut reply `groupId` off: it and every earlier reply are over.
-   * Forgets what is queued and refuses their late frames from now on.
+   * Refuses their late frames from now on and forgets what they had queued.
+   * `keepUntil` is when the audio of other replies still scheduled ends (on
+   * the audio clock): the next frame is placed after it, never over it.
    */
-  interrupt(groupId: number): void {
+  interrupt(groupId: number, keepUntil = 0): void {
     this.#floor = Math.max(this.#floor, groupId);
-    this.#next = 0;
+    this.#next = keepUntil;
   }
 
   /** False for a frame of a reply that was interrupted. */

@@ -8,10 +8,11 @@ use tokio::sync::{Notify, mpsc};
 use wavix_proto::{AgentState, Event, SpeechPhase, TranscriptKind};
 
 use crate::audio::Pipeline;
-use crate::bargein::{Candidate, Progress};
-use crate::brain::{Brain, BrainRequest, Interrupted};
+use crate::bargein::Progress;
+use crate::brain::{Brain, BrainRequest};
 use crate::metrics::Metrics;
 use crate::publish::MediaClock;
+use crate::reply::{ActiveReply, ReplySlot};
 use crate::stt::{Output, SpeechToText, SttWorker};
 use crate::tts::{Language, TextToSpeech};
 use crate::turn::{AbortOnDrop, AudioOut, Speech, relay_reply};
@@ -108,22 +109,6 @@ pub struct Parts {
     pub metrics: Arc<Metrics>,
 }
 
-/// The reply in flight: its task, what it says and how far it has played.
-struct ActiveReply {
-    task: AbortOnDrop,
-    progress: Arc<Progress>,
-    /// The user turn it answers, and its audio group.
-    turn: u32,
-    group: u64,
-}
-
-impl ActiveReply {
-    /// The voice is playing (not only the brain thinking).
-    fn speaking(&self) -> bool {
-        self.task.running() && self.progress.started()
-    }
-}
-
 /// Audio kept from before the detector fired, so the first word is not cut.
 const PREROLL_SAMPLES: usize = 16_000 * 4 / 10;
 
@@ -199,52 +184,6 @@ fn wire(event: VadEvent) -> Event {
     }
 }
 
-/// Cuts the voice off when the candidate has qualified: the audio group ends,
-/// the brain request is aborted (both by dropping the reply), `interrupted`
-/// says how much was played, and the agent listens. The text the user heard
-/// goes to the next brain request. Err: the events channel closed.
-async fn cut_off(
-    barge: &mut Option<Candidate>,
-    reply: &mut Option<ActiveReply>,
-    interrupted: &mut Option<Interrupted>,
-    metrics: &Metrics,
-    events: &mpsc::Sender<Event>,
-) -> Result<(), ()> {
-    if !barge.as_ref().is_some_and(Candidate::qualifies) {
-        return Ok(());
-    }
-    *barge = None;
-    if !reply.as_ref().is_some_and(ActiveReply::speaking) {
-        return Ok(());
-    }
-    let Some(cut) = reply.take() else {
-        return Ok(());
-    };
-    let now = tokio::time::Instant::now();
-    let played_ms = cut.progress.played_ms(now);
-    let heard_text = cut.progress.heard_text(now);
-    let (turn, group) = (cut.turn, cut.group);
-    // Dropping the reply stops the voice, drops its queue and ends the group.
-    drop(cut);
-    *interrupted = Some(Interrupted { turn, heard_text });
-    metrics.barge_in();
-    let sent = events
-        .send(Event::Interrupted {
-            group_id: group,
-            played_ms,
-        })
-        .await;
-    let listening = events
-        .send(Event::State {
-            state: AgentState::Listening,
-        })
-        .await;
-    if sent.is_err() || listening.is_err() {
-        return Err(());
-    }
-    Ok(())
-}
-
 /// Runs the session until it ends. `stop` ends it from outside.
 pub async fn run(
     mut link: Link,
@@ -266,7 +205,6 @@ pub async fn run(
     } = parts;
     let language = Language::from_tag(&context.language).unwrap_or(Language::En);
     let media = Arc::new(MediaClock::new());
-    let mut reply_groups = 0u64;
     // When the user's last turn ended, for the latency stages.
     let mut turn_end: Option<std::time::Instant> = None;
     let mut listener = Listener::new(vad, options.rules);
@@ -277,11 +215,9 @@ pub async fn run(
     let mut feeding = false;
     let mut cancelled = false;
     let mut preroll: Vec<f32> = Vec::new();
-    let mut reply: Option<ActiveReply> = None;
-    // User speech over the voice, not yet known to be a barge-in, and what
-    // the next brain request says about the reply that was cut off.
-    let mut barge: Option<Candidate> = None;
-    let mut interrupted: Option<Interrupted> = None;
+    // The reply in flight, the user speech that may cut it, and what the next
+    // brain request says about a reply that was cut off.
+    let mut slot = ReplySlot::default();
     let mut alone = AloneTimer::new(options.alone_after, clock.now_ms());
     let mut samples = Vec::new();
     // The clock reading up to which the stream has been accounted for.
@@ -315,10 +251,8 @@ pub async fn run(
             Some(output) = stt.outputs.recv() => {
                 match output {
                     Output::Partial { turn: t, text } if t == turn && !cancelled => {
-                        if let Some(c) = barge.as_mut() {
-                            c.partial(&text);
-                        }
-                        if cut_off(&mut barge, &mut reply, &mut interrupted, &metrics, &link.events).await.is_err() {
+                        slot.partial(&text);
+                        if slot.cut_off(&metrics, &link.events).await.is_err() {
                             return EndReason::LinkClosed;
                         }
                         let event = Event::Transcript { kind: TranscriptKind::Partial, turn: t, text };
@@ -332,22 +266,15 @@ pub async fn run(
                         if t == turn {
                             // A final with words is the user's turn: it
                             // cuts the voice off, however late the partial.
-                            if let Some(c) = barge.as_mut().filter(|_| !text.is_empty()) {
-                                c.partial(&text);
-                                c.confirm();
-                            }
-                            if cut_off(&mut barge, &mut reply, &mut interrupted, &metrics, &link.events).await.is_err() {
+                            slot.confirm(&text);
+                            if slot.cut_off(&metrics, &link.events).await.is_err() {
                                 return EndReason::LinkClosed;
                             }
-                            barge = None;
-                        } else if !text.is_empty() && reply.as_ref().is_some_and(ActiveReply::speaking) {
-                            // A final of an earlier turn is about to replace
-                            // a speaking reply: that is a barge-in too.
-                            let mut c = Candidate::new();
-                            c.partial(&text);
-                            c.confirm();
-                            barge = Some(c);
-                            if cut_off(&mut barge, &mut reply, &mut interrupted, &metrics, &link.events).await.is_err() {
+                            slot.forget_candidate();
+                        } else if !text.is_empty() && slot.speaking() {
+                            metrics.late_final();
+                            slot.confirm_earlier(&text);
+                            if slot.cut_off(&metrics, &link.events).await.is_err() {
                                 return EndReason::LinkClosed;
                             }
                         }
@@ -368,10 +295,10 @@ pub async fn run(
                             turn: t,
                             language: context.language.clone(),
                             text,
-                            interrupted: interrupted.take(),
+                            interrupted: slot.take_interrupted(),
                         };
                         let stream = brain.turn(request);
-                        reply_groups += 1;
+                        let group = slot.next_group();
                         let now = std::time::Instant::now();
                         let progress = Arc::new(Progress::default());
                         let speech = match (&tts, &link.audio) {
@@ -379,7 +306,7 @@ pub async fn run(
                                 tts: tts.clone(),
                                 audio: audio.clone(),
                                 clock: media.clone(),
-                                group: reply_groups,
+                                group,
                                 lead: options.audio_lead,
                                 turn_end: turn_end.unwrap_or(now),
                                 stt_final: now,
@@ -388,13 +315,13 @@ pub async fn run(
                             }),
                             _ => None,
                         };
-                        reply = Some(ActiveReply {
+                        slot.start(ActiveReply {
                             task: AbortOnDrop(tokio::spawn(relay_reply(
                                 stream, t, language, link.events.clone(), speech, metrics.clone(),
                             ))),
                             progress,
                             turn: t,
-                            group: reply_groups,
+                            group,
                         });
                     }
                     Output::Failed { turn: t } => {
@@ -429,25 +356,7 @@ pub async fn run(
                 for edge in edges {
                     match edge {
                         VadEvent::SpeechStart => {
-                            barge = None;
-                            if reply.as_ref().is_some_and(ActiveReply::speaking) {
-                                // Over the voice: a candidate until it is
-                                // long enough and has words (a cough is not).
-                                barge = Some(Candidate::new());
-                            } else if let Some(r) = reply.take().filter(|r| r.task.running()) {
-                                // Over the brain still thinking: nothing was
-                                // heard, the reply is dropped at once.
-                                interrupted = Some(Interrupted {
-                                    turn: r.turn,
-                                    heard_text: String::new(),
-                                });
-                                let listening = Event::State {
-                                    state: AgentState::Listening,
-                                };
-                                if link.events.send(listening).await.is_err() {
-                                    return EndReason::LinkClosed;
-                                }
-                            }
+                            slot.speech_start();
                             turn += 1;
                             cancelled = false;
                             stt.begin(turn);
@@ -461,16 +370,14 @@ pub async fn run(
                             speech_ms,
                             turn: counts,
                         } => {
-                            if let Some(c) = barge.as_mut() {
-                                c.observe(speech_ms);
-                            }
+                            slot.observe(speech_ms);
                             if feeding && !fed {
                                 stt.audio(samples.clone());
                             }
                             fed = true;
                             if feeding && !counts {
-                                // A cough over the voice: the voice goes on.
-                                barge = None;
+                                // A cough over the reply: the reply goes on.
+                                slot.forget_candidate();
                             }
                             if feeding && counts {
                                 turn_end = Some(std::time::Instant::now());
@@ -494,19 +401,8 @@ pub async fn run(
                         preroll.drain(..preroll.len() - PREROLL_SAMPLES);
                     }
                 }
-                if let Some(c) = barge.as_mut() {
-                    c.observe(listener.speech_ms());
-                }
-                if cut_off(
-                    &mut barge,
-                    &mut reply,
-                    &mut interrupted,
-                    &metrics,
-                    &link.events,
-                )
-                .await
-                .is_err()
-                {
+                slot.observe(listener.speech_ms());
+                if slot.cut_off(&metrics, &link.events).await.is_err() {
                     return EndReason::LinkClosed;
                 }
             }
@@ -1031,9 +927,84 @@ mod tests {
             )
         })
         .await;
+        // The reply is dropped once the speech qualifies (300 ms and words),
+        // not at the first sound.
+        until(&mut rig, |e| {
+            matches!(
+                e,
+                Event::State {
+                    state: AgentState::Listening
+                }
+            )
+        })
+        .await;
         settle().await;
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
         assert_eq!(asked.lock().unwrap().len(), 1);
+        rig.stop.notify_one();
+    }
+
+    #[tokio::test]
+    async fn a_cough_while_the_reply_is_thinking_does_not_drop_it() {
+        let brain = ScriptedBrain {
+            hang: true,
+            ..Default::default()
+        };
+        let dropped = brain.dropped.clone();
+        let mut rig = rig_full(
+            Box::new(RmsVad::default()),
+            Box::new(ScriptedStt::new("a", "hello")),
+            brain,
+        );
+        speak_one_turn(&rig).await;
+        until(&mut rig, |e| {
+            matches!(
+                e,
+                Event::State {
+                    state: AgentState::Thinking
+                }
+            )
+        })
+        .await;
+        // 0.2 s of loud noise, then silence: speech, but never a turn.
+        let mut cough = tone(48_000, 600.0, 0.5, 0.2);
+        cough.extend(noise(7, 0.001, 48_000 * 6 / 10));
+        rig.send(&cough, 96_000).await;
+        let seen = until(&mut rig, |e| {
+            matches!(
+                e,
+                Event::Speech {
+                    phase: SpeechPhase::End,
+                    ..
+                }
+            )
+        })
+        .await;
+        settle().await;
+        settle().await;
+        assert!(
+            !seen.iter().any(|e| matches!(
+                e,
+                Event::State {
+                    state: AgentState::Listening
+                }
+            )),
+            "{seen:?}"
+        );
+        assert_eq!(dropped.load(Ordering::SeqCst), 0, "the reply was dropped");
+        // Qualified speech (a turn with words) over the same reply cuts it.
+        rig.send(&utterance(), 200_000).await;
+        until(&mut rig, |e| {
+            matches!(
+                e,
+                Event::State {
+                    state: AgentState::Listening
+                }
+            )
+        })
+        .await;
+        settle().await;
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
         rig.stop.notify_one();
     }
 
@@ -1167,6 +1138,11 @@ mod tests {
         let asked = brain.asked.lock().unwrap();
         assert!(asked.len() >= 2);
         assert!(asked[1].interrupted.is_some(), "the brain is told");
+        assert_eq!(
+            rig.metrics.late_finals(),
+            1,
+            "the cut came from the first turn's final, after the second stretch began"
+        );
         drop(asked);
         rig.stop.notify_one();
     }

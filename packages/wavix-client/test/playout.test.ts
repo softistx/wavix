@@ -79,4 +79,12 @@ describe("Playout", () => {
     expect(p.accepts(5)).toBe(false);
     expect(p.accepts(6)).toBe(true);
   });
+
+  test("interrupt keeps the audio of another reply that is still scheduled", () => {
+    const p = new Playout({ jitterS: 0.06 });
+    p.schedule(1, FRAME);
+    // A later reply is already scheduled until 1.5 s: the next frame follows it.
+    p.interrupt(1, 1.5);
+    expect(p.schedule(1.1, FRAME)).toEqual({ start: 1.5, restarted: false });
+  });
 });

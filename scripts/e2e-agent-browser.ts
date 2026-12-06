@@ -266,10 +266,14 @@ interface Wavix {
     received: number;
     dropped: number;
     underruns: number;
+    scheduled: number;
+    unmatched: number;
     peakLevel: number;
     firstPlayAt?: number;
   };
   replyStarts: number[];
+  frames: { groupId: number; at: number }[];
+  cuts: { groupId: number; at: number; scheduledAfter: number }[];
   transport?: string;
 }
 
@@ -351,14 +355,43 @@ function reportBargeIn(w: Wavix, requestsBefore: number): boolean {
   console.log(
     `voice silenced ${sinceSpeech ?? "n/a"} ms after the speech-start event; ${sincePartial ?? "n/a"} ms after the transcript partial that qualified it (the page stops every scheduled source on the interrupted event)`,
   );
+  // The cut reply must be silent from the event on: no frame of its group is
+  // scheduled after `interrupted`, and nothing of it is still scheduled on the
+  // audio output 60 ms later (every source it had queued was stopped).
+  const before = w.frames.filter((f) => f.groupId === cut.groupId && f.at <= cut.at).length;
+  const late = w.frames.filter((f) => f.groupId === cut.groupId && f.at > cut.at).length;
+  const held = w.cuts.find((c) => c.groupId === cut.groupId);
+  console.log(
+    `cut group ${String(cut.groupId)}: ${before} frames scheduled before the event, ${late} after it; ${held?.scheduledAfter ?? "n/a"} sources still scheduled 60 ms after; decoder metadata unmatched ${w.audio?.unmatched ?? "n/a"}`,
+  );
+  let ok = true;
+  if (before === 0) {
+    console.log("FAIL: no frame of the cut group was played before the cut");
+    ok = false;
+  }
+  if (late !== 0) {
+    console.log(`FAIL: ${late} frames of the cut group were scheduled after interrupted`);
+    ok = false;
+  }
+  if (held?.scheduledAfter !== 0) {
+    console.log(
+      `FAIL: ${held?.scheduledAfter ?? "no measure"} sources of the cut group still scheduled after interrupted`,
+    );
+    ok = false;
+  }
+  if (w.audio?.unmatched !== 0) {
+    console.log("FAIL: decoded audio was matched to its metadata by position, not by id");
+    ok = false;
+  }
   const next = brain.requests.slice(requestsBefore).at(-1);
   console.log("next brain request interrupted:", JSON.stringify(next?.interrupted));
   console.log("brain requests aborted by the agent:", brain.aborted);
-  const ok = !!next?.interrupted && (next.interrupted.heardText ?? "").length > 0;
-  console.log(
-    ok
-      ? "PASS: the voice stopped and the next brain request carries what was heard"
-      : "FAIL: the next brain request has no interrupted.heardText",
-  );
-  return ok;
+  const heard = !!next?.interrupted && (next.interrupted.heardText ?? "").length > 0;
+  if (!heard) console.log("FAIL: the next brain request has no interrupted.heardText");
+  if (ok && heard) {
+    console.log(
+      "PASS: the voice stopped (no frame of the cut group after the event) and the next brain request carries what was heard",
+    );
+  }
+  return ok && heard;
 }

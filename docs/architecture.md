@@ -306,9 +306,10 @@ adapter's first partial comes after about half a second of speech, so the
 voice stops that long after the user starts, and within one network leg of the
 qualifying partial: the 150 ms target is met from qualification, not from the
 first sound. `heardText` is cut at a word, in proportion to the time played
-within the interrupted sentence. Speaking over a reply that is still
-`thinking` (nothing spoken yet) drops it and tells the next request with an
-empty `heardText`. The audio group's MoQ sequence is the reply's group id.
+within the interrupted sentence. Speech over a reply that is still
+`thinking` (nothing spoken yet) is a candidate too: a cough leaves the reply
+alone, qualified speech drops it and tells the next request with an empty
+`heardText`. The audio group's MoQ sequence is the reply's group id.
 
 ## 9. Latency budget (end of user speech → first agent audio heard)
 
