@@ -34,13 +34,13 @@ const agentSecret = (await Bun.file("/run/secrets/wavix-agent").text()).trim();
 
 export async function startVoice(user: { id: string; language: "en" | "fr" }, conversation: string) {
   const room = `conversation-${conversation}`;
-  const grant = { sub: `u-${user.id}`, room, pubs: [`u-${user.id}`], subs: ["agent/*"] };
+  const grant = { sub: `u-${user.id}`, room, pubs: [`u-${user.id}`], subs: ["agent"] };
 
-  // The agent joins as itself: it publishes `agent/*` and subscribes to the user.
+  // The agent joins as itself: it publishes the broadcast `agent` and subscribes to the user.
   const agentToken = await minter.mint({
     sub: "agent",
     room,
-    pubs: ["agent/*"],
+    pubs: ["agent"],
     subs: [`u-${user.id}`],
   });
   const answer = await fetch(`${agentUrl}/sessions`, {

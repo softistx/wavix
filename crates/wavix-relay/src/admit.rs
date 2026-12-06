@@ -10,14 +10,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use moq_auth::Request;
 use moq_auth::lease::{self, Reason};
+use moq_auth::{Request, Transport};
 use moq_net::stats::{Registry, Role};
 use moq_relay::auth::{Admission, Admissions, Error as AdmitError};
 use tokio::sync::oneshot;
 
 use crate::auth::{TokenAuth, unix_now};
-use crate::limits::{AddrLimiter, Limits, Meter, Slot, Slots, SubCounter, SubGuard};
+use crate::limits::{AddrLimiter, Cidr, Limits, Meter, Slot, Slots, SubCounter, SubGuard};
 use crate::metrics::{Metrics, transport_label};
 
 /// How often the bitrate of every live session is looked at.
@@ -67,6 +67,9 @@ pub struct Admitter {
     limits: Limits,
     subs: SubCounter,
     addrs: AddrLimiter,
+    /// Proxies that terminate the WebSocket fallback: their peer address is
+    /// theirs, not the client's.
+    trusted_proxies: Vec<Cidr>,
     slots: Slots,
     metrics: Arc<Metrics>,
     stats: Registry,
@@ -80,11 +83,25 @@ impl Admitter {
         metrics: Arc<Metrics>,
         stats: Registry,
     ) -> Arc<Self> {
+        Self::behind(auth, limits, Vec::new(), metrics, stats)
+    }
+
+    /// Like [`Self::new`], with the proxies whose WebSocket sessions skip the
+    /// per-address rate (the relay only sees the proxy's address, so the
+    /// bucket would be one shared by every client behind it).
+    pub fn behind(
+        auth: Arc<TokenAuth>,
+        limits: Limits,
+        trusted_proxies: Vec<Cidr>,
+        metrics: Arc<Metrics>,
+        stats: Registry,
+    ) -> Arc<Self> {
         Arc::new(Self {
             auth,
             limits,
             subs: SubCounter::default(),
             addrs: AddrLimiter::new(limits.connections_per_minute),
+            trusted_proxies,
             slots: Slots::new(limits.max_sessions),
             metrics,
             stats,
@@ -95,6 +112,7 @@ impl Admitter {
     /// Every check, in order, at unix time `now_unix` and instant `now`.
     fn check(&self, request: &Request, now_unix: u64, now: Instant) -> Result<Admitted, Refusal> {
         if let Some(ip) = request.remote.map(|a| a.ip())
+            && !self.is_trusted_proxy(request.transport, ip)
             && !self.addrs.allow(ip, now)
         {
             return Err(Refusal::Limit("rate-limited"));
@@ -108,6 +126,11 @@ impl Admitter {
             .acquire(&decision.sub, self.limits.max_sessions_per_sub)
             .ok_or(Refusal::Limit("too-many-sessions"))?;
         let slot = self.slots.take().ok_or(Refusal::Limit("relay-full"))?;
+        // Every limit said yes: only now is the token burnt, so a refusal
+        // above leaves it usable for a retry.
+        self.auth
+            .record(&decision, now_unix)
+            .map_err(Refusal::Auth)?;
         let mut grant = decision.grant;
         grant.tier = Some(slot.tier());
         let (producer, consumer) = lease::Producer::new(grant);
@@ -118,6 +141,13 @@ impl Admitter {
             transport: transport_label(request.transport),
             cap_kbps: self.limits.kbps_cap(decision.token_kbps),
         })
+    }
+
+    /// A WebSocket (or plain TCP) session whose peer is a configured proxy:
+    /// its address says nothing about the client.
+    fn is_trusted_proxy(&self, transport: Transport, ip: std::net::IpAddr) -> bool {
+        matches!(transport, Transport::WebSocket | Transport::Tcp)
+            && self.trusted_proxies.iter().any(|p| p.contains(ip))
     }
 
     /// Answers every admission until the relay is gone.
@@ -286,11 +316,27 @@ mod tests {
             )
         }
 
+        /// A fresh token of `sub` for `room`.
+        fn token_in(&self, room: &str, sub: &str, jti: &str) -> String {
+            self.key.sign(
+                "k1",
+                &serde_json::json!({
+                    "iss": "pilot", "sub": sub, "aud": AUD, "iat": NOW, "exp": NOW + 60,
+                    "jti": jti, "room": room, "pubs": [sub], "subs": ["agent"]
+                }),
+            )
+        }
+
         fn admitter(&self, limits: Limits) -> Arc<Admitter> {
+            self.admitter_behind(limits, Vec::new())
+        }
+
+        fn admitter_behind(&self, limits: Limits, proxies: Vec<Cidr>) -> Arc<Admitter> {
             let auth = TokenAuth::with_jwks(self.jwks(), AUD).limited(limits);
-            Admitter::new(
+            Admitter::behind(
                 Arc::new(auth),
                 limits,
+                proxies,
                 Arc::new(Metrics::default()),
                 Registry::default(),
             )
@@ -330,6 +376,135 @@ mod tests {
         let mut elsewhere = request(&fx.token("u-3", "j-3"));
         elsewhere.remote = Some("192.0.2.10:5000".parse().unwrap());
         assert!(a.check(&elsewhere, NOW, t0).is_ok());
+    }
+
+    /// A WebSocket session as the relay sees it behind a TLS proxy: the peer
+    /// is always the proxy.
+    fn via_proxy(token: &str, proxy: &str) -> Request {
+        let mut r = Request::new("relay-1", Transport::WebSocket, ROOM);
+        r.query = Some(format!("jwt={token}"));
+        r.remote = Some(proxy.parse().unwrap());
+        r
+    }
+
+    #[test]
+    fn clients_behind_the_host_proxy_do_not_share_one_address_bucket() {
+        let fx = Fx::new();
+        let limits = Limits {
+            connections_per_minute: 1,
+            ..Limits::default()
+        };
+        let t0 = Instant::now();
+
+        // Without a trusted proxy the second client is cut by the first's rate.
+        let plain = fx.admitter(limits);
+        assert!(
+            plain
+                .check(
+                    &via_proxy(&fx.token("u-1", "j-1"), "172.18.0.1:40000"),
+                    NOW,
+                    t0
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            plain
+                .check(
+                    &via_proxy(&fx.token("u-2", "j-2"), "172.18.0.1:40001"),
+                    NOW,
+                    t0
+                )
+                .err(),
+            Some(Refusal::Limit("rate-limited"))
+        );
+
+        // With the proxy configured, its clients are not limited by its address.
+        let trusted = fx.admitter_behind(limits, vec!["172.18.0.0/16".parse().unwrap()]);
+        for n in 0..5 {
+            let token = fx.token(&format!("u-{n}"), &format!("k-{n}"));
+            assert!(
+                trusted
+                    .check(&via_proxy(&token, "172.18.0.1:40000"), NOW, t0)
+                    .is_ok(),
+                "client {n}"
+            );
+        }
+
+        // A direct WebSocket client (not a proxy) and a QUIC session from a
+        // proxy-looking address are still limited.
+        let direct = via_proxy(&fx.token("u-8", "m-1"), "203.0.113.5:1");
+        assert!(trusted.check(&direct, NOW, t0).is_ok());
+        let again = via_proxy(&fx.token("u-8", "m-2"), "203.0.113.5:2");
+        assert_eq!(
+            trusted.check(&again, NOW, t0).err(),
+            Some(Refusal::Limit("rate-limited"))
+        );
+        let mut quic = request(&fx.token("u-9", "m-3"));
+        quic.remote = Some("172.18.0.1:5000".parse().unwrap());
+        assert!(trusted.check(&quic, NOW, t0).is_ok());
+        let mut quic_again = request(&fx.token("u-9", "m-4"));
+        quic_again.remote = quic.remote;
+        assert_eq!(
+            trusted.check(&quic_again, NOW, t0).err(),
+            Some(Refusal::Limit("rate-limited"))
+        );
+    }
+
+    #[test]
+    fn a_limit_refusal_leaves_the_token_usable_for_a_retry() {
+        let fx = Fx::new();
+        let a = fx.admitter(Limits {
+            max_sessions_per_sub: 1,
+            ..open()
+        });
+        let now = Instant::now();
+        let first = a
+            .check(&request(&fx.token("u-1", "j-1")), NOW, now)
+            .unwrap_or_else(|_| panic!("admitted"));
+        let retry = fx.token("u-1", "j-2");
+        assert_eq!(
+            a.check(&request(&retry), NOW, now).err(),
+            Some(Refusal::Limit("too-many-sessions"))
+        );
+        drop(first);
+        // The same token, once the place is free: admitted, not `replayed`.
+        let second = a
+            .check(&request(&retry), NOW + 1, now)
+            .unwrap_or_else(|r| panic!("refused: {r:?}"));
+        // And now it is burnt.
+        assert_eq!(
+            a.check(&request(&retry), NOW + 2, now).err(),
+            Some(Refusal::Auth("replayed"))
+        );
+        drop(second);
+    }
+
+    #[test]
+    fn the_agent_of_every_room_is_not_counted_against_one_cap() {
+        let fx = Fx::new();
+        let a = fx.admitter(Limits {
+            max_sessions_per_sub: 1,
+            ..open()
+        });
+        let now = Instant::now();
+        let mut held = Vec::new();
+        for room in 0..6 {
+            let token = fx.token_in(&format!("r-{room}"), "agent", &format!("j-{room}"));
+            let mut r = Request::new("relay-1", Transport::Quic, format!("/wavix/pilot/r-{room}"));
+            r.query = Some(format!("jwt={token}"));
+            held.push(
+                a.check(&r, NOW, now)
+                    .unwrap_or_else(|e| panic!("room {room}: {e:?}")),
+            );
+        }
+        // A second agent session in the same room is still one too many.
+        let token = fx.token_in("r-0", "agent", "j-dup");
+        let mut r = Request::new("relay-1", Transport::Quic, "/wavix/pilot/r-0");
+        r.query = Some(format!("jwt={token}"));
+        assert_eq!(
+            a.check(&r, NOW, now).err(),
+            Some(Refusal::Limit("too-many-sessions"))
+        );
     }
 
     #[test]

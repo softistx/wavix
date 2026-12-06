@@ -16,7 +16,7 @@ use super::phonemize::{EspeakCli, Phonemizer};
 use super::{Language, TextToSpeech};
 use crate::onnx::{environment, ort_err};
 
-/// The files of the voice, in the models folder (`scripts/fetch-models.sh`).
+/// The files of the voice, in the models folder (`scripts/fetch-models.ts`).
 pub const KOKORO_FILES: [&str; 3] = [
     "kokoro-82m-v1.0/model_quantized.onnx",
     "kokoro-82m-v1.0/tokenizer.json",
@@ -155,6 +155,35 @@ pub(crate) fn parse_styles(bytes: &[u8]) -> anyhow::Result<Vec<f32>> {
         .collect())
 }
 
+/// `tokens` in runs of at most `cap`, each cut at the last `space` token that
+/// fits when there is one.
+fn token_parts(tokens: &[i64], cap: usize, space: Option<i64>) -> Vec<&[i64]> {
+    let mut parts = Vec::new();
+    let mut rest = tokens;
+    while !rest.is_empty() {
+        if rest.len() <= cap {
+            parts.push(rest);
+            break;
+        }
+        let mut at = cap;
+        if let Some(space) = space
+            && let Some(i) = rest[..cap].iter().rposition(|&t| t == space)
+            && i > 0
+        {
+            at = i;
+        }
+        parts.push(&rest[..at]);
+        rest = &rest[at..];
+        // The space that ended the part is not the next one's start.
+        if let Some(space) = space
+            && rest.first() == Some(&space)
+        {
+            rest = &rest[1..];
+        }
+    }
+    parts
+}
+
 impl TextToSpeech for Kokoro {
     fn name(&self) -> &'static str {
         "kokoro"
@@ -171,12 +200,17 @@ impl TextToSpeech for Kokoro {
     fn synthesize(&self, text: &str) -> anyhow::Result<Vec<f32>> {
         let ipa = self.phonemizer.phonemize(text)?;
         let phonemes = to_kokoro(&ipa, &self.vocab);
-        let mut tokens: Vec<i64> = phonemes.chars().map(|c| self.vocab[&c]).collect();
-        tokens.truncate(MAX_TOKENS.min(self.styles.len() / STYLE_DIM - 1));
-        if tokens.is_empty() {
-            return Ok(Vec::new());
+        let tokens: Vec<i64> = phonemes.chars().map(|c| self.vocab[&c]).collect();
+        // The model takes at most MAX_TOKENS at once (and the voice file has
+        // a style row per length): a longer piece is spoken in parts, never
+        // cut, so every word of the text is said.
+        let cap = MAX_TOKENS.min(self.styles.len() / STYLE_DIM - 1);
+        let space = self.vocab.get(&' ').copied();
+        let mut audio = Vec::new();
+        for part in token_parts(&tokens, cap, space) {
+            audio.extend(self.run(part)?);
         }
-        self.run(&tokens)
+        Ok(audio)
     }
 }
 
@@ -190,6 +224,21 @@ mod tests {
             .enumerate()
             .map(|(i, c)| (c, i as i64))
             .collect()
+    }
+
+    #[test]
+    fn a_long_piece_is_spoken_in_parts_with_no_token_lost() {
+        let tokens: Vec<i64> = (0..1_300)
+            .map(|i| if i % 7 == 6 { 0 } else { 1 + i % 5 })
+            .collect();
+        let parts = token_parts(&tokens, 510, Some(0));
+        assert!(parts.len() >= 3);
+        assert!(parts.iter().all(|p| !p.is_empty() && p.len() <= 510));
+        let said: usize = parts.iter().map(|p| p.len()).sum();
+        // Only the space at each cut is dropped.
+        assert!(said + (parts.len() - 1) >= tokens.len() && said <= tokens.len());
+        assert!(token_parts(&[1, 2, 3], 510, Some(0)) == vec![&[1i64, 2, 3][..]]);
+        assert!(token_parts(&[], 510, Some(0)).is_empty());
     }
 
     #[test]

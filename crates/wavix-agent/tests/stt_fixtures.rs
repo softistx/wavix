@@ -1,6 +1,6 @@
 //! Speech to text on fixture clips (`fixtures/README.md`): synthetic English
 //! and French speech. The chunked driver is always checked with a fake
-//! recognizer; Parakeet runs when `scripts/fetch-models.sh` has fetched it,
+//! recognizer; Parakeet runs when `scripts/fetch-models.ts` has fetched it,
 //! and says so when it did not.
 
 use wavix_agent::stt::{ChunkedStt, FRAME_SAMPLES, Recognizer, SpeechToText, Token, wer};
@@ -67,7 +67,7 @@ mod parakeet {
             .all(|f| dir.join(f).exists())
         {
             eprintln!(
-                "SKIPPED: the Parakeet files are absent from {}; run scripts/fetch-models.sh to run the speech-to-text specs",
+                "SKIPPED: the Parakeet files are absent from {}; run scripts/fetch-models.ts to run the speech-to-text specs",
                 dir.display()
             );
             return None;

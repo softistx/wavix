@@ -12,7 +12,7 @@ use moq_relay::Config;
 use moq_tokio::listen::Bind;
 use serde::Deserialize;
 
-use crate::limits::Limits;
+use crate::limits::{Cidr, Limits};
 
 const DEFAULT_BIND: &str = "127.0.0.1:4443";
 /// Where production serves `/metrics` and `/health` unless told otherwise.
@@ -22,7 +22,7 @@ const USAGE: &str = "usage: wavix-relay --dev [--bind <addr:port>]
        wavix-relay [--config <file>] --jwks <file> --audience <origin> (--tls-cert <pem> --tls-key <pem> | --tls-self-signed)
                    [--bind <addr:port>] [--web-bind <addr:port>] [--ops-bind <addr:port>]
                    [--max-kbps <n>] [--max-sessions-per-sub <n>] [--max-session-secs <n>]
-                   [--connections-per-minute <n>] [--max-sessions <n>]
+                   [--connections-per-minute <n>] [--max-sessions <n>] [--trusted-proxy <ip|cidr>]...
        wavix-relay health [--config <file>] [--ops-bind <addr:port>]
 every option also reads WAVIX_RELAY_<NAME> (WAVIX_RELAY_MAX_KBPS, ...) and a [tls] / [limits] table of the config file";
 
@@ -49,6 +49,10 @@ pub struct Production {
     /// Where `/metrics` and `/health` are served.
     pub ops_bind: SocketAddr,
     pub limits: Limits,
+    /// Peers (a TLS-terminating proxy or tunnel) whose WebSocket sessions are
+    /// not counted against one per-address rate: their address is the
+    /// proxy's, shared by every client behind it.
+    pub trusted_proxies: Vec<Cidr>,
 }
 
 /// What the command line asked for.
@@ -74,6 +78,8 @@ struct Layer {
     audience: Option<String>,
     tls: TlsLayer,
     limits: LimitsLayer,
+    /// IPs or CIDR ranges; the highest layer that sets any wins as a whole.
+    trusted_proxies: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -125,6 +131,11 @@ impl Layer {
                     .or(lower.limits.connections_per_minute),
                 max_sessions: self.limits.max_sessions.or(lower.limits.max_sessions),
             },
+            trusted_proxies: if self.trusted_proxies.is_empty() {
+                lower.trusted_proxies
+            } else {
+                self.trusted_proxies
+            },
         }
     }
 }
@@ -165,6 +176,14 @@ fn env_layer(get: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<Layer> {
             )?,
             max_sessions: parse("MAX_SESSIONS", text("MAX_SESSIONS"))?,
         },
+        trusted_proxies: text("TRUSTED_PROXIES")
+            .map(|v| {
+                v.split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default(),
     })
 }
 
@@ -221,6 +240,7 @@ fn cli_layer(args: impl Iterator<Item = String>) -> anyhow::Result<Cli> {
                 l.limits.connections_per_minute = Some(value("--connections-per-minute")?.parse()?);
             }
             "--max-sessions" => l.limits.max_sessions = Some(value("--max-sessions")?.parse()?),
+            "--trusted-proxy" => l.trusted_proxies.push(value("--trusted-proxy")?),
             _ => anyhow::bail!("unknown argument {arg:?}\n{USAGE}"),
         }
     }
@@ -273,7 +293,8 @@ fn parse_layered(
                 && layer.tls.key.is_none()
                 && layer.tls.self_signed != Some(true)
                 && layer.web_bind.is_none()
-                && layer.ops_bind.is_none(),
+                && layer.ops_bind.is_none()
+                && layer.trusted_proxies.is_empty(),
             "--dev is anonymous and self-signed; it takes no other option than --bind"
         );
         return Ok(Mode::Dev { bind });
@@ -310,6 +331,14 @@ fn parse_layered(
         max_sessions: layer.limits.max_sessions.unwrap_or(defaults.max_sessions),
     };
     anyhow::ensure!(limits.max_sessions > 0, "max_sessions must be at least 1");
+    let trusted_proxies = layer
+        .trusted_proxies
+        .iter()
+        .map(|p| {
+            p.parse::<Cidr>()
+                .map_err(|e| anyhow::anyhow!("trusted proxy: {e}"))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
     Ok(Mode::Production(Box::new(Production {
         bind,
         jwks,
@@ -318,6 +347,7 @@ fn parse_layered(
         web_bind: layer.web_bind,
         ops_bind,
         limits,
+        trusted_proxies,
     })))
 }
 
@@ -533,6 +563,52 @@ mod tests {
         assert_eq!(p.limits.connections_per_minute, 30);
         assert!(matches!(p.tls, Tls::Files { .. }));
         assert!(parse_with(&[], &[("WAVIX_RELAY_MAX_KBPS", "fast")], None).is_err());
+    }
+
+    #[test]
+    fn trusted_proxies_come_from_a_flag_the_environment_or_the_file() {
+        let ip: std::net::IpAddr = "172.18.0.1".parse().unwrap();
+        let from_flags = production(
+            &[
+                KEYS.as_slice(),
+                &[
+                    "--trusted-proxy",
+                    "172.18.0.0/16",
+                    "--trusted-proxy=10.0.0.1",
+                ],
+            ]
+            .concat(),
+            &[],
+            None,
+        );
+        assert_eq!(from_flags.trusted_proxies.len(), 2);
+        assert!(from_flags.trusted_proxies[0].contains(ip));
+        let from_env = production(
+            &KEYS,
+            &[("WAVIX_RELAY_TRUSTED_PROXIES", "172.18.0.1, 10.0.0.0/8")],
+            None,
+        );
+        assert_eq!(from_env.trusted_proxies.len(), 2);
+        let from_file = production(&KEYS, &[], Some("trusted_proxies = [\"172.18.0.0/16\"]"));
+        assert!(from_file.trusted_proxies[0].contains(ip));
+        // The flags replace the file's list as a whole.
+        let both = production(
+            &[KEYS.as_slice(), &["--trusted-proxy", "10.9.0.1"]].concat(),
+            &[],
+            Some("trusted_proxies = [\"172.18.0.0/16\"]"),
+        );
+        assert_eq!(both.trusted_proxies.len(), 1);
+        assert!(!both.trusted_proxies[0].contains(ip));
+        assert!(production(&KEYS, &[], None).trusted_proxies.is_empty());
+        assert!(
+            parse_with(
+                &[KEYS.as_slice(), &["--trusted-proxy", "nope"]].concat(),
+                &[],
+                None
+            )
+            .is_err()
+        );
+        assert!(parse_with(&["--dev", "--trusted-proxy", "10.0.0.1"], &[], None).is_err());
     }
 
     #[test]

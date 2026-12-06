@@ -19,7 +19,7 @@ use super::phonemize::{EspeakCli, Phonemizer};
 use super::{Language, TextToSpeech};
 use crate::onnx::{environment, ort_err};
 
-/// The files of the voice, in the models folder (`scripts/fetch-models.sh`).
+/// The files of the voice, in the models folder (`scripts/fetch-models.ts`).
 pub const PIPER_FILES: [&str; 2] = [
     "piper/fr_FR-siwis-medium.onnx",
     "piper/fr_FR-siwis-medium.onnx.json",

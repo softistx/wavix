@@ -16,7 +16,8 @@ has a single French voice graded B- (under 11 h of data).
 - Three Rust traits: `Vad`, `SpeechToText` (partials and final), `TextToSpeech`
   (PCM by sentence). The pipeline never names a model.
 - Default adapters: Silero VAD and Parakeet TDT 0.6B v3 (int8, chunked) on ONNX
-  Runtime CPU. A Moonshine adapter is an English-only STT option.
+  Runtime CPU. A Moonshine adapter would be an English-only STT option; it is **not in v0**
+  (no adapter exists, the port only leaves room for it).
 - Text to speech is chosen per language: **Piper (its ONNX voices, in process) is the default
   for French**, **Kokoro-82M v1.0 (ONNX) for English**, both behind
   `TextToSpeech` and both shipped in v0, because Kokoro's only French voice is

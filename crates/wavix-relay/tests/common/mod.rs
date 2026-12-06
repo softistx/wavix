@@ -118,6 +118,19 @@ impl Harness {
         self.key.sign("k1", &claims)
     }
 
+    /// A fresh token for `sub` with exactly these grants.
+    pub fn token_with(&self, sub: &str, pubs: &[&str], subs: &[&str]) -> String {
+        let now = unix_now();
+        self.key.sign(
+            "k1",
+            &serde_json::json!({
+                "iss": "pilot", "sub": sub, "aud": AUDIENCE, "iat": now, "exp": now + 30,
+                "jti": format!("j-{}", JTI.fetch_add(1, Ordering::Relaxed)),
+                "room": "r-1", "pubs": pubs, "subs": subs
+            }),
+        )
+    }
+
     pub fn url(&self, token: &str) -> url::Url {
         format!(
             "moql://127.0.0.1:{}/{ROOM_PATH}?jwt={token}",

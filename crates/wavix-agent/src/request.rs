@@ -98,9 +98,19 @@ impl StartRequest {
             Some(port) => format!("{host}:{port}"),
             None => host.clone(),
         };
-        let allowed = allowed_relays
-            .iter()
-            .any(|a| a.eq_ignore_ascii_case(&authority) || a.eq_ignore_ascii_case(&host));
+        // A bare host in the list admits the scheme's default port only; any
+        // other port must be named (`host:4443`). The default port may also be
+        // named (`host:443`).
+        let default_port = relay
+            .port_or_known_default()
+            .map(|port| format!("{host}:{port}"));
+        let allowed = allowed_relays.iter().any(|a| {
+            a.eq_ignore_ascii_case(&authority)
+                || (relay.port().is_none()
+                    && default_port
+                        .as_deref()
+                        .is_some_and(|d| a.eq_ignore_ascii_case(d)))
+        });
         let segments: Vec<&str> = relay.path().trim_start_matches('/').split('/').collect();
         let shaped = matches!(relay.scheme(), "https" | "moql")
             && relay.username().is_empty()
@@ -201,6 +211,23 @@ mod tests {
         let mut b = body();
         b.relay = "moql://127.0.0.1:9/wavix/pilot/r-1".into();
         assert!(StartRequest::parse(b, &["127.0.0.1:4443".into()]).is_err());
+    }
+
+    #[test]
+    fn a_bare_host_admits_the_default_port_only() {
+        let bare = ["relay.test".to_string()];
+        let mut b = body();
+        b.relay = "https://relay.test:8443/wavix/pilot/r-1".into();
+        assert!(
+            StartRequest::parse(b, &bare).is_err(),
+            "another port is not admitted"
+        );
+        let mut b = body();
+        b.relay = "https://relay.test:443/wavix/pilot/r-1".into();
+        assert!(StartRequest::parse(b, &bare).is_ok(), "443 is the default");
+        let mut b = body();
+        b.relay = "https://relay.test/wavix/pilot/r-1".into();
+        assert!(StartRequest::parse(b, &["relay.test:443".to_string()]).is_ok());
     }
 
     #[test]

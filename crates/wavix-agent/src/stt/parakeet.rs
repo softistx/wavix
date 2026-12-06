@@ -17,7 +17,7 @@ use ort::value::Tensor;
 use super::{Recognizer, Token};
 use crate::onnx::{environment, ort_err};
 
-/// The files of the model, in the models folder (`scripts/fetch-models.sh`).
+/// The files of the model, in the models folder (`scripts/fetch-models.ts`).
 pub const MODEL_FILES: [&str; 4] = [
     "parakeet-tdt-0.6b-v3/nemo128.onnx",
     "parakeet-tdt-0.6b-v3/encoder-model.int8.onnx",

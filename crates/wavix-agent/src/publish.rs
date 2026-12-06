@@ -166,6 +166,11 @@ impl Encoder {
         let mut opus = OpusEncoder::new(SAMPLE_RATE as i32, 1, Application::Voip)
             .map_err(|e| anyhow::anyhow!("opus encoder: {e:?}"))?;
         opus.bitrate_bps = 24_000;
+        // ADR 0001: DTX (a TOC-only packet through silence) and in-band FEC,
+        // with the small loss estimate FEC needs to be worth its bits.
+        opus.use_dtx = true;
+        opus.use_inband_fec = true;
+        opus.packet_loss_perc = 5;
         Ok(Self {
             up: Upsampler::new(rate),
             opus,
@@ -231,6 +236,24 @@ mod tests {
         }
         up.finish(&mut out);
         out
+    }
+
+    #[test]
+    fn silence_is_sent_as_dtx_packets_and_speech_is_not() {
+        let payload = |samples: &[f32]| {
+            let mut encoder = Encoder::new(24_000, 0).unwrap();
+            let mut out = Vec::new();
+            encoder.push(samples, &mut out).unwrap();
+            encoder.finish(&mut out).unwrap();
+            out.iter().map(|o| o.len() - 8).collect::<Vec<_>>()
+        };
+        let silent = payload(&vec![0.0; 24_000]);
+        assert!(silent.iter().any(|&n| n <= 2), "DTX packets: {silent:?}");
+        let voiced = payload(&tone(24_000, 300.0, 0.4, 1.0));
+        assert!(
+            voiced.iter().all(|&n| n > 2),
+            "no DTX in speech: {voiced:?}"
+        );
     }
 
     #[test]
