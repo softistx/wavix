@@ -1,0 +1,21 @@
+[package]
+name = "wavix-relay"
+version = "0.0.0"
+description = "The Wavix Media over QUIC relay (dev mode)"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+moq-auth.workspace = true
+moq-relay.workspace = true
+moq-tokio.workspace = true
+rustls.workspace = true
+tokio.workspace = true
+wavix-proto = { path = "../wavix-proto" }
+
+[lints]
+workspace = true
