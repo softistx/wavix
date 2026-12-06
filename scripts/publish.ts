@@ -150,7 +150,7 @@ async function publishOne(pkg: Pkg): Promise<{ ok: boolean; output: string }> {
       `[install.scopes]\n"@softistx" = { token = "$NPM_TOKEN", url = "${REGISTRY}" }\n`,
       { mode: 0o600 },
     );
-    const run = await $`bun publish --config ${bunfig} --registry ${REGISTRY} --access public`
+    const run = await $`bun publish --config=${bunfig} --registry=${REGISTRY} --access=public`
       .cwd(pkg.dir)
       .quiet()
       .nothrow();
