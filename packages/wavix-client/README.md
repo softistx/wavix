@@ -1,0 +1,181 @@
+# @softistx/wavix-client
+
+The browser side of Wavix, over `@moq/net`: open a session to a relay, publish
+the microphone as an Opus `audio` track (WebCodecs, 20 ms frames, an 8-byte
+sequence and 48 kHz timestamp header on every object), subscribe to a remote
+participant's audio and play it through a small jitter buffer, and exchange the
+JSON `events` track (`ping` / `pong` and the agent's `interrupted`). It mirrors the
+wire types of the `wavix-proto` crate and reads the same JSON fixtures in its
+tests.
+
+## Install
+
+```sh
+bun add @softistx/wavix-client zod
+```
+
+`zod` (`^4.5.0`) is a required peer: the transport imports `zod/mini`. The only
+other dependency is `@moq/net`, installed with the package. Tokens come from
+[`@softistx/wavix-server`](../wavix-server/README.md) on your API; for local work
+against `wavix-relay --dev` no token is needed, so `token` is optional.
+
+## Browser support
+
+The audio path needs WebCodecs audio (`AudioEncoder`, `AudioDecoder`,
+`AudioData`, `EncodedAudioChunk`), `AudioContext` and `getUserMedia`. Chromium
+(Chrome, Edge) is the only browser verified end to end. Where
+`MediaStreamTrackProcessor` is missing (Firefox, Safari) the microphone goes
+through an AudioWorklet loaded from a `blob:` module: a strict
+Content-Security-Policy needs `script-src blob:`. Those browsers are expected to
+work from their vendors' documentation and are not tested here.
+
+Check before you ask for the microphone:
+
+```ts
+import { assertBrowserSupport, UnsupportedBrowserError } from "@softistx/wavix-client";
+
+try {
+  assertBrowserSupport();
+} catch (error) {
+  if (error instanceof UnsupportedBrowserError) {
+    console.warn(error.code, error.message); // "unsupported-browser", names what is missing
+  }
+}
+```
+
+`publishMic` throws the same `UnsupportedBrowserError` when it cannot capture or
+encode, and `@softistx/wavix-react` runs `assertBrowserSupport` before the
+microphone prompt; with the client alone, call it first. The matrix and the reasoning are in
+[the architecture, section 6.1](../../docs/architecture.md#61-browser-support).
+
+## Connect, publish and subscribe
+
+With a token from your API (against a dev relay, leave `token` out):
+
+```ts
+import { Session, type TransportTokens } from "@softistx/wavix-client";
+
+declare const tokens: TransportTokens; // from your API: minter.mintForTransports(...)
+
+const session = await Session.connect({
+  url: "https://relay.example/wavix/my-app/room-1", // the path is wavix/<app>/<room>
+  token: tokens, // string | TransportTokens, optional against a dev relay
+});
+const local = session.publish("wavix/app/room/u-1");
+await local.publishMic(await navigator.mediaDevices.getUserMedia({ audio: true }));
+```
+
+## Playing the agent's reply
+
+```ts
+import type { Session } from "@softistx/wavix-client";
+
+declare const session: Session;
+declare const groupId: number; // from an `interrupted` event
+
+const agent = await session.subscribe("wavix/app/room/agent");
+const audio = agent.playAudio({ jitterMs: 60 });
+audio.stats(); // { received, played, dropped, underruns, peakLevel, level, firstPlayAt }
+audio.flush(); // stop scheduled sources and reset the playout; frames that arrive later play normally
+audio.interrupt(groupId); // stop sources, refuse late frames of that reply group and earlier
+```
+
+Frames go through `Playout`, a pure scheduler (exported, tested without an
+audio device): frames that arrive in time follow one another with no gap, the
+first frame of a reply or one that arrives after the buffer ran dry restarts it
+`jitterMs` ahead, and a frame is dropped when more than `maxAheadMs` (1 s) is
+already queued. `stats()` and the `onFrame` level are what a level meter or a
+headless test reads.
+
+When the agent is cut off by the user speaking, it publishes `interrupted
+{ groupId, playedMs }` on the `events` track. A `RemoteBroadcast` that has
+called `playAudio()` reads that track itself and calls `audio.interrupt(groupId)`
+at once: scheduled sources stop and late frames of that group are dropped. No
+extra code is needed; `onEvent()` still receives the event.
+
+## WebTransport and the WebSocket fallback
+
+`Session.connect` races WebTransport (UDP) against MoQ over a WebSocket (TCP)
+and keeps the first to connect. The WebSocket starts **1.5 s** after
+WebTransport (`WEBSOCKET_DELAY_MS`; the library's own default is 500 ms), and at
+once for a relay where it won before (remembered per origin and path). Pass the
+pair minted by `mintForTransports` so each transport has its own single-use token:
+
+```ts
+import { Session, type TransportTokens } from "@softistx/wavix-client";
+
+declare const tokens: TransportTokens; // { webtransport, websocket }, minted on your API
+declare const metrics: { count(name: string, labels: Record<string, string>): void }; // yours
+
+const session = await Session.connect({
+  url: "https://relay.example/wavix/my-app/room-1",
+  token: tokens,
+  onTransport: ({ transport, fallbackReason, connectMs }) => {
+    if (fallbackReason) metrics.count("fallback_total", { reason: fallbackReason });
+    console.info(transport, connectMs);
+  },
+});
+session.transport; // "webtransport" | "websocket"
+session.fallbackReason; // undefined | "unsupported" | "remembered" | "slow"
+```
+
+A single token string feeds one transport only, so the fallback is off for it
+(unless the browser has no WebTransport, where the WebSocket is the only path).
+
+## Detecting a drop
+
+`session.closed` is a promise that settles when the connection ends: `null` for
+a clean close, an `Error` when it failed. Start a new session (with a new token)
+when it settles and you did not call `close()` yourself:
+
+```ts
+import type { Session } from "@softistx/wavix-client";
+
+declare const session: Session;
+declare function reconnect(): void; // yours: mint a new token and Session.connect again
+
+void session.closed.then((reason) => {
+  if (reason) reconnect();
+});
+```
+
+## Events and exports
+
+The agent publishes JSON messages on the `events` track (`state`, `transcript`,
+`reply`, `speech`, `latency`, `error`, `interrupted`, `ping` / `pong`).
+`RemoteBroadcast.onEvent` hands you each one, already parsed; `parseEvent`
+narrows any unknown JSON to a `WavixEvent` (or `undefined`), for tests and tools:
+
+```ts
+import { parseEvent, type Session, type WavixEvent } from "@softistx/wavix-client";
+
+declare const session: Session;
+
+const agent = await session.subscribe("wavix/my-app/room-1/agent");
+agent.onEvent((event: WavixEvent) => {
+  if (event.type === "transcript" && event.kind === "final") console.log(event.text);
+  if (event.type === "state") console.log(event.state); // "listening" | "thinking" | "speaking"
+});
+agent.onEnded(() => console.log("the agent left the room"));
+
+parseEvent({ type: "state", state: "speaking" }); // { type: "state", state: "speaking" }
+parseEvent({ type: "nope" }); // undefined
+```
+
+| Export | What it is |
+| --- | --- |
+| `Session`, `ConnectOptions` | the connection: `connect`, `publish`, `subscribe`, `closed`, `transport`, `fallbackReason`, `close` |
+| `LocalBroadcast`, `MicPublisher`, `MicOptions` | what `publish` returns and the microphone publisher it makes |
+| `RemoteBroadcast`, `RemoteAudio`, `RemoteAudioOptions`, `PlayoutStats`, `ReceivedFrame` | what `subscribe` returns and the playback of its `audio` track |
+| `Playout`, `PlayoutOptions`, `PlayoutSlot` | the pure jitter-buffer scheduler |
+| `parseEvent`, `WavixEvent`, `AgentState` | the `events` track messages |
+| `WEBSOCKET_DELAY_MS`, `TransportInfo`, `TransportName`, `TransportTokens`, `FallbackReason` | the transport race |
+| `assertBrowserSupport`, `UnsupportedBrowserError` | the browser check |
+| `encodeObject`, `decodeObject`, `HEADER_LEN`, `FRAME_MS`, `SAMPLE_RATE`, `ObjectHeader` | the 8-byte object header, for tests and tools |
+
+## React
+
+`@softistx/wavix-react` wraps this client in hooks (`useVoiceSession`,
+`useAudioLevel`) that handle the microphone, the reconnect, the transcript and
+the levels. See [its README](../wavix-react/README.md). The errors you can meet
+are listed in the [troubleshooting guide](../../docs/troubleshooting.md).

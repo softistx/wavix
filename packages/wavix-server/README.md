@@ -1,0 +1,189 @@
+# @softistx/wavix-server
+
+Mints the short-lived tokens a Wavix relay checks. It runs on your application's
+API, next to the session start: your API decides who may join which room, then
+signs a token that says so. The relay verifies it offline with your public key.
+
+## Install
+
+```sh
+bun add @softistx/wavix-server
+```
+
+No peers. It needs Node 20 or later, or Bun: the key work uses WebCrypto's
+Ed25519, and the token and brain code use `Buffer` and web-standard
+`Request` / `Response`.
+
+## Mint a token
+
+```ts
+import { createMinter } from "@softistx/wavix-server";
+
+const minter = await createMinter({
+  keyFile: "/run/secrets/wavix-key.json", // JWK, mode 0600, never committed
+  kid: "2026-12",
+  app: "my-app",
+  audience: "https://relay.example",
+});
+
+const token = await minter.mint({
+  sub: "u-42",
+  room: "conversation-7",
+  pubs: ["u-42"], // broadcasts it may publish, relative to the room
+  subs: ["agent"], // broadcasts it may subscribe to
+  lim: { maxSeconds: 1800, maxKbps: 64 }, // optional: lower the relay's session caps
+});
+// The client dials https://relay.example/wavix/my-app/conversation-7?jwt=<token>
+
+// A browser races WebTransport against a WebSocket: give it one token per
+// transport (same grant, two jtis), so a late WebTransport admission cannot
+// burn the token the WebSocket needs.
+const tokens = await minter.mintForTransports({
+  sub: "u-42",
+  room: "conversation-7",
+  pubs: ["u-42"],
+  subs: ["agent"],
+});
+// -> { webtransport: "...", websocket: "..." }; hand both to Session.connect({ token: tokens })
+```
+
+## The brain port
+
+The agent POSTs each turn to the application's brain and reads a
+`text/event-stream` answer: `delta` events (`{ "text" }`), then `done`, or
+`error` (`{ "code" }`). The package ships the request and event types
+(`BrainRequest`, `BrainEvent`, `BrainHandler`), `sseFrame` to write one event,
+`brainRequestProblem` to check a body, and a fake brain for tests and demos.
+
+A brain handler is an async generator; `sseFrame` turns its events into the
+stream the agent reads:
+
+```ts
+import {
+  type BrainEvent,
+  type BrainHandler,
+  type BrainRequest,
+  brainRequestProblem,
+  sseFrame,
+} from "@softistx/wavix-server";
+
+const brain: BrainHandler = async function* (request, signal) {
+  if (signal.aborted) return; // the user talked over the previous reply
+  yield { type: "delta", text: `You said: ${request.text}. ` };
+  yield { type: "done" };
+};
+
+export async function handleTurn(request: Request): Promise<Response> {
+  const body: unknown = await request.json();
+  if (brainRequestProblem(body) !== null) return new Response(null, { status: 400 });
+  const encoder = new TextEncoder();
+  const events = brain(body as BrainRequest, request.signal);
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      try {
+        for await (const event of events as AsyncIterable<BrainEvent>) {
+          controller.enqueue(encoder.encode(sseFrame(event)));
+        }
+      } catch {
+        controller.enqueue(encoder.encode(sseFrame({ type: "error", code: "model-failed" })));
+      }
+      controller.close();
+    },
+  });
+  return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+}
+```
+
+`handleTurn` is a web-standard `(Request) => Promise<Response>`: it runs as is
+under Bun, Deno, Hono and other `fetch`-style servers. On Node, mount it through
+an adapter that speaks `Request` / `Response` (for example `@hono/node-server`'s
+`serve({ fetch: handleTurn, port: 8788 })`); `createFakeBrain().handle` is the
+same shape. For tests and demos:
+
+```ts
+import { createFakeBrain } from "@softistx/wavix-server";
+
+const brain = createFakeBrain({ bearer: "…", reply: "Hello, how can I help?" });
+Bun.serve({ port: 8788, fetch: (request) => brain.handle(request) });
+```
+
+Without `reply` it echoes what it heard; `errorCode` makes every turn fail
+with that code; `deltaDelayMs` spaces the deltas; `brain.requests` and
+`brain.aborted` tell what it received.
+
+## Key file
+
+A JSON JWK `{ "kty": "OKP", "crv": "Ed25519", "d": "...", "x": "..." }` with
+mode 0600. `createMinter` checks the mode, the shape, and that `d` yields `x`, so
+a bad deployment fails at start. `generateKeyFile(path)` writes a new one.
+
+## The relay's JWKS
+
+`minter.jwks()` returns `{ keys: [publicJwk] }`; merge the entries of all your
+keys into the file you mount in the relay (`--jwks`). Rotate by adding the new
+key, switching `kid`, and removing the old key after 60 seconds.
+
+## Rules
+
+- A token lives 60 seconds by default and at most (`ttlSeconds`, 1 to 60) and
+  names one room.
+- `pubs` and `subs` are broadcast paths relative to the room. `*` is one
+  segment and a last `**` any run: `agent`, `u-42`. A pattern matches
+  the whole broadcast path: `agent/*` covers `agent/audio` but **not** the
+  broadcast named `agent`.
+- `lim` lowers the relay's caps for one session: `maxSeconds` (the relay's
+  default is 2 h) and `maxKbps`; it can only lower them. The token itself only
+  admits the connection.
+- `mintForTransports` is for users and refuses `sub: "agent"` (`cannot mint a
+  user token: "agent" is the agent's id`). The agent's own token is made with
+  `mint({ sub: "agent", ... })`, which mints any `sub`: never pass a `sub` taken
+  from client input.
+- A token is single use (`jti`): mint a new one for every connection attempt, and
+  use `mintForTransports` for a client that races WebTransport and WebSocket.
+
+## Checking a token
+
+`verifyToken` applies the relay's rules in TypeScript (the same order, the same
+fixtures), for tests and tools. It does not check the room or replays: those
+are the relay's, at admission. It throws a `TokenError` whose `reason` is the
+label the relay counts:
+
+```ts
+import { createMinter, TokenError, verifyToken } from "@softistx/wavix-server";
+
+declare const minter: Awaited<ReturnType<typeof createMinter>>;
+declare const token: string;
+
+try {
+  const claims = await verifyToken(token, {
+    jwks: minter.jwks(),
+    audience: "https://relay.example",
+    now: Math.floor(Date.now() / 1000),
+  });
+  console.log(claims.sub, claims.room);
+} catch (error) {
+  if (error instanceof TokenError) console.warn(error.reason); // "expired", "bad-signature", ...
+}
+```
+
+`reason` is one of `malformed`, `bad-header`, `unknown-kid`, `bad-signature`,
+`wrong-audience`, `wrong-issuer`, `expired`, `not-yet-valid`,
+`lifetime-too-long`, `bad-claims` ([what each means](../../docs/troubleshooting.md)).
+
+## Exports
+
+| Export | What it is |
+| --- | --- |
+| `createMinter`, `Minter`, `MinterOptions`, `MintInput`, `PublicJwk`, `TransportTokens` | mint tokens and publish the public key |
+| `generateKeyFile` | write a new private key file (mode 0600, never overwrites) |
+| `verifyToken`, `VerifyOptions`, `DEFAULT_SKEW_SECONDS`, `TokenError`, `RefusalReason` | check a token as the relay does |
+| `Claims`, `Limits`, `MAX_LIFETIME_SECONDS`, `TOKEN_TYPE`, `rootPath` | the token's shape and the path a client dials |
+| `pathMatches`, `anyMatches`, `isValidPath`, `isValidPattern` | the `pubs` / `subs` pattern rules |
+| `BrainRequest`, `BrainEvent`, `BrainHandler`, `BrainInterruption`, `sseFrame`, `brainRequestProblem` | the brain port |
+| `createFakeBrain`, `FakeBrain`, `FakeBrainOptions` | a brain for tests and demos |
+
+## Next
+
+[Add a voice agent to your app](../../docs/guide/add-a-voice-agent.md) walks
+through minting, starting the agent, the brain endpoint and the React hook;
+[troubleshooting](../../docs/troubleshooting.md) lists every refusal reason.

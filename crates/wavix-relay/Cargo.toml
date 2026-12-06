@@ -1,0 +1,33 @@
+[package]
+name = "wavix-relay"
+version = "0.0.0"
+description = "The Wavix Media over QUIC relay"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+moq-auth.workspace = true
+moq-net.workspace = true
+moq-relay.workspace = true
+moq-tokio.workspace = true
+rustls.workspace = true
+serde.workspace = true
+tokio.workspace = true
+toml.workspace = true
+wavix-proto = { path = "../wavix-proto" }
+
+[dev-dependencies]
+aws-lc-rs.workspace = true
+rcgen = "0.14"
+tempfile = "3"
+url = "2"
+serde_json.workspace = true
+wavix-proto = { path = "../wavix-proto", features = ["test-support"] }
+
+[lints]
+workspace = true

@@ -72,7 +72,8 @@ See ADR 0001.
 ### 2.2 Framing of audio
 
 - Codec: **Opus**, 48 kHz mono, 20 ms frames, 16–24 kbit/s, **DTX on**
-  (silence costs about one frame every 400 ms), in-band FEC on.
+  (silence costs about one frame every 400 ms), in-band FEC on (both set on the encoder in
+  `crates/wavix-agent/src/publish.rs`, with an expected loss of 5 %).
 - One Opus frame is one MoQ **object**. A **group** is one talk spurt (the
   publisher starts a new group after a silence or after a barge-in), so a late
   subscriber or a subscriber that skipped ahead starts at a clean boundary.
@@ -106,10 +107,18 @@ Tracks of each participant (broadcast):
 | `events`  | JSON lines (schema in `wavix-proto`)                         | agent (person: `ping`) |
 
 `events` types for v0: `state` (`listening` / `thinking` / `speaking`),
+`speech` (`start` / `end` of the user's speech, with its length in ms and
+whether it ended a turn),
 `transcript` (`partial` / `final` user text), `reply` (text being spoken, by
 sentence), `interrupted` (`groupId`, `playedMs`), `latency` (per-stage
 milliseconds of the last turn), `error` (a code, never a provider's text),
-`ping` / `pong` (round-trip probes for the echo page and the metrics).
+`ping` / `pong` (round-trip probes for the echo page). The probes do not feed
+client metrics in v0: see section 11.
+
+The agent writes the events of one turn into one MoQ group (a new group starts
+at each `speech` start, or after 64 events), because a subscriber that falls
+behind skips to the newest group and would lose burst events (partials, reply
+sentences) written one group each.
 
 ## 4. Tokens
 
@@ -127,9 +136,20 @@ library can mint or read it. Header: `{ alg: "EdDSA", typ: "wavix+jwt", kid }`.
 | `exp`  | `iat + ≤ 60 s`; the relay refuses a longer lifetime                     |
 | `jti`  | random id (the relay keeps a short replay set for the token's lifetime) |
 | `room` | the room                                                                |
-| `pubs` | track paths the holder may publish (relative to the room), e.g. `["u-42/audio", "u-42/catalog", "u-42/events"]` |
-| `subs` | track paths the holder may subscribe to, e.g. `["agent/*"]` |
-| `lim`  | optional limits: max kbit/s per track, max session seconds              |
+| `pubs` | broadcast paths the holder may publish (relative to the room), e.g. `["u-42"]`; `*` is one segment, `**` any run |
+| `subs` | broadcast paths the holder may subscribe to, e.g. `["agent"]` |
+| `lim`  | optional limits: `maxKbps` (media rate the session may publish, enforced by the relay, lowered by the operator's ceiling), `maxSeconds` (session length, default 7200) |
+
+`pubs` and `subs` name **broadcasts**, not tracks, because the relay authorizes
+per broadcast: a broadcast carries `audio`, `catalog` and `events` tracks, so
+`u-42` covers all three. The client dials `wavix/<iss>/<room>` and the relay
+refuses any other path; the grant is rooted there. The token travels as the
+`jwt` query parameter or in the SETUP message. A `jti` is accepted once per
+relay: a client that races WebTransport and WebSocket with one token gets one
+session, and a WebTransport admitted late would burn the token the WebSocket
+needs. `wavix-server` therefore mints **one token per transport** (the same
+grant, two `jti`s: `mintForTransports`) and the client never dials two
+transports with one token.
 
 The token is checked **once, when the session is set up**; the session then
 lives on (expiry ends the right to connect, not a live call). A session that
@@ -160,7 +180,7 @@ See ADR 0003.
    shared bearer secret held in a file) with the agent token, the room, the
    brain URL key and the language.
 2. The browser connects to the relay with its token and publishes `u-<id>/audio`;
-   it subscribes to `agent/*`.
+   it subscribes to `agent`.
 3. The agent connects, subscribes to `u-<id>/audio`, publishes `agent/audio` and
    `agent/events`.
 4. Either side leaving ends the room; the agent stops after 30 s alone.
@@ -174,9 +194,9 @@ See ADR 0003.
   **races**: it starts WebTransport, then starts the WebSocket after a delay,
   and keeps whichever connects first. Wavix sets the delay to **1.5 s**
   (the library defaults are 500 ms in `@moq/net` and 200 ms in `moq-native`),
-  and remembers per relay when the WebSocket won, so the next race starts it at
-  once. Every fallback increments `wavix_client_fallback_total{reason}`
-  (reported by the client through the `events` track at session end).
+  and remembers per relay (origin and path, not the token) when the WebSocket
+  won, so the next race starts it at once. Every fallback increments `wavix_client_fallback_total{reason}`
+  (kept in the client for now; reporting it through the `events` track is on the roadmap, not in v0).
 - **Safari**: Safari ships WebTransport since **26.4 (March 2026)**, but the
   moq-dev client keeps Safari on the WebSocket path because WebKit bugs stall
   long sessions. Wavix follows the library: Safari users get the WebSocket path
@@ -185,6 +205,25 @@ See ADR 0003.
 - Path: WebTransport reaches the relay directly on UDP 443. The WebSocket goes
   through the host's existing HTTPS reverse proxy on TCP 443, routed by host
   name to the relay's TCP web listener on the internal network.
+
+### 6.1 Browser support
+
+The client needs WebCodecs audio (`AudioEncoder`, `AudioDecoder`, `AudioData`),
+`AudioContext` and `getUserMedia`. When one is missing `start()` fails at once
+with the code `unsupported-browser`, before the microphone prompt.
+
+| Browser | Capture | Status |
+| --- | --- | --- |
+| Chromium (Chrome, Edge) | `MediaStreamTrackProcessor` | verified by the e2e run |
+| Firefox 130+ | AudioWorklet fallback | expected from the vendor's documentation, not tested here |
+| Safari 26+ | AudioWorklet fallback | expected from the vendor's documentation, not tested here |
+
+`MediaStreamTrackProcessor` is Chromium-only. Elsewhere the microphone goes
+through an AudioWorklet (a `blob:` module, so a strict CSP needs `script-src
+blob:`) that hands 128-sample blocks to a resampler producing 20 ms frames at
+48 kHz for the same Opus encoder. The playout context runs at 48 kHz; the
+capture context keeps the device rate. Both are created and resumed inside the
+user's click.
 
 See ADR 0004.
 
@@ -256,11 +295,21 @@ Text deltas go through a splitter that emits the **first clause early**
 Each piece is synthesized while the previous one plays; audio is resampled to
 48 kHz and encoded into 20 ms Opus frames.
 
+As built: the agent publishes them on the `audio` track of its broadcast, one
+MoQ group per reply (a new reply ends the previous group), each object an
+8-byte header (sequence, 48 kHz timestamp) plus one Opus packet, sent about
+120 ms (`audio_lead`) ahead of real time so the client's jitter buffer fills
+without piling up seconds of audio. The first audio of a reply is reported in
+the `latency` event: `stt_final`, `brain_first_delta`, `first_clause`,
+`tts_first_audio`, `first_frame_sent`, `total` (ms from the end of speech). The
+client schedules frames with a pure jitter-buffer scheduler (`Playout`) and
+restarts the buffer after an underrun.
+
 ## 8. Barge-in
 
 - The browser keeps echo cancellation on (`getUserMedia` constraints), so the
   agent hears the user, not its own voice.
-- While the agent is `speaking`, user speech that lasts **250 ms** and yields a
+- While the agent is `speaking`, user speech that lasts **300 ms** (the detector's turn minimum) and yields a
   non-empty STT partial (a cough or a click does not count) is a barge-in.
 - The agent then, in this order: stops TTS and drops queued audio; ends the
   current audio group; publishes `interrupted { groupId, playedMs }`; aborts the
@@ -270,6 +319,18 @@ Each piece is synthesized while the previous one plays; audio is resampled to
   at once (it does not wait for the group's end to arrive).
 - Target: the agent's voice stops within **150 ms** of the user starting to
   speak (VAD 250 ms window minus overlap, plus one network leg; measured).
+
+As built (v0): the 300 ms count only voiced windows of the VAD, so a cough's
+silent tail never adds up. The qualifying event is whichever of the two comes
+last, the 300 ms or the first non-empty partial (or a final). The Parakeet
+adapter's first partial comes after about half a second of speech, so the
+voice stops that long after the user starts, and within one network leg of the
+qualifying partial: the 150 ms target is met from qualification, not from the
+first sound. `heardText` is cut at a word, in proportion to the time played
+within the interrupted sentence. Speech over a reply that is still
+`thinking` (nothing spoken yet) is a candidate too: a cough leaves the reply
+alone, qualified speech drops it and tells the next request with an empty
+`heardText`. The audio group's MoQ sequence is the reply's group id.
 
 ## 9. Latency budget (end of user speech → first agent audio heard)
 
@@ -310,12 +371,17 @@ named with the house telemetry conventions; TypeScript packages use
 `@softistx/telemetry`.
 
 - Relay: `wavix_relay_sessions{transport}`, `wavix_relay_auth_refused_total{reason}`,
+  `wavix_relay_limit_refused_total{reason}`, `wavix_relay_sessions_ended_total{reason}`,
   `wavix_relay_bytes_total{direction}`, `wavix_relay_objects_dropped_total`.
 - Agent: `wavix_agent_sessions`, `wavix_agent_stage_ms{stage}` (histogram per
   stage of section 9), `wavix_agent_first_audio_ms`, `wavix_agent_barge_in_total`,
-  `wavix_agent_brain_errors_total{code}`, `wavix_agent_rtf{model}`.
-- Client: `fallback_total{reason}`, `rtt_ms`, `jitter_ms`, reported through
-  `events` and counted by the agent.
+  `wavix_agent_brain_errors_total{code}`. The speech-to-text real-time factor
+  (`wavix_agent_rtf{model}`) is logged for now, not exported.
+- Agent, also: `wavix_agent_stt_dropped_total` (audio dropped when the
+  speech-to-text backlog passes 20 s) and `wavix_agent_stt_backlog_max_ms`.
+- Client: `fallback_total{reason}`, `rtt_ms`, `jitter_ms`. **Not implemented in
+  v0**: the client does not report them through `events` or ping/pong and the
+  agent does not count them; this is on the roadmap.
 
 ## 12. Threat model
 
@@ -342,8 +408,8 @@ named with the house telemetry conventions; TypeScript packages use
   **DNS-01** challenge in a small sidecar (or by the host's existing ACME
   client), never by the relay. The DNS provider's API token is scoped to
   **edit DNS records of that one zone only**, kept in a secret file (mode 0600),
-  never in the repository or in a compose file. **Owner action:** the owner
-  creates this token at the pilot app's deployment adoption slice.
+  never in the repository or in a compose file. The token is created when the
+  deployment is set up.
 - The WebSocket fallback rides the host's existing HTTPS edge (section 6).
 - Reference limits (`deploy/compose.yaml`): relay `cpus: "1"`, `memory: 512M`;
   agent `cpus: "2"`, `memory: 2G` (Parakeet int8, Kokoro and Silero loaded
@@ -357,23 +423,22 @@ named with the house telemetry conventions; TypeScript packages use
   before**, and lower in actual use (the old containers idle with their models
   loaded; the agent's work replaces theirs).
 
-## Assumed, not answered (2026-12-06)
+## Design choices
 
-Recommended options taken under the owner's rule; each can be reversed.
-
-1. **French TTS**: Piper is the default for French and Kokoro for English, both
-   behind `TextToSpeech` (section 7.1, ADR 0005).
-2. **Agent placement**: the agent runs on the same VPS at 2 CPU / 2G; the pilot
-   app's old STT (2 CPU / 2G) and TTS (1 CPU / 512M) containers are retired at
-   adoption; reserved limits net out to zero (section 13).
+1. **French speech synthesis**: Piper is the default for French and Kokoro for
+   English, both behind `TextToSpeech` (section 7.1, ADR 0005).
+2. **Agent placement**: the agent runs on the same VPS as the relay, at 2 CPU /
+   2G; the application's separate speech-to-text (2 CPU / 2G) and
+   text-to-speech (1 CPU / 512M) containers are retired when it adopts Wavix,
+   so the reserved limits net out to zero (section 13).
 3. **Relay certificate**: ACME DNS-01 with a DNS API token scoped to DNS edit on
-   the one zone, in a secret file, never in the repository or compose; the
-   owner creates it at the pilot app's deployment adoption slice (section 13).
-4. **Latency**: the brain's 250 ms stays the application's allowance, reported
-   separately; Wavix's own budget is ≤ 550 ms and is what Wavix's tests gate;
-   800 ms total is the pilot target (section 9).
-5. **Fallback delay**: stays at 1.5 s, the owner's choice during the design
-   review; rationale in section 6 and ADR 0004.
+   the one zone, kept in a secret file, never in the repository or a compose
+   file (section 13).
+4. **Latency**: the brain's 250 ms is the application's allowance, reported
+   separately. Wavix's own budget is 550 ms or less and is what its tests gate;
+   800 ms in total is the target for the pilot app (section 9).
+5. **Fallback delay**: the WebSocket starts 1.5 s after WebTransport; rationale
+   in section 6 and ADR 0004.
 
 ## Sources (checked 2026-12-06)
 

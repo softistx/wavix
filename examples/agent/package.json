@@ -1,0 +1,21 @@
+{
+  "name": "@softistx/wavix-agent-example",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Agent page: talk to the voice agent and watch its listening, speech-start and speech-end events live",
+  "scripts": {
+    "dev": "bun dev.ts",
+    "build": "bun build index.html --outdir dist --target browser"
+  },
+  "dependencies": {
+    "@softistx/wavix-client": "workspace:*",
+    "@softistx/wavix-react": "workspace:*",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0"
+  }
+}

@@ -78,7 +78,7 @@ Every PR runs, on its head commit:
   measured with the `examples/` page.
 
 CI (`.github/workflows/ci.yml`) runs the same steps on a pull request into
-`develop` only. Model downloads and browser runs never happen in CI.
+`develop` or `feat/**` only, never on a push. Model downloads and browser runs never happen in CI.
 
 ## House rules
 

@@ -1,0 +1,50 @@
+[package]
+name = "wavix-agent"
+version = "0.0.0"
+description = "The Wavix voice agent: joins a room and listens and speaks (VAD, end of turn, speech to text, text to speech, events)"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+default = ["silero", "parakeet", "piper", "kokoro"]
+# The Silero VAD adapter, over ONNX Runtime (downloaded at build time).
+silero = ["dep:ort"]
+# The Parakeet TDT 0.6B v3 speech-to-text adapter, over ONNX Runtime.
+parakeet = ["dep:ort"]
+# The Piper text-to-speech adapter (French voice), over ONNX Runtime. The
+# phonemes come from the `espeak-ng` program, run as a separate process.
+piper = ["dep:ort"]
+# The Kokoro 82M text-to-speech adapter (English voice), over ONNX Runtime.
+kokoro = ["dep:ort"]
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+bytes.workspace = true
+moq-net.workspace = true
+moq-tokio = { workspace = true, features = ["noq", "websocket", "aws-lc-rs"] }
+opus-pure = "0.2"
+ort = { version = "2.0.0-rc.15", optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+url.workspace = true
+wavix-proto = { path = "../wavix-proto" }
+
+[dev-dependencies]
+aws-lc-rs.workspace = true
+moq-relay.workspace = true
+rcgen = "0.14"
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
+tower = { version = "0.5", features = ["util"] }
+wavix-proto = { path = "../wavix-proto", features = ["test-support"] }
+wavix-relay = { path = "../wavix-relay" }
+
+[lints]
+workspace = true
