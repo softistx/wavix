@@ -50,9 +50,12 @@ async function fingerprint(relayUrl: string): Promise<string> {
   return (await response.text()).trim();
 }
 
-function tokenOf(name: string): { token: string } | Record<string, never> {
-  const token = params.get(name);
-  return token ? { token } : {};
+function tokenOf(
+  name: string,
+): { token: { webtransport: string; websocket: string } } | Record<string, never> {
+  const webtransport = params.get(name);
+  const websocket = params.get(`${name}ws`);
+  return webtransport && websocket ? { token: { webtransport, websocket } } : {};
 }
 
 async function start(): Promise<void> {
@@ -68,7 +71,12 @@ async function start(): Promise<void> {
     const a = await Session.connect({ url, certificateFingerprint, ...tokenOf("tokenA") });
     const b = await Session.connect({ url, certificateFingerprint, ...tokenOf("tokenB") });
     results.transport = a.transport;
-    show("transport", a.transport);
+    show(
+      "transport",
+      a.fallbackReason
+        ? `${a.transport} (${a.fallbackReason}, ${a.info.connectMs} ms)`
+        : a.transport,
+    );
 
     const localA = a.publish(at("u-a"));
     const localB = b.publish(at("u-b"));

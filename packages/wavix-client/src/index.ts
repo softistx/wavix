@@ -10,5 +10,12 @@ export {
 export { LocalBroadcast } from "./local";
 export { MicPublisher } from "./mic";
 export { type ReceivedFrame, RemoteAudio, type RemoteAudioOptions } from "./playback";
+export {
+  type FallbackReason,
+  type TransportInfo,
+  type TransportName,
+  type TransportTokens,
+  WEBSOCKET_DELAY_MS,
+} from "./race";
 export { RemoteBroadcast } from "./remote";
 export { type ConnectOptions, Session } from "./session";

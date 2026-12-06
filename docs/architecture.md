@@ -137,7 +137,10 @@ per broadcast: a broadcast carries `audio`, `catalog` and `events` tracks, so
 refuses any other path; the grant is rooted there. The token travels as the
 `jwt` query parameter or in the SETUP message. A `jti` is accepted once per
 relay: a client that races WebTransport and WebSocket with one token gets one
-session.
+session, and a WebTransport admitted late would burn the token the WebSocket
+needs. `wavix-server` therefore mints **one token per transport** (the same
+grant, two `jti`s: `mintForTransports`) and the client never dials two
+transports with one token.
 
 The token is checked **once, when the session is set up**; the session then
 lives on (expiry ends the right to connect, not a live call). A session that
@@ -182,8 +185,8 @@ See ADR 0003.
   **races**: it starts WebTransport, then starts the WebSocket after a delay,
   and keeps whichever connects first. Wavix sets the delay to **1.5 s**
   (the library defaults are 500 ms in `@moq/net` and 200 ms in `moq-native`),
-  and remembers per relay when the WebSocket won, so the next race starts it at
-  once. Every fallback increments `wavix_client_fallback_total{reason}`
+  and remembers per relay (origin and path, not the token) when the WebSocket
+  won, so the next race starts it at once. Every fallback increments `wavix_client_fallback_total{reason}`
   (reported by the client through the `events` track at session end).
 - **Safari**: Safari ships WebTransport since **26.4 (March 2026)**, but the
   moq-dev client keeps Safari on the WebSocket path because WebKit bugs stall

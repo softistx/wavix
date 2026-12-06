@@ -21,6 +21,17 @@ const token = await minter.mint({
   subs: ["agent/*"], // broadcasts it may subscribe to
 });
 // The client dials https://relay.example/wavix/my-app/conversation-7?jwt=<token>
+
+// A browser races WebTransport against a WebSocket: give it one token per
+// transport (same grant, two jtis), so a late WebTransport admission cannot
+// burn the token the WebSocket needs.
+const tokens = await minter.mintForTransports({
+  sub: "u-42",
+  room: "conversation-7",
+  pubs: ["u-42"],
+  subs: ["agent/*"],
+});
+// -> { webtransport: "...", websocket: "..." }; hand both to Session.connect({ token: tokens })
 ```
 
 ## Key file
@@ -42,5 +53,6 @@ key, switching `kid`, and removing the old key after 60 seconds.
   segment and a last `**` any run: `agent/*`, `u-42`.
 - `lim.maxSeconds` bounds the session (default 2 h); the token itself only
   admits the connection.
-- A token is single use (`jti`): mint a new one for every connection attempt.
+- A token is single use (`jti`): mint a new one for every connection attempt, and
+  use `mintForTransports` for a client that races WebTransport and WebSocket.
 - `verifyToken` applies the relay's rules in TypeScript, for tests and tools.

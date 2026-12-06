@@ -28,10 +28,11 @@ async fn main() -> anyhow::Result<()> {
             jwks,
             audience,
             tls,
+            web_bind,
             ops_bind,
         } => {
             let token_auth = Arc::new(auth::TokenAuth::load(jwks, audience)?);
-            let mut config = config::production_config(bind, &tls);
+            let mut config = config::production_config(bind, web_bind, &tls);
             if let Some(ops) = ops_bind {
                 config.internal.listen = Some(ops);
             }
@@ -53,8 +54,9 @@ async fn main() -> anyhow::Result<()> {
                 relay = relay.with_internal(routes);
             }
             eprintln!(
-                "wavix-relay (wire {}): tokens required, WebTransport on udp://{bind}",
-                wavix_proto::WIRE_VERSION
+                "wavix-relay (wire {}): tokens required, WebTransport on udp://{bind}, MoQ over WebSocket on tcp://{}",
+                wavix_proto::WIRE_VERSION,
+                web_bind.unwrap_or(bind)
             );
             relay.run().await
         }
