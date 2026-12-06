@@ -21,6 +21,7 @@ pub mod metrics;
 ))]
 mod onnx;
 pub mod publish;
+mod reply;
 pub mod request;
 pub mod session;
 pub mod split;

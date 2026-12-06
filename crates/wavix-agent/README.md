@@ -16,13 +16,19 @@ head -c 32 /dev/urandom | base64 > secret     # the control bearer secret (keep 
 wavix-agent --secret-file secret --allow-relay relay.example.com:443 --models-dir models
 ```
 
-Flags (each also read from `WAVIX_AGENT_*`): `--listen` (default
-`127.0.0.1:7451`), `--max-sessions` (default 4), `--allow-relay` (repeatable;
-the relay of a request must be listed), `--models-dir`, `--insecure-tls` and
-`--anonymous` (local `wavix-relay --dev` only), `--espeak-ng` (the
-phonemizer, default `espeak-ng` on the PATH). Without `--models-dir` the agent
-falls back to a loudness gate and answers in text only (no `audio` track
-content).
+Flags and the environment variables that stand for them (a flag wins):
+
+| Flag | Environment variable | Meaning |
+|---|---|---|
+| `--secret-file` | `WAVIX_AGENT_SECRET_FILE` | the control bearer secret (required) |
+| `--listen` | `WAVIX_AGENT_LISTEN` | control and `/metrics` address (default `127.0.0.1:7451`) |
+| `--max-sessions` | `WAVIX_AGENT_MAX_SESSIONS` | concurrent sessions (default 4) |
+| `--allow-relay` (repeatable) | `WAVIX_AGENT_ALLOW_RELAY` (comma separated) | the relays a request may name (at least one) |
+| `--brain <name>=<url>` (repeatable) | `WAVIX_AGENT_BRAINS` (comma separated) | the application's brain endpoints |
+| `--brain-secret <name>=<file>` (repeatable) | `WAVIX_AGENT_BRAIN_SECRETS` (comma separated) | the bearer secret file of a brain |
+| `--models-dir` | `WAVIX_AGENT_MODELS_DIR` | the fetched models; without it the agent falls back to a loudness gate and answers in text only (no `audio` track content) |
+| `--espeak-ng` | `WAVIX_AGENT_ESPEAK_NG` | the phonemizer program (default `espeak-ng` on the PATH) |
+| `--insecure-tls`, `--anonymous` | none | local `wavix-relay --dev` only |
 
 ## Voices and phonemization
 

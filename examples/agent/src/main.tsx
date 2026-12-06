@@ -27,6 +27,10 @@ const results = {
   audio: undefined as PlayoutStats | undefined,
   /** `performance.now()` (ms) when the first frame of each spoken reply is due to sound. */
   replyStarts: [] as number[],
+  /** Every frame scheduled for playout: its reply's audio group and when it was scheduled. */
+  frames: [] as { groupId: number; at: number }[],
+  /** What the audio output held 60 ms after each `interrupted` event. */
+  cuts: [] as { groupId: number; at: number; scheduledAfter: number }[],
   /** The transport that won the race (`webtransport` or `websocket`). */
   transport: undefined as string | undefined,
 };
@@ -35,6 +39,7 @@ const results = {
 let lastFrameAt = Number.NEGATIVE_INFINITY;
 const client = createBrowserClient({
   onFrame: (frame) => {
+    results.frames.push({ groupId: frame.groupId, at: performance.now() });
     // A gap of 400 ms or more in the frames' arrival is a new reply.
     if (frame.receivedAt - lastFrameAt > 400) {
       results.replyStarts.push(frame.receivedAt + frame.playoutDelayMs);
@@ -114,12 +119,21 @@ function statusText(state: string, error: string | undefined): string {
 
 function Agent() {
   const started = useRef<Started | undefined>(undefined);
+  const readStats = useRef<() => PlayoutStats | undefined>(() => undefined);
   const [log, setLog] = useState<string[]>([]);
   const session = useVoiceSession({
     getSession: () => getSession(started),
     reconnect: false,
     onEvent: (event) => {
-      results.events.push({ ...event, at: performance.now() });
+      const at = performance.now();
+      results.events.push({ ...event, at });
+      if (event.type === "interrupted") {
+        const groupId = event.groupId;
+        setTimeout(() => {
+          const scheduledAfter = readStats.current()?.scheduled ?? -1;
+          results.cuts.push({ groupId, at, scheduledAfter });
+        }, 60);
+      }
       if (event.type === "speech" && event.phase === "end" && event.turn) results.turns += 1;
       setLog((lines) => [...lines, describe(event)]);
     },
@@ -128,6 +142,7 @@ function Agent() {
   const active = !["idle", "ended", "error"].includes(session.state);
   results.status = statusText(session.state, session.error?.message);
   results.transport = session.transport?.transport;
+  readStats.current = () => session.levels.playoutStats();
   results.audio = session.levels.playoutStats();
   const heard = results.audio
     ? `${results.audio.played} frames, peak ${results.audio.peakLevel.toFixed(2)}`

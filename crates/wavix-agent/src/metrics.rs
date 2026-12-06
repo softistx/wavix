@@ -97,6 +97,7 @@ pub struct Metrics {
     stages: Vec<Histogram>,
     first_audio: Histogram,
     barge_in: AtomicU64,
+    late_final: AtomicU64,
     brain_errors: Vec<AtomicU64>,
 }
 
@@ -106,6 +107,7 @@ impl Default for Metrics {
             stages: STAGES.iter().map(|_| Histogram::default()).collect(),
             first_audio: Histogram::default(),
             barge_in: AtomicU64::new(0),
+            late_final: AtomicU64::new(0),
             brain_errors: BRAIN_CODES.iter().map(|_| AtomicU64::new(0)).collect(),
         }
     }
@@ -126,6 +128,16 @@ impl Metrics {
 
     pub fn barge_in(&self) {
         self.barge_in.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A barge-in came from the final of an earlier turn (the partial never
+    /// qualified it in time). Not exported: a check that the path was taken.
+    pub fn late_final(&self) {
+        self.late_final.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn late_finals(&self) -> u64 {
+        self.late_final.load(Ordering::Relaxed)
     }
 
     pub fn barge_ins(&self) -> u64 {
