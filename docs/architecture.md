@@ -408,8 +408,8 @@ named with the house telemetry conventions; TypeScript packages use
   **DNS-01** challenge in a small sidecar (or by the host's existing ACME
   client), never by the relay. The DNS provider's API token is scoped to
   **edit DNS records of that one zone only**, kept in a secret file (mode 0600),
-  never in the repository or in a compose file. **Owner action:** the owner
-  creates this token at the pilot app's deployment adoption slice.
+  never in the repository or in a compose file. The token is created when the
+  deployment is set up.
 - The WebSocket fallback rides the host's existing HTTPS edge (section 6).
 - Reference limits (`deploy/compose.yaml`): relay `cpus: "1"`, `memory: 512M`;
   agent `cpus: "2"`, `memory: 2G` (Parakeet int8, Kokoro and Silero loaded
@@ -423,23 +423,22 @@ named with the house telemetry conventions; TypeScript packages use
   before**, and lower in actual use (the old containers idle with their models
   loaded; the agent's work replaces theirs).
 
-## Assumed, not answered (2026-12-06)
+## Design choices
 
-Recommended options taken under the owner's rule; each can be reversed.
-
-1. **French TTS**: Piper is the default for French and Kokoro for English, both
-   behind `TextToSpeech` (section 7.1, ADR 0005).
-2. **Agent placement**: the agent runs on the same VPS at 2 CPU / 2G; the pilot
-   app's old STT (2 CPU / 2G) and TTS (1 CPU / 512M) containers are retired at
-   adoption; reserved limits net out to zero (section 13).
+1. **French speech synthesis**: Piper is the default for French and Kokoro for
+   English, both behind `TextToSpeech` (section 7.1, ADR 0005).
+2. **Agent placement**: the agent runs on the same VPS as the relay, at 2 CPU /
+   2G; the application's separate speech-to-text (2 CPU / 2G) and
+   text-to-speech (1 CPU / 512M) containers are retired when it adopts Wavix,
+   so the reserved limits net out to zero (section 13).
 3. **Relay certificate**: ACME DNS-01 with a DNS API token scoped to DNS edit on
-   the one zone, in a secret file, never in the repository or compose; the
-   owner creates it at the pilot app's deployment adoption slice (section 13).
-4. **Latency**: the brain's 250 ms stays the application's allowance, reported
-   separately; Wavix's own budget is ≤ 550 ms and is what Wavix's tests gate;
-   800 ms total is the pilot target (section 9).
-5. **Fallback delay**: stays at 1.5 s, the owner's choice during the design
-   review; rationale in section 6 and ADR 0004.
+   the one zone, kept in a secret file, never in the repository or a compose
+   file (section 13).
+4. **Latency**: the brain's 250 ms is the application's allowance, reported
+   separately. Wavix's own budget is 550 ms or less and is what its tests gate;
+   800 ms in total is the target for the pilot app (section 9).
+5. **Fallback delay**: the WebSocket starts 1.5 s after WebTransport; rationale
+   in section 6 and ADR 0004.
 
 ## Sources (checked 2026-12-06)
 

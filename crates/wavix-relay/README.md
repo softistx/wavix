@@ -124,6 +124,8 @@ running relay's `/health` and exits 0 or 1; the image's `HEALTHCHECK` runs it
 docker build -f crates/wavix-relay/Dockerfile -t wavix-relay .
 ```
 
+There is no published image yet: build it from the Dockerfile.
+
 The image is multi-stage, pinned by digest, runs as a non-root user and
 configures itself from `WAVIX_RELAY_*`. `deploy/compose.yaml` runs it with
 resource limits, a read-only root, UDP 443 published, the WebSocket port on the
@@ -156,3 +158,9 @@ app other than its key's, expired (5 s of clock skew allowed), not yet valid,
 valid for more than 60 s, shaped wrongly, presented for a path other than
 `wavix/<iss>/<room>`, or a replay of a `jti` already admitted. The session is
 then scoped to the token's `pubs` and `subs` under that path.
+
+## Troubleshooting
+
+Every refusal reason of `wavix_relay_auth_refused_total`, the limits above and
+the start-up errors are explained in
+[troubleshooting](../../docs/troubleshooting.md).

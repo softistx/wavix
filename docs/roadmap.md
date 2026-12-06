@@ -5,27 +5,7 @@ through their integration branch (`feat/v0`, `feat/v1`, …).
 
 ## Now
 
-### v0: talk with a voice agent
-
-An application lets a signed-in user hold a live spoken conversation with an
-AI persona, in the browser:
-
-- a relay you run yourself on one small VPS (UDP 443, its own TLS), with an
-  automatic WebSocket fallback where UDP or WebTransport is missing;
-- short-lived Ed25519 tokens minted by your API with `@softistx/wavix-server`,
-  checked by the relay without calling you;
-- a voice agent that hears the user (VAD, streaming speech to text), asks your
-  API what to say through a simple HTTP + SSE "brain" endpoint, and answers in
-  speech, sentence by sentence;
-- interruptions: the user can talk over the agent and it stops at once. A
-  cough, or speech with no words, while the agent is still thinking or
-  speaking does not cut the reply; only speech that lasts 300 ms and yields
-  words does, and the browser then silences exactly the cut reply's audio;
-- first audio within about 800 ms of the user's last word (your model's first
-  token aside), with per-stage latency figures;
-- `@softistx/wavix-client` and `@softistx/wavix-react` for the browser (hooks for
-  the session state, the transcript, mute and the audio levels, ready for your
-  own UI components); swappable speech models (French and English by default).
+Nothing in progress.
 
 ## Next
 
@@ -56,4 +36,22 @@ participants; the agent joins only as an explicit participant.
 
 ## Shipped
 
-Nothing yet.
+- **0.1.0: voice agent over MoQ** — an application lets a signed-in user hold a
+  live spoken conversation with an AI persona, in the browser:
+  - a relay you run yourself on one small VPS (UDP 443, its own TLS), with an
+    automatic WebSocket fallback where UDP or WebTransport is missing;
+  - short-lived Ed25519 tokens minted by your API with `@softistx/wavix-server`,
+    checked by the relay without calling you;
+  - a voice agent that hears the user (VAD, streaming speech to text), asks your
+    API what to say through a simple HTTP + SSE "brain" endpoint, and answers in
+    speech, sentence by sentence;
+  - interruptions: the user can talk over the agent and it stops at once. A
+    cough, or speech with no words, does not cut the reply; only speech that
+    lasts 300 ms and yields words does, and the browser silences exactly the
+    cut reply's audio;
+  - first audio within about 800 ms of the user's last word (your model's first
+    token aside), with per-stage latency figures;
+  - `@softistx/wavix-client` and `@softistx/wavix-react` for the browser (hooks
+    for the session state, the transcript, mute and the audio levels, ready for
+    your own UI components); swappable speech models (French and English by
+    default).

@@ -3,7 +3,7 @@
  * a browser. `@moq/net` runs the race; Wavix decides its inputs.
  */
 
-/** The owner's choice: WebSocket starts 1.5 s after WebTransport (the library's default is 500 ms). */
+/** WebSocket starts 1.5 s after WebTransport (the library's default is 500 ms). */
 export const WEBSOCKET_DELAY_MS = 1500;
 
 export type TransportName = "webtransport" | "websocket";

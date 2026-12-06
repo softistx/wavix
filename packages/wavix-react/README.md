@@ -5,20 +5,31 @@ machine and the audio plumbing and expose exactly what a UI needs: the state,
 the transcript and the reply text, mute, end, and the microphone and agent
 levels. They render nothing: bring your own components.
 
+## Install
+
 ```sh
-bun add @softistx/wavix-react   # peers: react ^19; it depends on @softistx/wavix-client
+bun add @softistx/wavix-react zod react
 ```
+
+Required peers: `react` (`^19.0.0`) and `zod` (`^4.5.0`, used by the transport of
+`@softistx/wavix-client`, which installs with this package). Your API mints the
+tokens with [`@softistx/wavix-server`](../wavix-server/README.md).
 
 ## A session in one component
 
 ```tsx
-import { useAudioLevel, useVoiceSession, VoiceSessionProvider } from "@softistx/wavix-react";
+import {
+  useAudioLevel,
+  useVoiceSession,
+  type VoiceCredentials,
+  VoiceSessionProvider,
+} from "@softistx/wavix-react";
 
 // Your API starts the agent and mints the tokens (see docs/guide/add-a-voice-agent.md).
-async function getSession() {
+async function getSession(): Promise<VoiceCredentials> {
   const response = await fetch("/api/voice/start", { method: "POST" });
   if (!response.ok) throw new Error(`start refused: ${response.status}`);
-  return response.json(); // { url, token, user, root? }
+  return (await response.json()) as VoiceCredentials; // { url, token, user, root? }
 }
 
 function Call() {
@@ -82,9 +93,14 @@ a second agent. A `VoiceSessionProvider` serves one `useVoiceSession`; a second
 registration throws, so give each session its own provider.
 
 When the agent's broadcast ends (it left or crashed) the session ends with
-`state: "ended"` and `endReason: "agent-left"`; `onAgentLeft` is not retried.
-An `onEvent` that throws is logged and never stops the session. The microphone is acquired first and
-`getSession` runs after it, so a permission prompt never eats the token's life.
+`state: "ended"` and `endReason: "agent-left"`, and is not retried. (`onAgentLeft`
+is a handler of the `VoiceClient` seam below, not an option of the hook: read
+`endReason`.) A clean close within 150 ms of the agent's broadcast ending still
+counts as `agent-left`; a drop a few milliseconds later reconnects instead.
+
+An `onEvent` that throws is logged and never stops the session. The microphone
+is acquired first and `getSession` runs after it, so a permission prompt never
+eats the token's life.
 
 The returned object:
 
@@ -99,14 +115,27 @@ The returned object:
 | `reconnects` | how many times the connection was re-established |
 | `latency` | the agent's latest per-stage latency, in ms |
 | `error` | `{ code, message }` when `state` is `error` |
+| `endReason` | `"agent-left"` when `state` is `ended` and the user did not end it |
 | `agentError` | the code of the agent's latest turn failure (the session goes on) |
 | `start()`, `end()` | start and end the session; `start()` works again after `ended` or `error` |
 | `setMuted(bool)`, `toggleMute()` | mute through the track, so no audio is sent |
 | `levels` | the level reader, for `useAudioLevel` outside a provider |
 
 Error codes: `get-session-failed`, `mic-denied`, `mic-unavailable`,
-`connect-failed`, `agent-timeout`, `connection-lost`. See the
-[troubleshooting guide](../../docs/troubleshooting.md).
+`unsupported-browser`, `connect-failed`, `agent-timeout`, `connection-lost`. See
+the [troubleshooting guide](../../docs/troubleshooting.md). `mic-denied`,
+`mic-unavailable` and `unsupported-browser` are never retried.
+
+## Browser support
+
+The session needs WebCodecs audio (`AudioEncoder`, `AudioDecoder`, `AudioData`),
+`AudioContext` and `getUserMedia`. When one is missing `start()` fails at once,
+before the microphone prompt, with `error.code === "unsupported-browser"`.
+Chromium (Chrome, Edge) is the only browser verified end to end; Firefox and
+Safari capture through an AudioWorklet loaded from a `blob:` module, so a strict
+Content-Security-Policy needs `script-src blob:`. Details in
+[the client README](../wavix-client/README.md#browser-support) and
+[the architecture](../../docs/architecture.md#61-browser-support).
 
 Unmounting the component ends the session and releases the microphone. The
 hook is safe under React's StrictMode double effects.
@@ -139,13 +168,34 @@ session.
 `useVoiceSession` talks to a `VoiceClient`, which has one method,
 `connect(getCredentials, handlers)`. `createBrowserClient()` is the real one;
 hand a fake to the provider (or to the hook as `client`) to test a screen
-without a microphone or a relay:
+without a microphone or a relay. A fake that wants the hook to show a given
+error code throws a `VoiceSessionError`:
 
 ```tsx
-<VoiceSessionProvider client={fakeClient /* a VoiceClient you wrote for the test */}>
-  <Call />
-</VoiceSessionProvider>
+import type { ReactElement } from "react";
+import {
+  type VoiceClient,
+  VoiceSessionError,
+  VoiceSessionProvider,
+} from "@softistx/wavix-react";
+
+declare const Call: () => ReactElement; // the component under test
+
+const deniedMicrophone: VoiceClient = {
+  async connect() {
+    throw new VoiceSessionError("mic-denied", "the user refused the microphone");
+  },
+};
+
+export const Screen = () => (
+  <VoiceSessionProvider client={deniedMicrophone}>
+    <Call />
+  </VoiceSessionProvider>
+);
 ```
+
+`VoiceHandlers.onAgentLeft` is how a client tells the controller the agent's
+broadcast went away while the link is up.
 
 `createBrowserClient({ audio, agentTimeoutMs, onFrame })` accepts the
 `getUserMedia` constraints, how long to wait for the agent (default 15 s) and a
@@ -155,6 +205,3 @@ framework-free state machine under the hook, for other UI libraries.
 See also [`@softistx/wavix-client`](../wavix-client/README.md) (the browser
 session the hooks drive) and [`@softistx/wavix-server`](../wavix-server/README.md)
 (minting tokens on your API).
-
-`@softistx/wavix-client` has `zod` as a peer dependency (its transport imports
-`zod/mini`); install it beside it.
