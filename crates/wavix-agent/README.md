@@ -26,6 +26,7 @@ Flags and the environment variables that stand for them (a flag wins):
 | `--allow-relay` (repeatable) | `WAVIX_AGENT_ALLOW_RELAY` (comma separated) | the relays a request may name (at least one) |
 | `--brain <name>=<url>` (repeatable) | `WAVIX_AGENT_BRAINS` (comma separated) | the application's brain endpoints |
 | `--brain-secret <name>=<file>` (repeatable) | `WAVIX_AGENT_BRAIN_SECRETS` (comma separated) | the bearer secret file of a brain |
+| `--brain-plaintext-host <host>` (repeatable) | `WAVIX_AGENT_BRAIN_PLAINTEXT_HOSTS` (comma separated) | host names allowed to receive a brain bearer over plain `http`, besides loopback. Use it when the agent and the app's API share a private container network (`main=http://<api-service>:<port>/...`). Domain names only: an IP literal is ignored |
 | `--models-dir` | `WAVIX_AGENT_MODELS_DIR` | the fetched models; without it the agent falls back to a loudness gate and answers in text only (no `audio` track content) |
 | `--espeak-ng` | `WAVIX_AGENT_ESPEAK_NG` | the phonemizer program (default `espeak-ng` on the PATH) |
 | `--relay-connect-timeout` | `WAVIX_AGENT_RELAY_CONNECT_TIMEOUT` | seconds the agent waits to join the relay before answering `502 relay-unreachable` (default 3, 1 to 30) |

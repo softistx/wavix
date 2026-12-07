@@ -72,6 +72,7 @@ services:
       WAVIX_AGENT_ALLOW_RELAY: ${WAVIX_AGENT_ALLOW_RELAY:?set the relay host(s) the agent may join}
       WAVIX_AGENT_BRAINS: ${WAVIX_AGENT_BRAINS:?set name=url of the app's brain endpoint}
       WAVIX_AGENT_BRAIN_SECRETS: ${WAVIX_AGENT_BRAIN_SECRETS:-}
+      WAVIX_AGENT_BRAIN_PLAINTEXT_HOSTS: ${WAVIX_AGENT_BRAIN_PLAINTEXT_HOSTS:-}
     ports:
       - "127.0.0.1:7451:7451/tcp"
     volumes:

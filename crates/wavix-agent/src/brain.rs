@@ -151,7 +151,18 @@ impl HttpBrain {
     /// `bearer` is the secret itself (see [`read_bearer`]). The bearer is only
     /// sent over `https`, or to a loopback address.
     pub fn new(url: Url, bearer: Option<String>, limits: Limits) -> anyhow::Result<Self> {
-        check_url(&url, bearer.is_some())?;
+        Self::with_plaintext_hosts(url, bearer, limits, &[])
+    }
+
+    /// Like [`HttpBrain::new`], and the bearer may also go over plain `http`
+    /// to a host named in `plaintext_hosts` (a private network name).
+    pub fn with_plaintext_hosts(
+        url: Url,
+        bearer: Option<String>,
+        limits: Limits,
+        plaintext_hosts: &[String],
+    ) -> anyhow::Result<Self> {
+        check_url(&url, bearer.is_some(), plaintext_hosts)?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(limits.connect)
@@ -166,8 +177,19 @@ impl HttpBrain {
     }
 }
 
-/// An `http` brain must be on this machine; a bearer never goes in clear.
-fn check_url(url: &Url, has_bearer: bool) -> anyhow::Result<()> {
+/// True when `url` is plain `http` to a domain name listed in `hosts`
+/// (case-insensitive). An IP literal never matches, whatever the list says.
+pub fn is_listed_plaintext_host(url: &Url, hosts: &[String]) -> bool {
+    url.scheme() == "http"
+        && match url.host() {
+            Some(url::Host::Domain(d)) => hosts.iter().any(|h| h.eq_ignore_ascii_case(d)),
+            _ => false,
+        }
+}
+
+/// An `http` brain carries no bearer unless it is on this machine or its
+/// host is listed in `plaintext_hosts`; a bearer never goes in clear otherwise.
+fn check_url(url: &Url, has_bearer: bool, plaintext_hosts: &[String]) -> anyhow::Result<()> {
     anyhow::ensure!(
         url.username().is_empty() && url.password().is_none(),
         "a brain URL carries no credentials"
@@ -182,8 +204,9 @@ fn check_url(url: &Url, has_bearer: bool) -> anyhow::Result<()> {
                 None => false,
             };
             anyhow::ensure!(
-                local || !has_bearer,
-                "a brain with a bearer must be https (or on loopback)"
+                local || !has_bearer || is_listed_plaintext_host(url, plaintext_hosts),
+                "a brain with a bearer must be https, on loopback, or listed in \
+                 --brain-plaintext-host / WAVIX_AGENT_BRAIN_PLAINTEXT_HOSTS"
             );
             Ok(())
         }
@@ -419,16 +442,19 @@ pub struct BrainConfig {
 }
 
 /// Builds the directory of HTTP brains from the configuration, reading the
-/// secret files now so a missing one stops the agent at start.
+/// secret files now so a missing one stops the agent at start. A bearer may
+/// travel over plain `http` to a host in `plaintext_hosts`.
 pub fn directory(
     configs: &[BrainConfig],
     limits: Limits,
+    plaintext_hosts: &[String],
 ) -> anyhow::Result<HashMap<String, Arc<dyn Brain>>> {
     let mut brains: HashMap<String, Arc<dyn Brain>> = HashMap::new();
     for config in configs {
         let bearer = config.secret_file.as_deref().map(read_bearer).transpose()?;
-        let brain = HttpBrain::new(config.url.clone(), bearer, limits)
-            .map_err(|e| anyhow::anyhow!("brain {}: {e}", config.name))?;
+        let brain =
+            HttpBrain::with_plaintext_hosts(config.url.clone(), bearer, limits, plaintext_hosts)
+                .map_err(|e| anyhow::anyhow!("brain {}: {e}", config.name))?;
         anyhow::ensure!(
             brains
                 .insert(config.name.clone(), Arc::new(brain))
@@ -500,12 +526,46 @@ mod tests {
     #[test]
     fn urls_and_bearers_are_checked() {
         let u = |s: &str| Url::parse(s).unwrap();
-        assert!(check_url(&u("https://brain.example/turn"), true).is_ok());
-        assert!(check_url(&u("http://127.0.0.1:9/turn"), true).is_ok());
-        assert!(check_url(&u("http://brain.example/turn"), true).is_err());
-        assert!(check_url(&u("http://brain.example/turn"), false).is_ok());
-        assert!(check_url(&u("https://user:pw@brain.example/"), false).is_err());
-        assert!(check_url(&u("ftp://brain.example/"), false).is_err());
+        assert!(check_url(&u("https://brain.example/turn"), true, &[]).is_ok());
+        assert!(check_url(&u("http://127.0.0.1:9/turn"), true, &[]).is_ok());
+        assert!(check_url(&u("http://brain.example/turn"), true, &[]).is_err());
+        assert!(check_url(&u("http://brain.example/turn"), false, &[]).is_ok());
+        assert!(check_url(&u("https://user:pw@brain.example/"), false, &[]).is_err());
+        assert!(check_url(&u("ftp://brain.example/"), false, &[]).is_err());
+    }
+
+    #[test]
+    fn a_listed_host_takes_a_bearer_over_http() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        let hosts = vec!["api".to_string(), "Other.Internal".to_string()];
+        assert!(check_url(&u("http://api:3000/turn"), true, &hosts).is_ok());
+        // Case-insensitive, on both sides.
+        assert!(check_url(&u("http://API:3000/turn"), true, &hosts).is_ok());
+        assert!(check_url(&u("http://other.internal/turn"), true, &hosts).is_ok());
+        // An unlisted host still errors, and the message names the fix.
+        let err = check_url(&u("http://web:3000/turn"), true, &hosts).unwrap_err();
+        assert!(err.to_string().contains("--brain-plaintext-host"));
+        // Not a suffix or prefix match.
+        assert!(check_url(&u("http://api.evil.test/turn"), true, &hosts).is_err());
+        assert!(check_url(&u("http://myapi/turn"), true, &hosts).is_err());
+        // Credentials in the URL stay refused.
+        assert!(check_url(&u("http://user:pw@api/turn"), true, &hosts).is_err());
+    }
+
+    #[test]
+    fn an_ip_literal_in_the_list_is_ignored() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        let hosts = vec![
+            "10.0.0.5".to_string(),
+            "[2001:db8::1]".to_string(),
+            "2001:db8::1".to_string(),
+        ];
+        assert!(check_url(&u("http://10.0.0.5/turn"), true, &hosts).is_err());
+        assert!(check_url(&u("http://[2001:db8::1]/turn"), true, &hosts).is_err());
+        assert!(!is_listed_plaintext_host(
+            &u("http://10.0.0.5/turn"),
+            &hosts
+        ));
     }
 
     #[test]

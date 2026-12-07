@@ -30,13 +30,16 @@ pub struct Config {
     pub relay_connect_timeout: std::time::Duration,
     /// The brains a session may name, with the file of each one's bearer.
     pub brains: Vec<BrainConfig>,
+    /// Host names (never IP literals) that may take a brain bearer over plain
+    /// `http`: the agent and the app's API on one private container network.
+    pub brain_plaintext_hosts: Vec<String>,
 }
 
 const USAGE: &str = "usage: wavix-agent --secret-file <path> --allow-relay <host[:port]>... \
---brain <name>=<url>... [--brain-secret <name>=<file>...] [--listen <addr>] \
+--brain <name>=<url>... [--brain-secret <name>=<file>...] [--brain-plaintext-host <host>...] [--listen <addr>] \
 [--max-sessions <n>] [--models-dir <dir>] [--espeak-ng <program>] [--relay-connect-timeout <seconds>] [--insecure-tls] [--anonymous]\n\
 environment: WAVIX_AGENT_SECRET_FILE, WAVIX_AGENT_LISTEN, WAVIX_AGENT_MAX_SESSIONS, \
-WAVIX_AGENT_ALLOW_RELAY, WAVIX_AGENT_BRAINS, WAVIX_AGENT_BRAIN_SECRETS (comma separated), \
+WAVIX_AGENT_ALLOW_RELAY, WAVIX_AGENT_BRAINS, WAVIX_AGENT_BRAIN_SECRETS, WAVIX_AGENT_BRAIN_PLAINTEXT_HOSTS (comma separated), \
 WAVIX_AGENT_MODELS_DIR, WAVIX_AGENT_ESPEAK_NG, WAVIX_AGENT_RELAY_CONNECT_TIMEOUT";
 
 /// Parses `args` (without the program name); flags win over `env`.
@@ -70,6 +73,7 @@ pub fn parse(
     };
     let mut brains = list("WAVIX_AGENT_BRAINS");
     let mut brain_secrets = list("WAVIX_AGENT_BRAIN_SECRETS");
+    let mut plaintext_hosts = list("WAVIX_AGENT_BRAIN_PLAINTEXT_HOSTS");
     let mut insecure_tls = false;
     let mut anonymous = false;
     let mut args = args;
@@ -88,6 +92,9 @@ pub fn parse(
             "--allow-relay" => allow.push(value("--allow-relay")?),
             "--brain" => brains.push(value("--brain")?),
             "--brain-secret" => brain_secrets.push(value("--brain-secret")?),
+            "--brain-plaintext-host" => {
+                plaintext_hosts.push(value("--brain-plaintext-host")?.trim().to_string())
+            }
             "--insecure-tls" => insecure_tls = true,
             "--anonymous" => anonymous = true,
             "--help" | "-h" => anyhow::bail!("{USAGE}"),
@@ -131,6 +138,10 @@ pub fn parse(
         anonymous,
         relay_connect_timeout: std::time::Duration::from_secs(relay_connect_timeout_secs),
         brains,
+        brain_plaintext_hosts: plaintext_hosts
+            .into_iter()
+            .filter(|h| !h.is_empty())
+            .collect(),
     })
 }
 
@@ -295,6 +306,29 @@ mod tests {
             c.brains[1].secret_file,
             Some(PathBuf::from("/run/brain.secret"))
         );
+    }
+
+    #[test]
+    fn plaintext_brain_hosts_come_from_the_flag_and_the_environment() {
+        let base = ["--secret-file", "/s", "--allow-relay", "a"];
+        let c = run(&base, &[]).unwrap();
+        assert!(c.brain_plaintext_hosts.is_empty());
+        let mut args = base.to_vec();
+        args.extend([
+            "--brain-plaintext-host",
+            "api",
+            "--brain-plaintext-host",
+            "web",
+        ]);
+        let c = run(
+            &args,
+            &[("WAVIX_AGENT_BRAIN_PLAINTEXT_HOSTS", " other , ,api2")],
+        )
+        .unwrap();
+        assert_eq!(c.brain_plaintext_hosts, vec!["other", "api2", "api", "web"]);
+        let mut args = base.to_vec();
+        args.push("--brain-plaintext-host");
+        assert!(run(&args, &[]).is_err());
     }
 
     #[test]
