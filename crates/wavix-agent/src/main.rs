@@ -88,13 +88,26 @@ async fn main() -> anyhow::Result<()> {
             wavix_agent::tts::Voices::new()
         }
     };
-    let brains = brain::directory(&config.brains, brain::Limits::default())?;
+    let brains = brain::directory(
+        &config.brains,
+        brain::Limits::default(),
+        &config.brain_plaintext_hosts,
+    )?;
     for b in &config.brains {
         eprintln!(
             "wavix-agent: brain {} at {}",
             b.name,
             b.url.origin().ascii_serialization()
         );
+        if b.secret_file.is_some()
+            && brain::is_listed_plaintext_host(&b.url, &config.brain_plaintext_hosts)
+        {
+            eprintln!(
+                "wavix-agent: brain {} gets its bearer over plain http to {} (private network)",
+                b.name,
+                b.url.host_str().unwrap_or_default()
+            );
+        }
     }
     if config.insecure_tls {
         eprintln!("wavix-agent: certificate verification is OFF (--insecure-tls)");
