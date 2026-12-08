@@ -1,0 +1,6 @@
+[
+  { "sequence": 0, "timestamp": 0, "key": true, "bytes": "000000000000000001" },
+  { "sequence": 1, "timestamp": 3750, "key": false, "bytes": "0000000100000ea600" },
+  { "sequence": 48, "timestamp": 180000, "key": true, "bytes": "000000300002bf2001" },
+  { "sequence": 4294967295, "timestamp": 4294967295, "key": false, "bytes": "ffffffffffffffff00" }
+]

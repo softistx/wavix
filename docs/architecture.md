@@ -84,6 +84,42 @@ See ADR 0001.
 - Audio is sent at a higher priority than the `events` track; a subscriber that
   falls more than 200 ms behind drops to the newest group.
 
+### 2.3 Video
+
+Video is optional, one-to-one calls only (the agent pipeline stays audio).
+
+- Codec: **VP8**, or **H.264** (`avc1.42001f`, Annex B) where VP8 cannot be
+  encoded. The sender's `VideoEncoder` runs in `realtime` latency mode at most
+  1280x720, 24 fps, about 1.2 Mbit/s, and the codec, size and rate are
+  published in the `video` entry of the catalog
+  (`{ codec, width, height, fps }`). Defined once in `wavix-proto`
+  (`catalog.rs`), mirrored in `wavix-client` (`catalog.ts`).
+- One encoded frame is one MoQ object with a 9-byte header: a 32-bit sequence,
+  a 32-bit timestamp on a **90 kHz** clock, and a flags byte (bit 0 is the
+  key-frame flag, the other bits are reserved and ignored). Both ends test it
+  against `crates/wavix-proto/fixtures/video-header.json`.
+- **One group per GOP.** A key frame closes the open group and opens a new one;
+  the sender forces a key frame every 2 s. A subscriber that joins late, or
+  whose group lost its first object, skips the delta frames until the next
+  group's key frame instead of feeding the decoder a picture it cannot rebuild.
+  A delta frame with no open group is dropped.
+- Priority: the `video` track is served after `audio` (200) and `events` (100),
+  at 50, so a congested link thins the picture before it breaks the voice.
+- The receiver drops a frame decoded more than 250 ms after it arrived, and
+  jumps to the next key frame when its decoder queue grows past 8 frames.
+- Camera off removes `video` from the catalog and closes the group; camera back
+  on starts with a key frame. A camera failure never ends an audio call.
+- **Sizing.** The relay's per-session cap (`WAVIX_RELAY_MAX_KBPS`, default
+  256 kbit/s, sized for audio) closes a session that exceeds it over 5 s. A
+  call with video needs about 1.2 Mbit/s for the picture plus the voice, so a
+  deployment that offers video sets `WAVIX_RELAY_MAX_KBPS` to 1500 or more (or
+  mints tokens with a matching `lim.maxKbps`, which can only lower the
+  ceiling). The default is unchanged.
+- Browser support: encoding needs WebCodecs `VideoEncoder` (Chromium 94+,
+  Firefox 130+, Safari 26+); capture uses `MediaStreamTrackProcessor` where it
+  exists, otherwise `requestVideoFrameCallback` on a hidden `<video>`. Only
+  Chromium is exercised by the project's own runs.
+
 ## 3. Namespaces and tracks
 
 A **room** is one live conversation. Paths:
@@ -104,6 +140,7 @@ Tracks of each participant (broadcast):
 | --------- | ------------------------------------------------------------ | ---------------------- |
 | `catalog` | JSON: the participant's tracks, codec, sample rate, channels | everyone               |
 | `audio`   | Opus objects as above                                        | person, agent          |
+| `video`   | VP8 / H.264 objects (section 2.3), only while the camera is on | person               |
 | `events`  | JSON lines (schema in `wavix-proto`)                         | agent (person: `ping`) |
 
 `events` types for v0: `state` (`listening` / `thinking` / `speaking`),

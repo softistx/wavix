@@ -186,6 +186,23 @@ function CallScreen({ callId, me, peer }: { callId: string; me: string; peer: st
 }
 ```
 
+### Video
+
+`useCall({ video: true })` joins with the camera on, or call `toggleCamera()` /
+`setCamera(on)` at any time. `localPreview` is a muted stream for a self-view,
+`remoteCamera` says the other person's camera is on, and `remoteVideoRef`
+attaches their picture to a canvas.
+
+```tsx
+<video autoPlay muted playsInline ref={(el) => { if (el) el.srcObject = call.localPreview ?? null; }} />
+<canvas ref={call.remoteVideoRef} hidden={!call.remoteCamera} />
+<button onClick={() => void call.toggleCamera()}>{call.cameraOn ? "Camera off" : "Camera on"}</button>
+```
+
+A refused or missing camera sets `cameraError` (`camera-denied`,
+`camera-unavailable`; also passed to `onCameraError`) and the call goes on as an
+audio call. The relay's bitrate cap must allow video (see the relay README).
+
 `getCredentials` returns `{ url, token, certificateFingerprint?, root?, me, peer }`.
 `state` is `idle`, `connecting`, `waiting-peer`, `live`, `reconnecting`,
 `ended` or `error`. The first person in sits in `waiting-peer` (60 s by default,

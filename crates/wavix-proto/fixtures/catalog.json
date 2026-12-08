@@ -1,0 +1,20 @@
+[
+  {
+    "name": "an audio-only catalog",
+    "json": { "audio": { "codec": "opus", "sampleRate": 48000, "channels": 1 } }
+  },
+  {
+    "name": "a catalog with the camera on",
+    "json": {
+      "audio": { "codec": "opus", "sampleRate": 48000, "channels": 1 },
+      "video": { "codec": "vp8", "width": 1280, "height": 720, "fps": 24 }
+    }
+  },
+  {
+    "name": "the agent catalog (an events entry is carried through)",
+    "json": {
+      "audio": { "codec": "opus", "sampleRate": 48000, "channels": 1 },
+      "events": { "format": "json" }
+    }
+  }
+]

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { createCallBrowserClient } from "./call-browser-client";
 import { type CallController, createCallController } from "./call-controller";
 import type { CallClient, CallOptions, CallSnapshot } from "./call-types";
@@ -11,6 +11,11 @@ export interface Call extends CallSnapshot {
   hangUp(): void;
   setMuted(muted: boolean): void;
   toggleMute(): void;
+  /** Turns the camera on or off. A failure sets `cameraError`; the call goes on as audio. */
+  setCamera(on: boolean): Promise<void>;
+  toggleCamera(): Promise<void>;
+  /** Pass to `<canvas ref={call.remoteVideoRef} />`: the other person's camera is drawn there. */
+  remoteVideoRef: (canvas: HTMLCanvasElement | null) => void;
   /** This person's microphone level, 0 to 1, refreshed every animation frame while in the room. */
   localLevel: number;
   /** The other person's voice level, 0 to 1. */
@@ -50,6 +55,10 @@ export function useCall(options: CallOptions): Call {
   });
   useEffect(() => () => controller.release(), [controller]);
 
+  const remoteVideoRef = useCallback(
+    (canvas: HTMLCanvasElement | null) => controller.attachRemoteCanvas(canvas),
+    [controller],
+  );
   const reader = useMemo(() => levelReader(controller), [controller]);
   const enabled = IN_THE_ROOM.has(snapshot.state);
   const localLevel = useAudioLevel("mic", { session: reader, enabled });
@@ -62,10 +71,13 @@ export function useCall(options: CallOptions): Call {
       hangUp: controller.hangUp,
       setMuted: controller.setMuted,
       toggleMute: controller.toggleMute,
+      setCamera: controller.setCamera,
+      toggleCamera: controller.toggleCamera,
+      remoteVideoRef,
       localLevel,
       remoteLevel,
     }),
-    [snapshot, controller, localLevel, remoteLevel],
+    [snapshot, controller, remoteVideoRef, localLevel, remoteLevel],
   );
 }
 

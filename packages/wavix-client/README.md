@@ -165,6 +165,24 @@ call.localLevel(); // 0 to 1
 call.remoteLevel(); // 0 to 1, counted only while frames keep arriving
 ```
 
+### Video
+
+The camera is optional and never ends the call. The sender publishes it as a
+`video` track (VP8, else H.264, at most 1280x720 at 24 fps, one MoQ group per
+2 s GOP); the other side draws it on a canvas.
+
+```ts
+const camera = await navigator.mediaDevices.getUserMedia({ video: true });
+await call.startCamera(camera); // you own the stream and stop its tracks
+call.setRemoteCanvas(document.querySelector("canvas")); // drawn while the peer's catalog lists a camera
+call.stopCamera();
+```
+
+Pass `onRemoteCamera`, `onCameraError` and `onVideoError` to `PeerCall.join`
+to follow it. Needs WebCodecs `VideoEncoder` and `VideoDecoder`
+(`assertVideoSupport()` checks). The relay's per-session bitrate cap must allow
+about 1.5 Mbit/s: see its README.
+
 ## Events and exports
 
 The agent publishes JSON messages on the `events` track (`state`, `transcript`,
