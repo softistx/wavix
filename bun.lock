@@ -34,7 +34,7 @@
     },
     "packages/wavix-client": {
       "name": "@softistx/wavix-client",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "dependencies": {
         "@moq/net": "0.4.8",
       },
@@ -47,7 +47,7 @@
     },
     "packages/wavix-react": {
       "name": "@softistx/wavix-react",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "dependencies": {
         "@softistx/wavix-client": "workspace:^",
       },

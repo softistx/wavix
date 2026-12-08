@@ -1,5 +1,16 @@
 # @softistx/wavix-react
 
+## 0.3.0
+
+### Minor Changes
+
+- 4b46607: `useCall` gains the camera: `video` join option, `cameraOn`, `toggleCamera()`, `setCamera()`, `localPreview`, `remoteVideoRef`, `remoteCamera`, `cameraError` and the `camera-denied` / `camera-unavailable` codes, which never end an audio call.
+
+### Patch Changes
+
+- Updated dependencies [4b46607]
+  - @softistx/wavix-client@0.3.0
+
 ## 0.2.0
 
 ### Minor Changes
