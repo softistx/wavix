@@ -34,7 +34,7 @@
     },
     "packages/wavix-client": {
       "name": "@softistx/wavix-client",
-      "version": "0.3.0",
+      "version": "0.3.1",
       "dependencies": {
         "@moq/net": "0.4.8",
       },
