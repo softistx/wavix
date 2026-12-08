@@ -9,14 +9,16 @@ Nothing in progress.
 
 ## Next
 
-### v1: one-to-one calls between people
+### Peer-to-peer media for calls
 
-Two users call each other: ringing, accept and decline, peer-to-peer WebRTC
-when possible and the relay otherwise, call state hooks for React.
+Calls between two people try a direct WebRTC path first and fall back to the
+relay, so media skips the relay when the network allows it. A receiver can ask
+the sender for a key frame, so a picture recovers at once after a loss instead
+of waiting for the next one (every 2 s today).
 
 ## Later
 
-### v2: group rooms and video
+### v2: group rooms and group video
 
 Rooms with several people and agents, active-speaker detection, video with
 scalable layers (SVC) so each viewer gets the quality its link carries, and
@@ -35,6 +37,25 @@ participants; the agent joins only as an explicit participant.
 - A thin Claude Code plugin once two applications use Wavix.
 
 ## Shipped
+
+- **v1 (0.2.0, 0.3.0): one-to-one calls between people** — an application lets
+  two signed-in users talk, with or without video, all media through the relay:
+  - `mintCallTokens` and `callRoom` in `@softistx/wavix-server`: one call to
+    mint a person's two single-use tokens (WebTransport and WebSocket), each
+    person allowed to publish only their own broadcast and to listen only to the
+    other's;
+  - `PeerCall` in `@softistx/wavix-client`: the media session of a call, with
+    automatic reconnection and the same WebSocket fallback as the voice agent;
+  - `useCall` in `@softistx/wavix-react`: call state, mute, microphone and
+    remote levels, reconnect with fresh credentials, and the camera
+    (`toggleCamera`, a self-view stream, the other person's picture on a
+    canvas);
+  - one-to-one video over WebCodecs (VP8, H.264 where VP8 cannot be encoded),
+    carried by the relay, up to 720p; a camera that fails or is refused leaves
+    the call as an audio call;
+  - signalling (ringing, accept, decline, hang-up) stays in your application;
+    see [Calls between people](guide/calls-between-people.md) and
+    [ADR 0006](adr/0006-one-to-one-call-media-through-the-relay.md).
 
 - **0.1.0: voice agent over MoQ** — an application lets a signed-in user hold a
   live spoken conversation with an AI persona, in the browser:
