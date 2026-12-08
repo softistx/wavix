@@ -9,6 +9,7 @@ export {
 } from "./header";
 export { LocalBroadcast } from "./local";
 export { type MicOptions, MicPublisher } from "./mic";
+export { PeerCall, type PeerCallOptions, type PeerSession } from "./peer";
 export {
   type PlayoutStats,
   type ReceivedFrame,

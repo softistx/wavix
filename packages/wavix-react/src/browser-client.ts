@@ -38,7 +38,10 @@ function rms(analyser: AnalyserNode, block: Float32Array<ArrayBuffer>): number {
 /** A frame older than this no longer counts as the agent's voice (frames are 20 ms). */
 const AGENT_SILENCE_MS = 120;
 
-async function microphone(constraints: MediaTrackConstraints | undefined): Promise<MediaStream> {
+/** Asks for the microphone; throws a `VoiceSessionError` coded `mic-denied` or `mic-unavailable`. */
+export async function microphone(
+  constraints: MediaTrackConstraints | undefined,
+): Promise<MediaStream> {
   if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
     throw new VoiceSessionError("mic-unavailable", "this browser has no microphone access");
   }
@@ -65,7 +68,7 @@ export interface BrowserClientDeps {
 }
 
 /** The two audio contexts of a session, made together inside the user gesture. */
-interface Contexts {
+export interface Contexts {
   /** 48 kHz output for the agent's voice. */
   playout: AudioContext;
   /** Default-rate context for the level meter and the worklet capture fallback. */
@@ -89,7 +92,7 @@ export function runAll(steps: readonly (() => unknown)[]): void {
  * before its first `await`, while the click that started the session still
  * counts as a user gesture (Safari, and Chromium's autoplay policy, need it).
  */
-function createContexts(): Contexts {
+export function createContexts(): Contexts {
   const playout = new AudioContext({ sampleRate: SAMPLE_RATE, latencyHint: "interactive" });
   let capture: AudioContext;
   try {
@@ -147,7 +150,7 @@ export function createClient(deps: BrowserClientDeps, options: BrowserClientOpti
 }
 
 /** Maps what the client package throws onto the hook's error codes. */
-function asVoiceError(cause: unknown): unknown {
+export function asVoiceError(cause: unknown): unknown {
   if (cause instanceof UnsupportedBrowserError) {
     return new VoiceSessionError("unsupported-browser", cause.message, { cause });
   }
