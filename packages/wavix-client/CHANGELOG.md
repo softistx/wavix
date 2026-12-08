@@ -1,5 +1,11 @@
 # @softistx/wavix-client
 
+## 0.3.1
+
+### Patch Changes
+
+- a5714e1: Fix `PeerCall.waitForPeer` resolving before the other person had joined. `Session.subscribe` now asks for a routed announcement, and `waitForPeer` resolves only once the peer's first catalog or audio frame arrives, so a one-to-one call no longer reads as answered while the callee is still ringing.
+
 ## 0.3.0
 
 ### Minor Changes
