@@ -3,6 +3,7 @@
 | Page | Read it when |
 | --- | --- |
 | [Add a voice agent to your app](guide/add-a-voice-agent.md) | you start: mint tokens and start the agent on your API, answer its turns, build the React UI |
+| [Calls between people](guide/calls-between-people.md) | you build a one-to-one call: mint a pair of tokens, ring in your app, join with `useCall` |
 | [Troubleshooting](troubleshooting.md) | you have an error message, a refused token or a call with no sound |
 | [Roadmap](roadmap.md) | you want to know what shipped and what comes next |
 
@@ -16,6 +17,7 @@ For people who run the relay and the agent, or change Wavix:
 | [ADR 0003: Ed25519 tokens verified offline](adr/0003-ed25519-tokens-verified-offline.md) | you ask how the relay trusts your API |
 | [ADR 0004: WebSocket fallback](adr/0004-websocket-fallback.md) | UDP is blocked on your users' network |
 | [ADR 0005: models behind ports](adr/0005-models-behind-ports.md) | you want to swap a speech model |
+| [ADR 0006: one-to-one call media through the relay](adr/0006-one-to-one-call-media-through-the-relay.md) | you ask why calls between people do not go peer to peer |
 
 The packages' own pages: [`wavix-client`](../packages/wavix-client/README.md),
 [`wavix-react`](../packages/wavix-react/README.md),
