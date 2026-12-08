@@ -39,6 +39,16 @@ export interface CallError {
 export type CallErrorCode =
   /** `getCredentials` threw or rejected. */
   | "get-credentials-failed"
+  /**
+   * The user refused the camera. Reported as `cameraError`, never as the
+   * call's `error`: the audio call goes on.
+   */
+  | "camera-denied"
+  /**
+   * No camera, it could not be opened, or the browser cannot encode video.
+   * Reported as `cameraError`, never as the call's `error`.
+   */
+  | "camera-unavailable"
   /** The user refused the microphone. */
   | "mic-denied"
   /** No microphone, or it could not be opened or fed. */
@@ -73,7 +83,7 @@ export type CallEndReason =
 
 /**
  * Everything a UI shows, as one immutable snapshot. Fields are only ever
- * added (a later release adds the camera and the peer's video), never changed.
+ * added, never changed.
  */
 export interface CallSnapshot {
   state: CallState;
@@ -86,6 +96,24 @@ export interface CallSnapshot {
   error: CallError | undefined;
   /** Set when `state` is `ended`. */
   endReason: CallEndReason | undefined;
+  /**
+   * This side's camera: true while it is on, or asked for before the call is
+   * joined (it starts once this side is in the room).
+   */
+  cameraOn: boolean;
+  /**
+   * A stream for a self-view `<video muted autoPlay playsInline>`: the camera
+   * only, no sound. Defined while the camera is publishing.
+   */
+  localPreview: MediaStream | undefined;
+  /** True while the other person's catalog lists a camera. */
+  remoteCamera: boolean;
+  /**
+   * Why the camera could not start or stopped (`camera-denied`,
+   * `camera-unavailable`). The call itself goes on as an audio call; the field
+   * clears when the camera next starts.
+   */
+  cameraError: CallError | undefined;
 }
 
 /** What `CallClient.connect` calls back. */
@@ -100,6 +128,10 @@ export interface CallHandlers {
   onPeerTimeout(): void;
   /** The connection ended without `close()`: `null` is a clean close, an `Error` a failure. */
   onClosed(reason: Error | null): void;
+  /** The other person's camera went on (true) or off (false). */
+  onPeerCamera?(on: boolean): void;
+  /** This side's camera stopped on its own (the device went away, the encoder failed). The call goes on. */
+  onCameraError?(error: CallError): void;
 }
 
 /**
@@ -122,6 +154,16 @@ export interface CallConnection {
   remoteLevel(): number;
   /** What the peer's audio did on this side, when the client keeps it. */
   playoutStats?(): PlayoutStats | undefined;
+  /**
+   * Turns this side's camera on or off. Rejects with a `CallSessionError`
+   * coded `camera-denied` or `camera-unavailable` and leaves the call as it
+   * was. Optional: a client without video leaves it out.
+   */
+  setCamera?(on: boolean): Promise<void>;
+  /** The camera stream for a self-view, while the camera is on. */
+  localPreview?(): MediaStream | undefined;
+  /** Draws the other person's camera on `canvas` (`null` stops). */
+  setRemoteCanvas?(canvas: HTMLCanvasElement | null): void;
   /** Closes the link and the call's audio. `keepMedia` leaves `media` open for a reconnect. */
   close(keepMedia?: boolean): void;
 }
@@ -169,6 +211,14 @@ export interface CallOptions {
   onError?: (error: CallError) => void;
   /** Called once when the call reaches `ended`. */
   onEnded?: (reason: CallEndReason) => void;
+  /**
+   * Join with the camera on. The camera starts once this side is in the room;
+   * when it fails the call stays an audio call and `cameraError` says why.
+   * Default: off.
+   */
+  video?: boolean;
+  /** Called when the camera cannot start or stops on its own. The call is not affected. */
+  onCameraError?: (error: CallError) => void;
 }
 
 /** Which side a level reads. */

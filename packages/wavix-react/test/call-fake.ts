@@ -28,6 +28,34 @@ export class FakeCallConnection implements CallConnection {
   setMuted(muted: boolean) {
     this.muted = muted;
   }
+  camera = false;
+  /** Calls of `setCamera`, in order. */
+  cameraCalls: boolean[] = [];
+  /** Rejects the next `setCamera(true)` with this error. */
+  cameraFailure: Error | undefined;
+  canvas: HTMLCanvasElement | null | undefined;
+  readonly preview = { id: "preview" } as unknown as MediaStream;
+  async setCamera(on: boolean) {
+    this.cameraCalls.push(on);
+    if (on && this.cameraFailure) {
+      const failure = this.cameraFailure;
+      this.cameraFailure = undefined;
+      throw failure;
+    }
+    this.camera = on;
+  }
+  localPreview() {
+    return this.camera ? this.preview : undefined;
+  }
+  setRemoteCanvas(canvas: HTMLCanvasElement | null) {
+    this.canvas = canvas;
+  }
+  peerCamera(on: boolean) {
+    this.handlers.onPeerCamera?.(on);
+  }
+  cameraStops(error: Error) {
+    this.handlers.onCameraError?.({ code: "camera-unavailable", message: error.message });
+  }
   localLevel() {
     return this.local;
   }

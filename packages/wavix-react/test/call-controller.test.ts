@@ -293,3 +293,81 @@ describe("release", () => {
     expect(client.medias[0]?.released).toBe(true);
   });
 });
+
+describe("camera", () => {
+  test("toggleCamera turns it on and off and exposes the preview", async () => {
+    const { client, controller } = setup();
+    await controller.join();
+    expect(controller.getSnapshot()).toMatchObject({ cameraOn: false, localPreview: undefined });
+    await controller.toggleCamera();
+    expect(controller.getSnapshot().cameraOn).toBe(true);
+    expect(controller.getSnapshot().localPreview).toBe(client.last.preview);
+    await controller.toggleCamera();
+    expect(controller.getSnapshot()).toMatchObject({ cameraOn: false, localPreview: undefined });
+    expect(client.last.cameraCalls).toEqual([true, false]);
+  });
+
+  test("video: true starts the camera once the call is joined", async () => {
+    const { client, controller } = setup({ video: true });
+    await controller.join();
+    await tick();
+    expect(client.last.cameraCalls).toEqual([true]);
+    expect(controller.getSnapshot().cameraOn).toBe(true);
+  });
+
+  test("a refused camera sets cameraError and never ends the call", async () => {
+    const seen: string[] = [];
+    const { client, controller } = setup({ onCameraError: (e) => seen.push(e.code) });
+    await controller.join();
+    client.last.cameraFailure = new CallSessionError("camera-denied", "refused");
+    await controller.toggleCamera();
+    expect(controller.getSnapshot()).toMatchObject({
+      state: "waiting-peer",
+      cameraOn: false,
+      error: undefined,
+      cameraError: { code: "camera-denied" },
+    });
+    expect(seen).toEqual(["camera-denied"]);
+    await controller.toggleCamera();
+    expect(controller.getSnapshot()).toMatchObject({ cameraOn: true, cameraError: undefined });
+  });
+
+  test("the camera stopping on its own is reported and the call goes on", async () => {
+    const { client, controller } = setup();
+    await controller.join();
+    await controller.setCamera(true);
+    client.last.cameraStops(new Error("device lost"));
+    expect(controller.getSnapshot()).toMatchObject({
+      state: "waiting-peer",
+      cameraOn: false,
+      cameraError: { code: "camera-unavailable" },
+    });
+  });
+
+  test("remoteCamera follows the peer and resets at the end; the canvas is attached", async () => {
+    const { client, controller } = setup();
+    const canvas = {} as HTMLCanvasElement;
+    controller.attachRemoteCanvas(canvas);
+    await controller.join();
+    expect(client.last.canvas).toBe(canvas);
+    client.last.peerJoins();
+    client.last.peerCamera(true);
+    expect(controller.getSnapshot().remoteCamera).toBe(true);
+    client.last.peerCamera(false);
+    expect(controller.getSnapshot().remoteCamera).toBe(false);
+    client.last.peerCamera(true);
+    controller.hangUp();
+    expect(controller.getSnapshot()).toMatchObject({ remoteCamera: false, cameraOn: false });
+  });
+
+  test("a camera that was on comes back after a reconnect", async () => {
+    const { client, controller } = setup();
+    await controller.join();
+    await controller.setCamera(true);
+    client.last.drop(new Error("lost"));
+    await tick(30);
+    expect(client.connections.length).toBe(2);
+    expect(client.last.cameraCalls).toEqual([true]);
+    expect(controller.getSnapshot().cameraOn).toBe(true);
+  });
+});

@@ -1,6 +1,14 @@
 import { describe, expect, test } from "bun:test";
+import { parseCatalog } from "../src/catalog";
 import { parseEvent } from "../src/events";
-import { decodeObject, encodeObject, HEADER_LEN } from "../src/header";
+import {
+  decodeObject,
+  decodeVideoObject,
+  encodeObject,
+  encodeVideoObject,
+  HEADER_LEN,
+  VIDEO_HEADER_LEN,
+} from "../src/header";
 
 const fixtures = "../../../crates/wavix-proto/fixtures";
 
@@ -76,5 +84,55 @@ describe("events", () => {
     expect(parseEvent({ type: "latency", turn: 1, stages: { stt: "slow" } })).toBeUndefined();
     expect(parseEvent({ type: "nope" })).toBeUndefined();
     expect(parseEvent(null)).toBeUndefined();
+  });
+});
+
+describe("video object header", () => {
+  test("matches the shared fixtures", async () => {
+    const vectors: { sequence: number; timestamp: number; key: boolean; bytes: string }[] =
+      await Bun.file(new URL(`${fixtures}/video-header.json`, import.meta.url)).json();
+    expect(vectors.length).toBeGreaterThan(0);
+    for (const v of vectors) {
+      const header = { sequence: v.sequence, timestamp: v.timestamp, key: v.key };
+      const encoded = encodeVideoObject(header, new Uint8Array());
+      expect(hex(encoded)).toBe(v.bytes);
+      expect(decodeVideoObject(encoded).header).toEqual(header);
+    }
+  });
+
+  test("round-trips a payload and ignores reserved flag bits", () => {
+    const header = { sequence: 5, timestamp: 90_000, key: true };
+    const object = encodeVideoObject(header, new Uint8Array([7, 8]));
+    expect(object.byteLength).toBe(VIDEO_HEADER_LEN + 2);
+    object[8] = (object[8] ?? 0) | 0b1110;
+    const decoded = decodeVideoObject(object);
+    expect(decoded.header).toEqual(header);
+    expect([...decoded.payload]).toEqual([7, 8]);
+  });
+
+  test("rejects an object shorter than its header", () => {
+    expect(() => decodeVideoObject(new Uint8Array(4))).toThrow();
+  });
+});
+
+describe("catalog", () => {
+  test("parses the shared fixtures", async () => {
+    const cases: { name: string; json: unknown }[] = await Bun.file(
+      new URL(`${fixtures}/catalog.json`, import.meta.url),
+    ).json();
+    for (const c of cases) {
+      const catalog = parseCatalog(c.json);
+      expect(catalog?.audio?.codec).toBe("opus");
+      const video = (c.json as { video?: unknown }).video;
+      expect(catalog?.video).toEqual(video as never);
+    }
+  });
+
+  test("a malformed video entry is ignored, not fatal", () => {
+    const catalog = parseCatalog({
+      audio: { codec: "opus", sampleRate: 48000, channels: 1 },
+      video: { codec: 5 },
+    });
+    expect(catalog?.video).toBeUndefined();
   });
 });

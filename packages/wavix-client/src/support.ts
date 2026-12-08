@@ -27,3 +27,20 @@ export function assertBrowserSupport(): void {
     );
   }
 }
+
+/**
+ * Checks that the browser has the WebCodecs video classes. Throws
+ * {@link UnsupportedBrowserError} naming what is missing. Video is optional:
+ * a call that cannot do it stays an audio call.
+ */
+export function assertVideoSupport(): void {
+  const g = globalThis as Record<string, unknown>;
+  const missing = ["VideoEncoder", "VideoDecoder", "VideoFrame", "EncodedVideoChunk"]
+    .filter((name) => typeof g[name] === "undefined")
+    .join(", ");
+  if (missing) {
+    throw new UnsupportedBrowserError(
+      `this browser lacks ${missing} (WebCodecs video is required)`,
+    );
+  }
+}

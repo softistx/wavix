@@ -30,6 +30,10 @@ const INITIAL: CallSnapshot = {
   reconnects: 0,
   error: undefined,
   endReason: undefined,
+  cameraOn: false,
+  localPreview: undefined,
+  remoteCamera: false,
+  cameraError: undefined,
 };
 
 /** Codes a retry cannot fix. */
@@ -38,6 +42,8 @@ const FINAL: ReadonlySet<CallErrorCode> = new Set([
   "mic-unavailable",
   "unsupported-browser",
   "peer-timeout",
+  "camera-denied",
+  "camera-unavailable",
 ]);
 
 const KNOWN: ReadonlySet<string> = new Set<CallErrorCode>([
@@ -48,6 +54,8 @@ const KNOWN: ReadonlySet<string> = new Set<CallErrorCode>([
   "connect-failed",
   "peer-timeout",
   "connection-lost",
+  "camera-denied",
+  "camera-unavailable",
 ]);
 
 export interface CallController {
@@ -59,6 +67,15 @@ export interface CallController {
   hangUp(): void;
   setMuted(muted: boolean): void;
   toggleMute(): void;
+  /**
+   * Turns the camera on or off. Before the call is joined it records the wish
+   * and the camera starts with the call. A failure sets `cameraError` and
+   * never ends the call.
+   */
+  setCamera(on: boolean): Promise<void>;
+  toggleCamera(): Promise<void>;
+  /** Draws the other person's camera on `canvas` (`null` detaches). Survives reconnects. */
+  attachRemoteCanvas(canvas: HTMLCanvasElement | null): void;
   /** The current level of `source`, normalised 0..1 (0 when not connected). */
   level(source: CallLevelSource): number;
   /** What the peer's audio did on this side, when the client reports it. */
@@ -113,6 +130,10 @@ export function createCallController(
   /** The peer joined while the connection was still opening. */
   let peerEarly = false;
   let previous: CallCredentials | undefined;
+  let cameraWanted = initial.video === true;
+  let remoteCanvas: HTMLCanvasElement | null = null;
+  /** Serialises camera changes so a quick double toggle cannot interleave. */
+  let cameraQueue: Promise<void> = Promise.resolve();
 
   const set = (patch: Partial<CallSnapshot>) => {
     snapshot = { ...snapshot, ...patch };
@@ -125,6 +146,12 @@ export function createCallController(
   function teardown(keepMedia = false): void {
     run?.abort();
     run = undefined;
+    const cleared = keepMedia
+      ? { remoteCamera: false }
+      : { cameraOn: false, localPreview: undefined, remoteCamera: false };
+    if (Object.entries(cleared).some(([k, v]) => snapshot[k as keyof CallSnapshot] !== v)) {
+      set(cleared);
+    }
     const open = connection;
     connection = undefined;
     open?.close(keepMedia);
@@ -182,6 +209,15 @@ export function createCallController(
           if (signal.aborted) return;
           fail({ code: "peer-timeout", message: "the other person did not join" });
         },
+        onPeerCamera: (on) => {
+          if (signal.aborted) return;
+          set({ remoteCamera: on });
+        },
+        onCameraError: (error) => {
+          if (signal.aborted) return;
+          cameraWanted = false;
+          cameraFailed(error);
+        },
         onClosed: (reason) => {
           if (signal.aborted) return;
           if (connection) void dropped(reason, signal);
@@ -206,11 +242,13 @@ export function createCallController(
     }
     connection = next;
     next.setMuted(muted);
+    next.setRemoteCanvas?.(remoteCanvas);
     set({
       state: peerEarly ? "live" : "waiting-peer",
       transport: next.transport,
       error: undefined,
     });
+    if (cameraWanted || snapshot.cameraOn) void applyCamera();
   }
 
   /**
@@ -268,6 +306,46 @@ export function createCallController(
     if (!signal.aborted) fail(last);
   }
 
+  function cameraFailed(error: CallError): void {
+    set({ cameraOn: false, localPreview: undefined, cameraError: error });
+    options.onCameraError?.(error);
+  }
+
+  /** Brings the connection's camera to `cameraWanted`; a failure is reported, never thrown. */
+  function applyCamera(): Promise<void> {
+    cameraQueue = cameraQueue.then(async () => {
+      const open = connection;
+      if (!open?.setCamera) return;
+      const want = cameraWanted;
+      if (!want && !snapshot.cameraOn) return;
+      try {
+        await open.setCamera(want);
+      } catch (cause) {
+        if (connection !== open) return;
+        cameraWanted = false;
+        cameraFailed(toError(cause, "camera-unavailable"));
+        return;
+      }
+      if (connection !== open) return;
+      set({
+        cameraOn: want,
+        localPreview: want ? open.localPreview?.() : undefined,
+        cameraError: want ? undefined : snapshot.cameraError,
+      });
+    });
+    return cameraQueue;
+  }
+
+  async function setCamera(on: boolean): Promise<void> {
+    cameraWanted = on;
+    if (!connection) {
+      // Before the join, or while reconnecting: shown as asked, applied once connected.
+      if (active() || snapshot.state === "idle") set({ cameraOn: on });
+      return;
+    }
+    await applyCamera();
+  }
+
   function setMuted(value: boolean): void {
     muted = value;
     connection?.setMuted(value);
@@ -285,7 +363,7 @@ export function createCallController(
       teardown();
       const controller = new AbortController();
       run = controller;
-      snapshot = { ...INITIAL, muted };
+      snapshot = { ...INITIAL, muted, cameraOn: cameraWanted };
       previous = undefined;
       set({ state: "connecting" });
       try {
@@ -301,6 +379,12 @@ export function createCallController(
     },
     setMuted,
     toggleMute: () => setMuted(!muted),
+    setCamera,
+    toggleCamera: () => setCamera(!cameraWanted),
+    attachRemoteCanvas(canvas) {
+      remoteCanvas = canvas;
+      connection?.setRemoteCanvas?.(canvas);
+    },
     playoutStats() {
       return connection?.playoutStats?.();
     },
@@ -315,7 +399,7 @@ export function createCallController(
     },
     release() {
       teardown();
-      if (active()) set({ ...INITIAL, muted });
+      if (active()) set({ ...INITIAL, muted, cameraOn: cameraWanted });
     },
   };
 }

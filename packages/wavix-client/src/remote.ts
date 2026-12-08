@@ -1,6 +1,8 @@
 import type * as Moq from "@moq/net";
+import { type Catalog, parseCatalog } from "./catalog";
 import { parseEvent, type WavixEvent } from "./events";
 import { RemoteAudio, type RemoteAudioOptions } from "./playback";
+import { RemoteVideo, type RemoteVideoOptions } from "./video-playback";
 
 /** The reader side of a participant's broadcast. */
 export class RemoteBroadcast {
@@ -9,6 +11,9 @@ export class RemoteBroadcast {
   readonly #listeners = new Set<(event: WavixEvent) => void>();
   readonly #endListeners = new Set<() => void>();
   readonly #audio = new Set<RemoteAudio>();
+  readonly #catalogListeners = new Set<(catalog: Catalog) => void>();
+  #catalog: Catalog | undefined;
+  #readingCatalog = false;
   #reading = false;
   #watching = false;
   #closing = false;
@@ -28,6 +33,51 @@ export class RemoteBroadcast {
     this.#audio.add(audio);
     this.#readEvents();
     return audio;
+  }
+
+  /**
+   * Decodes the `video` track and draws it to `options.canvas`. Call it once
+   * the catalog lists a `video` entry (`onCatalog`), passing that entry as
+   * `options.config`; close the returned `RemoteVideo` when the camera goes off.
+   */
+  playVideo(options: RemoteVideoOptions): RemoteVideo {
+    return new RemoteVideo(this.#broadcast.track("video"), options);
+  }
+
+  /**
+   * Calls `listener` with the publisher's catalog now (when one already
+   * arrived) and each time it changes, until the broadcast ends. A person's
+   * catalog gains a `video` entry when the camera goes on and loses it when it
+   * goes off.
+   */
+  onCatalog(listener: (catalog: Catalog) => void): void {
+    this.#catalogListeners.add(listener);
+    if (this.#catalog) this.#callCatalog(listener, this.#catalog);
+    this.#readCatalog();
+  }
+
+  #callCatalog(listener: (catalog: Catalog) => void, catalog: Catalog): void {
+    try {
+      listener(catalog);
+    } catch (error) {
+      console.error("wavix: a catalog listener threw", error);
+    }
+  }
+
+  #readCatalog(): void {
+    if (this.#readingCatalog) return;
+    this.#readingCatalog = true;
+    const track = this.#broadcast.track("catalog").subscribe().ordered();
+    void (async () => {
+      while (!this.#closing) {
+        const value = await track.readJson().catch(() => undefined);
+        if (value === undefined) return;
+        const catalog = parseCatalog(value);
+        if (!catalog) continue;
+        this.#catalog = catalog;
+        for (const listener of this.#catalogListeners) this.#callCatalog(listener, catalog);
+      }
+    })();
   }
 
   /**
@@ -111,6 +161,7 @@ export class RemoteBroadcast {
   close(): void {
     this.#closing = true;
     this.#endListeners.clear();
+    this.#catalogListeners.clear();
     this.#broadcast.close();
     this.#request.close();
   }

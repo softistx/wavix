@@ -84,6 +84,7 @@ function fakeSession() {
   const ends: (() => void)[] = [];
   const peer = {
     onEnded: (fn: () => void) => ends.push(fn),
+    onCatalog: () => {},
     playAudio: () => ({ stats: () => ({ level: 0 }), close: () => log.push("audio closed") }),
     close: () => log.push("peer closed"),
   };

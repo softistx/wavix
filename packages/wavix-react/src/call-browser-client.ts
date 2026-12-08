@@ -23,6 +23,8 @@ export interface CallBrowserClientOptions {
   peerTimeoutMs?: number;
   /** `getUserMedia` constraints for the microphone (echo cancellation stays on by default). */
   audio?: MediaTrackConstraints;
+  /** `getUserMedia` constraints for the camera (default: 1280x720 ideal, 24 fps, front camera). */
+  camera?: MediaTrackConstraints;
 }
 
 /** What the call client needs of a `Session`; a seam for tests. */
@@ -32,9 +34,42 @@ export interface CallBrowserClientDeps {
   connect(options: ConnectOptions): Promise<CallSession>;
 }
 
-/** The microphone and the two audio contexts, kept across reconnects. */
+/** The camera, or a `camera-denied` / `camera-unavailable` error. */
+async function camera(constraints: MediaTrackConstraints | undefined): Promise<MediaStream> {
+  if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+    throw new CallSessionError("camera-unavailable", "this browser has no camera access");
+  }
+  try {
+    return await navigator.mediaDevices.getUserMedia({
+      video: {
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
+        frameRate: { ideal: 24 },
+        facingMode: "user",
+        ...constraints,
+      },
+    });
+  } catch (cause) {
+    const name = cause instanceof DOMException ? cause.name : "";
+    const denied = name === "NotAllowedError" || name === "SecurityError";
+    throw new CallSessionError(
+      denied ? "camera-denied" : "camera-unavailable",
+      denied ? "camera permission was refused" : `no usable camera (${name || "unknown"})`,
+      { cause },
+    );
+  }
+}
+
+/** The microphone, the camera when on, and the two audio contexts, kept across reconnects. */
 class BrowserMedia implements CallMedia {
   #released = false;
+  /** The camera stream while the camera is on; it outlives a reconnect. */
+  camera: MediaStream | undefined;
+  stopCamera(): void {
+    const stream = this.camera;
+    this.camera = undefined;
+    if (stream) for (const track of stream.getTracks()) track.stop();
+  }
   constructor(
     readonly stream: MediaStream,
     readonly contexts: Contexts,
@@ -43,6 +78,7 @@ class BrowserMedia implements CallMedia {
     if (this.#released) return;
     this.#released = true;
     runAll([
+      () => this.stopCamera(),
       () => {
         for (const track of this.stream.getTracks()) track.stop();
       },
@@ -167,6 +203,21 @@ async function open(
           );
         }
       },
+      onRemoteCamera: (on) => {
+        if (!closing) handlers.onPeerCamera?.(on);
+      },
+      onCameraError: (cause) => {
+        if (closing) return;
+        media.stopCamera();
+        handlers.onCameraError?.(
+          new CallSessionError("camera-unavailable", `the camera stopped: ${message(cause)}`, {
+            cause,
+          }),
+        );
+      },
+      onVideoError: () => {
+        // A decoding failure only blanks the other person's picture; audio goes on.
+      },
       onPlayoutError: (cause) => {
         if (!closing) {
           handlers.onClosed(new Error(`the audio decoder failed: ${message(cause)}`, { cause }));
@@ -208,6 +259,34 @@ async function open(
     localLevel: () => call.localLevel(),
     remoteLevel: () => call.remoteLevel(),
     playoutStats: () => call.playoutStats(),
+    setCamera: async (on) => {
+      if (!on) {
+        call.stopCamera();
+        media.stopCamera();
+        return;
+      }
+      if (call.cameraOn) return;
+      const stream = media.camera ?? (await camera(options.camera));
+      media.camera = stream;
+      try {
+        await call.startCamera(stream);
+      } catch (cause) {
+        media.stopCamera();
+        if (cause instanceof UnsupportedBrowserError) {
+          throw new CallSessionError("camera-unavailable", cause.message, { cause });
+        }
+        throw new CallSessionError(
+          "camera-unavailable",
+          `cannot encode the camera: ${message(cause)}`,
+          { cause },
+        );
+      }
+    },
+    localPreview: () => {
+      const stream = media.camera;
+      return stream ? new MediaStream(stream.getVideoTracks()) : undefined;
+    },
+    setRemoteCanvas: (canvas) => call.setRemoteCanvas(canvas),
     close: (keepMedia = false) => {
       closing = true;
       runAll([

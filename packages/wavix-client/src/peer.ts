@@ -1,7 +1,11 @@
+import type { CameraPublisher } from "./camera";
+import type { VideoCatalogEntry } from "./catalog";
+import type { LocalBroadcast } from "./local";
 import type { MicPublisher } from "./mic";
 import type { PlayoutStats, RemoteAudio, RemoteAudioOptions } from "./playback";
 import type { RemoteBroadcast } from "./remote";
 import type { Session } from "./session";
+import type { RemoteVideo, VideoStats } from "./video-playback";
 
 /** What a `PeerCall` needs of a `Session`; a seam for tests. */
 export type PeerSession = Pick<Session, "publish" | "subscribe" | "close">;
@@ -25,6 +29,12 @@ export interface PeerCallOptions {
   onPlayoutError?: (error: Error) => void;
   /** Called for every frame of the peer's voice as it arrives. */
   onFrame?: RemoteAudioOptions["onFrame"];
+  /** Called when the peer's catalog gains (true) or loses (false) a `video` entry. */
+  onRemoteCamera?: (on: boolean) => void;
+  /** The camera capture or its encoder failed: this side no longer publishes video. The call goes on. */
+  onCameraError?: (error: Error) => void;
+  /** The peer's video decoder failed: its picture stops. The call goes on. */
+  onVideoError?: (error: Error) => void;
 }
 
 /** A frame older than this no longer counts as the peer's voice (frames are 20 ms). */
@@ -59,9 +69,12 @@ function attempt(steps: readonly (() => unknown)[]): void {
  * and keeps them across a reconnect.
  *
  * The room is symmetric: either person may join first, and the one who joins
- * first waits in `waitForPeer`. A later release adds a camera as a second
- * published track and a second played track here, without changing this
- * surface.
+ * first waits in `waitForPeer`.
+ *
+ * Video is optional and never ends the call: `startCamera` publishes a camera
+ * stream as the `video` track (and says so in the catalog), `stopCamera` ends
+ * it, and the peer's picture is drawn on the canvas given to
+ * `setRemoteCanvas` while its catalog lists a camera.
  */
 export class PeerCall {
   readonly #session: PeerSession;
@@ -70,13 +83,24 @@ export class PeerCall {
   readonly #analyser: AnalyserNode;
   readonly #meter: MediaStreamAudioSourceNode;
   readonly #block: Float32Array<ArrayBuffer>;
+  readonly #local: Pick<LocalBroadcast, "publishCamera">;
+  #camera: CameraPublisher | undefined;
   #remote: RemoteBroadcast | undefined;
   #audio: RemoteAudio | undefined;
+  #video: RemoteVideo | undefined;
+  #canvas: HTMLCanvasElement | undefined;
+  #remoteEntry: VideoCatalogEntry | undefined;
   #lastFrameAt = Number.NEGATIVE_INFINITY;
   #closed = false;
   #leftListeners = new Set<() => void>();
 
-  private constructor(session: PeerSession, options: PeerCallOptions, mic: MicPublisher) {
+  private constructor(
+    session: PeerSession,
+    options: PeerCallOptions,
+    mic: MicPublisher,
+    local: Pick<LocalBroadcast, "publishCamera">,
+  ) {
+    this.#local = local;
     this.#session = session;
     this.#options = options;
     this.#mic = mic;
@@ -101,7 +125,7 @@ export class PeerCall {
       throw cause;
     }
     try {
-      return new PeerCall(session, options, mic);
+      return new PeerCall(session, options, mic, local);
     } catch (cause) {
       attempt([() => mic.stop(), () => local.close()]);
       throw cause;
@@ -131,11 +155,103 @@ export class PeerCall {
       },
       ...(this.#options.onPlayoutError ? { onError: this.#options.onPlayoutError } : {}),
     });
+    remote.onCatalog((catalog) => {
+      if (this.#closed) return;
+      const was = this.#remoteEntry !== undefined;
+      this.#remoteEntry = catalog.video;
+      this.#syncRemoteVideo();
+      if (was !== (catalog.video !== undefined)) {
+        this.#options.onRemoteCamera?.(catalog.video !== undefined);
+      }
+    });
     remote.onEnded(() => {
       if (this.#closed) return;
       for (const listener of this.#leftListeners) listener();
       this.#leftListeners.clear();
     });
+  }
+
+  /** Whether the peer's catalog lists a camera right now. */
+  get remoteCamera(): boolean {
+    return this.#remoteEntry !== undefined;
+  }
+
+  /**
+   * Draws the peer's camera on `canvas` while it is on (`null` stops drawing).
+   * Set it before or after the peer turns its camera on.
+   */
+  setRemoteCanvas(canvas: HTMLCanvasElement | null): void {
+    if (canvas === (this.#canvas ?? null)) return;
+    this.#video?.close();
+    this.#video = undefined;
+    this.#canvas = canvas ?? undefined;
+    this.#syncRemoteVideo();
+  }
+
+  /** What the peer's video did on this side, once it plays. */
+  videoStats(): VideoStats | undefined {
+    return this.#video?.stats();
+  }
+
+  #syncRemoteVideo(): void {
+    const entry = this.#remoteEntry;
+    const canvas = this.#canvas;
+    const remote = this.#remote;
+    if (!entry || !canvas || !remote || this.#closed) {
+      if (this.#video && !entry) {
+        this.#video.clear();
+        this.#video.close();
+        this.#video = undefined;
+      }
+      return;
+    }
+    if (this.#video) return;
+    try {
+      this.#video = remote.playVideo({
+        canvas,
+        config: entry,
+        onError: (error) => {
+          this.#video = undefined;
+          if (!this.#closed) this.#options.onVideoError?.(error);
+        },
+      });
+    } catch (error) {
+      this.#options.onVideoError?.(error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+
+  /**
+   * Publishes `stream`'s camera as the `video` track and lists it in the
+   * catalog. Rejects (and leaves the call as it was) when the browser cannot
+   * encode video or the stream has no camera. The caller owns the stream and
+   * stops its tracks. A camera already on is replaced.
+   */
+  async startCamera(stream: MediaStream): Promise<void> {
+    if (this.#closed) return;
+    this.#camera?.stop();
+    this.#camera = undefined;
+    const camera = await this.#local.publishCamera(stream, {
+      onError: (error) => {
+        if (this.#camera === camera) this.#camera = undefined;
+        if (!this.#closed) this.#options.onCameraError?.(error);
+      },
+    });
+    if (this.#closed) {
+      camera.stop();
+      return;
+    }
+    this.#camera = camera;
+  }
+
+  /** Stops publishing video: the group ends and the catalog drops `video`. The microphone is untouched. */
+  stopCamera(): void {
+    this.#camera?.stop();
+    this.#camera = undefined;
+  }
+
+  /** Whether this side is publishing video right now. */
+  get cameraOn(): boolean {
+    return this.#camera !== undefined;
   }
 
   /** Calls `listener` once when the peer's broadcast goes away (not when this side closes). */
@@ -171,6 +287,8 @@ export class PeerCall {
     this.#closed = true;
     this.#leftListeners.clear();
     attempt([
+      () => this.#camera?.stop(),
+      () => this.#video?.close(),
       () => this.#audio?.close(),
       () => this.#remote?.close(),
       () => this.#mic.stop(),

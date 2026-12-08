@@ -82,6 +82,12 @@ a limit off, except `max_sessions`).
 | `--max-sessions` | 256 | live sessions on the relay (`limit_refused{reason="relay-full"}`) |
 | `--trusted-proxy` | none | an IP or CIDR range, repeatable (`WAVIX_RELAY_TRUSTED_PROXIES`, comma separated; `trusted_proxies = [...]` in the file): WebSocket sessions from it skip the per-address rate (see below) |
 
+**Sizing for video.** The default of 256 kbit/s fits audio. A one-to-one call
+with video sends about 1.2 Mbit/s of picture on top of the voice, so a relay
+that serves it needs `WAVIX_RELAY_MAX_KBPS=1500` (or more) and tokens whose
+`lim.maxKbps` is not lower. The default is unchanged; raise it only where
+video is offered.
+
 **Behind a proxy.** The relay sees the peer address of the TCP connection, and
 the `moq-relay` library does not hand it the `X-Forwarded-For` header. Behind a
 TLS-terminating proxy or tunnel every WebSocket client therefore shows up with

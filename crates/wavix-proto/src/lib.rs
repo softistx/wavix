@@ -1,5 +1,6 @@
 //! Wire types shared by the Wavix relay and agent.
 
+mod catalog;
 mod events;
 mod header;
 mod token;
@@ -7,8 +8,12 @@ mod token_jwks;
 mod token_path;
 mod token_verify;
 
+pub use catalog::{AudioEntry, Catalog, VideoEntry};
 pub use events::{AgentState, Event, SpeechPhase, TranscriptKind};
-pub use header::{HEADER_LEN, HeaderError, ObjectHeader, SAMPLE_RATE};
+pub use header::{
+    HEADER_LEN, HeaderError, ObjectHeader, SAMPLE_RATE, VIDEO_HEADER_LEN, VIDEO_TIMESCALE,
+    VideoHeader,
+};
 pub use token::{Claims, DEFAULT_SESSION_SECS, Limits, MAX_LIFETIME_SECS, TOKEN_TYPE, TokenError};
 pub use token_jwks::{Jwks, JwksError, PublicKey};
 pub use token_path::{PathError, any_matches, path_matches, validate_path, validate_pattern};

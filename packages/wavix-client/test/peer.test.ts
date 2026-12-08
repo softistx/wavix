@@ -34,6 +34,7 @@ function world() {
     onEnded: (listener: () => void) => {
       endPeer = listener;
     },
+    onCatalog: () => {},
     close: () => log.push("remote-close"),
   };
   let announced: (() => void) | undefined;
