@@ -1,5 +1,11 @@
 # @softistx/wavix-server
 
+## 0.2.0
+
+### Minor Changes
+
+- d746aef: Add one-to-one audio calls: `mintCallTokens` and `callRoom` (server), `PeerCall` (client) and `useCall` (react), with the relay's grants checked so neither person can publish as, or listen to, anyone but the other.
+
 ## 0.1.0
 
 ### Minor Changes
