@@ -19,14 +19,18 @@ fn open() -> Limits {
     }
 }
 
-/// Publishes `broadcast` with the agent's grants and keeps writing frames to
-/// its `audio` track, so a subscriber that is allowed to see it gets one.
-async fn agent_publishing(
+/// `sub` publishes the broadcast `name` with the grants `pubs`/`subs` and keeps
+/// writing frames to its `audio` track, so a subscriber that is allowed to see
+/// it gets one.
+async fn publishing(
     h: &Harness,
+    sub: &str,
     pubs: &[&str],
+    subs: &[&str],
+    name: &str,
 ) -> (moq_tokio::Connection, tokio::task::JoinHandle<()>) {
-    let url = h.url(&h.token_with("agent", pubs, &["u-1"]));
-    let (session, broadcast, track) = publisher(&url, "agent").await.expect("agent connects");
+    let url = h.url(&h.token_with(sub, pubs, subs));
+    let (session, broadcast, track) = publisher(&url, name).await.expect("publisher connects");
     let writer = tokio::spawn(async move {
         let _keep = broadcast;
         loop {
@@ -39,9 +43,17 @@ async fn agent_publishing(
     (session, writer)
 }
 
-/// Whether a user holding `subs` receives a frame of the broadcast `agent`.
-async fn hears_the_agent(h: &Harness, subs: &[&str]) -> bool {
-    let url = h.url(&h.token_with("u-1", &["u-1"], subs));
+/// The agent's token publishes the broadcast `agent` and subscribes to the user.
+async fn agent_publishing(
+    h: &Harness,
+    pubs: &[&str],
+) -> (moq_tokio::Connection, tokio::task::JoinHandle<()>) {
+    publishing(h, "agent", pubs, &["u-1"], "agent").await
+}
+
+/// Whether `sub`, holding `pubs`/`subs`, receives a frame of the broadcast `name`.
+async fn hears(h: &Harness, sub: &str, pubs: &[&str], subs: &[&str], name: &'static str) -> bool {
+    let url = h.url(&h.token_with(sub, pubs, subs));
     let origin = moq_tokio::origin::spawn();
     let consumer = origin.consume();
     let Ok(Ok(session)) = tokio::time::timeout(
@@ -59,7 +71,7 @@ async fn hears_the_agent(h: &Harness, subs: &[&str]) -> bool {
     let heard = tokio::time::timeout(Duration::from_secs(4), async {
         let mut tries = 0;
         let broadcast = loop {
-            match consumer.request_broadcast("agent").await {
+            match consumer.request_broadcast(name).await {
                 Ok(b) => break b,
                 Err(_) if tries < 12 => {
                     tries += 1;
@@ -82,6 +94,11 @@ async fn hears_the_agent(h: &Harness, subs: &[&str]) -> bool {
     heard
 }
 
+/// Whether a user holding `subs` receives a frame of the broadcast `agent`.
+async fn hears_the_agent(h: &Harness, subs: &[&str]) -> bool {
+    hears(h, "u-1", &["u-1"], subs, "agent").await
+}
+
 #[tokio::test]
 async fn the_guides_grants_let_the_user_hear_the_agent() {
     let h = start(open()).await;
@@ -101,4 +118,33 @@ async fn a_pattern_under_agent_does_not_cover_the_broadcast_named_agent() {
     let h2 = start(open()).await;
     let (_agent, _writer) = agent_publishing(&h2, &["agent/*"]).await;
     assert!(!hears_the_agent(&h2, &["agent"]).await);
+}
+
+// One-to-one calls: `mintCallTokens` gives each person `pubs: [u-<me>]` and
+// `subs: [u-<peer>]` in the room.
+
+#[tokio::test]
+async fn a_caller_hears_the_peer_they_are_granted() {
+    let h = start(open()).await;
+    let (_bob, _writer) = publishing(&h, "u-bob", &["u-bob"], &["u-alice"], "u-bob").await;
+    assert!(hears(&h, "u-alice", &["u-alice"], &["u-bob"], "u-bob").await);
+}
+
+#[tokio::test]
+async fn a_caller_cannot_publish_as_the_peer() {
+    let h = start(open()).await;
+    // Alice holds `pubs: [u-alice]` and tries to announce the broadcast `u-bob`.
+    // Bob, who listens for `u-bob`, must not hear her.
+    let (_alice, _writer) = publishing(&h, "u-alice", &["u-alice"], &["u-bob"], "u-bob").await;
+    assert!(!hears(&h, "u-bob", &["u-bob"], &["u-bob"], "u-bob").await);
+}
+
+#[tokio::test]
+async fn a_caller_cannot_subscribe_to_a_third_person() {
+    let h = start(open()).await;
+    let (_carol, _writer) = publishing(&h, "u-carol", &["u-carol"], &["u-alice"], "u-carol").await;
+    // Control: a listener granted `u-carol` hears her.
+    assert!(hears(&h, "u-dave", &["u-dave"], &["u-carol"], "u-carol").await);
+    // Alice is granted `u-bob` only.
+    assert!(!hears(&h, "u-alice", &["u-alice"], &["u-bob"], "u-carol").await);
 }

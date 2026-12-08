@@ -157,6 +157,50 @@ It reads the provider's session; pass `{ session: voice.levels }` to use it
 without a provider, `{ enabled: false }` to stop the animation loop, and
 `{ releaseMs }` to tune the fall. Only the component that calls it re-renders.
 
+## `useCall(options)`: a one-to-one call
+
+`useCall` is for a call between two people (the agent hooks above are for a
+voice agent). Mint each person's tokens with `mintCallTokens` on your API;
+ringing, accepting and declining are your application's own signalling. Call
+`join()` from a click on both sides once the call is accepted.
+
+```tsx
+import { useCall } from "@softistx/wavix-react";
+
+function CallScreen({ callId, me, peer }: { callId: string; me: string; peer: string }) {
+  const call = useCall({
+    // Called for every connection attempt, a reconnect included (tokens are single use).
+    getCredentials: ({ reconnect }) =>
+      fetch(`/api/calls/${callId}/credentials?reconnect=${reconnect}`).then((r) => r.json()),
+  });
+
+  if (call.state === "idle") return <button onClick={() => void call.join()}>Join</button>;
+  return (
+    <div>
+      <p>{call.state}</p>
+      <Meter local={call.localLevel} remote={call.remoteLevel} /> {/* your component */}
+      <button onClick={call.toggleMute}>{call.muted ? "Unmute" : "Mute"}</button>
+      <button onClick={call.hangUp}>Hang up</button>
+    </div>
+  );
+}
+```
+
+`getCredentials` returns `{ url, token, certificateFingerprint?, root?, me, peer }`.
+`state` is `idle`, `connecting`, `waiting-peer`, `live`, `reconnecting`,
+`ended` or `error`. The first person in sits in `waiting-peer` (60 s by default,
+then `error` with code `peer-timeout`). When the other broadcast goes away the call
+ends with `endReason: "peer-left"`; a dropped link reconnects (twice by default,
+`reconnect: { attempts, delayMs }`) and asks `getCredentials` again. The microphone
+stays open across a reconnect and is released when the call ends or the component
+unmounts. Error codes: `get-credentials-failed`, `mic-denied`, `mic-unavailable`,
+`unsupported-browser`, `connect-failed`, `peer-timeout`, `connection-lost`.
+
+Also returned: `muted`, `setMuted`, `toggleMute`, `transport`, `reconnects`,
+`error`, `endReason`, `localLevel` and `remoteLevel` (0 to 1, animation-frame rate
+while in the room). For tests, pass a fake `client` (a `CallClient`) as for
+`useVoiceSession`.
+
 ## `VoiceSessionProvider`
 
 Lets `useAudioLevel` find the session of a `useVoiceSession` below the same

@@ -1,0 +1,224 @@
+import {
+  assertBrowserSupport,
+  type ConnectOptions,
+  PeerCall,
+  type PeerSession,
+  Session,
+  UnsupportedBrowserError,
+} from "@softistx/wavix-client";
+import { asVoiceError, type Contexts, createContexts, microphone, runAll } from "./browser-client";
+import {
+  type CallClient,
+  type CallConnection,
+  type CallCredentials,
+  type CallErrorCode,
+  type CallHandlers,
+  type CallMedia,
+  CallSessionError,
+} from "./call-types";
+import { VoiceSessionError } from "./types";
+
+export interface CallBrowserClientOptions {
+  /** How long to wait for the other person to join (default 60 000 ms). */
+  peerTimeoutMs?: number;
+  /** `getUserMedia` constraints for the microphone (echo cancellation stays on by default). */
+  audio?: MediaTrackConstraints;
+}
+
+/** What the call client needs of a `Session`; a seam for tests. */
+export type CallSession = PeerSession & Pick<Session, "info" | "closed">;
+
+export interface CallBrowserClientDeps {
+  connect(options: ConnectOptions): Promise<CallSession>;
+}
+
+/** The microphone and the two audio contexts, kept across reconnects. */
+class BrowserMedia implements CallMedia {
+  #released = false;
+  constructor(
+    readonly stream: MediaStream,
+    readonly contexts: Contexts,
+  ) {}
+  release(): void {
+    if (this.#released) return;
+    this.#released = true;
+    runAll([
+      () => {
+        for (const track of this.stream.getTracks()) track.stop();
+      },
+      () => this.contexts.playout.close(),
+      () => this.contexts.capture.close(),
+    ]);
+  }
+}
+
+const SHARED_CODES: ReadonlySet<string> = new Set<CallErrorCode>([
+  "mic-denied",
+  "mic-unavailable",
+  "unsupported-browser",
+  "connect-failed",
+]);
+
+/** Maps what the voice helpers and the client package throw onto the call's error codes. */
+function asCallError(cause: unknown): unknown {
+  const mapped = asVoiceError(cause);
+  if (mapped instanceof VoiceSessionError && SHARED_CODES.has(mapped.code)) {
+    return new CallSessionError(mapped.code as CallErrorCode, mapped.message, { cause });
+  }
+  return mapped;
+}
+
+/** The real `CallClient`, over `@softistx/wavix-client`. */
+export function createCallBrowserClient(options: CallBrowserClientOptions = {}): CallClient {
+  return createCallClient(
+    { connect: (connectOptions) => Session.connect(connectOptions) },
+    options,
+  );
+}
+
+/** `createCallBrowserClient` over a given `Session` factory, for tests. */
+export function createCallClient(
+  deps: CallBrowserClientDeps,
+  options: CallBrowserClientOptions = {},
+): CallClient {
+  return {
+    async connect(getCredentials, handlers, reuse) {
+      const { signal } = handlers;
+      let media: BrowserMedia;
+      if (reuse) {
+        media = reuse as BrowserMedia;
+      } else {
+        // Everything up to the first `await` runs inside the user gesture.
+        let contexts: Contexts;
+        try {
+          assertBrowserSupport();
+          contexts = createContexts();
+        } catch (cause) {
+          throw asCallError(cause);
+        }
+        try {
+          media = new BrowserMedia(await microphone(options.audio), contexts);
+        } catch (cause) {
+          runAll([() => contexts.playout.close(), () => contexts.capture.close()]);
+          throw asCallError(cause);
+        }
+      }
+      try {
+        signal.throwIfAborted();
+        const credentials = await getCredentials();
+        signal.throwIfAborted();
+        const connection = await open(deps, credentials, media, handlers, options);
+        if (signal.aborted) {
+          connection.close(true);
+          throw signal.reason;
+        }
+        return connection;
+      } catch (cause) {
+        // Reused media belongs to the controller, which releases it.
+        if (!reuse) media.release();
+        throw cause;
+      }
+    },
+  };
+}
+
+async function open(
+  deps: CallBrowserClientDeps,
+  credentials: CallCredentials,
+  media: BrowserMedia,
+  handlers: CallHandlers,
+  options: CallBrowserClientOptions,
+): Promise<CallConnection> {
+  const { signal } = handlers;
+  const connectOptions: ConnectOptions = {
+    url: credentials.url,
+    ...(credentials.token ? { token: credentials.token } : {}),
+    ...(credentials.certificateFingerprint
+      ? { certificateFingerprint: credentials.certificateFingerprint }
+      : {}),
+  };
+  let session: CallSession;
+  try {
+    session = await deps.connect(connectOptions);
+  } catch (cause) {
+    throw new CallSessionError("connect-failed", `could not reach the relay: ${message(cause)}`, {
+      cause,
+    });
+  }
+  const root = (credentials.root ?? new URL(credentials.url).pathname).replace(/^\/+|\/+$/g, "");
+  let closing = false;
+  session.closed.then((reason) => {
+    if (!closing) handlers.onClosed(reason);
+  });
+
+  let call: PeerCall;
+  try {
+    call = await PeerCall.join(session, {
+      root,
+      me: credentials.me,
+      peer: credentials.peer,
+      stream: media.stream,
+      playoutContext: media.contexts.playout,
+      captureContext: media.contexts.capture,
+      onError: (cause) => {
+        if (!closing) {
+          handlers.onClosed(
+            new Error(`the microphone encoder failed: ${message(cause)}`, { cause }),
+          );
+        }
+      },
+      onPlayoutError: (cause) => {
+        if (!closing) {
+          handlers.onClosed(new Error(`the audio decoder failed: ${message(cause)}`, { cause }));
+        }
+      },
+    });
+  } catch (cause) {
+    closing = true;
+    runAll([() => session.close()]);
+    if (cause instanceof UnsupportedBrowserError) throw asCallError(cause);
+    throw new CallSessionError(
+      "mic-unavailable",
+      `cannot encode the microphone: ${message(cause)}`,
+      { cause },
+    );
+  }
+
+  call.onPeerLeft(() => {
+    if (!closing) handlers.onPeerLeft();
+  });
+  const waiting = new AbortController();
+  const timeout = AbortSignal.timeout(options.peerTimeoutMs ?? 60_000);
+  call.waitForPeer(AbortSignal.any([signal, timeout, waiting.signal])).then(
+    () => {
+      if (!closing) handlers.onPeerJoined();
+    },
+    (cause) => {
+      if (closing || signal.aborted) return;
+      if (timeout.aborted) handlers.onPeerTimeout();
+      else
+        handlers.onClosed(new Error(`waiting for the peer failed: ${message(cause)}`, { cause }));
+    },
+  );
+
+  return {
+    transport: session.info,
+    media,
+    setMuted: (muted) => call.setMuted(muted),
+    localLevel: () => call.localLevel(),
+    remoteLevel: () => call.remoteLevel(),
+    playoutStats: () => call.playoutStats(),
+    close: (keepMedia = false) => {
+      closing = true;
+      runAll([
+        () => waiting.abort(),
+        () => call.close(),
+        () => (keepMedia ? undefined : media.release()),
+      ]);
+    },
+  };
+}
+
+function message(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}

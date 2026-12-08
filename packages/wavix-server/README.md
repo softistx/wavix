@@ -111,6 +111,31 @@ Without `reply` it echoes what it heard; `errorCode` makes every turn fail
 with that code; `deltaDelayMs` spaces the deltas; `brain.requests` and
 `brain.aborted` tell what it received.
 
+## Mint a call's tokens
+
+For a one-to-one call, `mintCallTokens` mints the pair of tokens one caller
+needs. The room is `c-<callId>`; each person may publish only their own
+broadcast (`u-<me>`) and subscribe only to the other's (`u-<peer>`), so neither
+can speak as the other or listen in on a third person.
+
+```ts
+import { callRoom, mintCallTokens } from "@softistx/wavix-server";
+
+// In your API, once per person and per connection attempt (a token is single use).
+const tokens = await mintCallTokens(minter, {
+  callId: "42",
+  me: "alice",
+  peer: "bob",
+  lim: { maxKbps: 64 }, // optional
+});
+// tokens.token         -> { webtransport, websocket }
+// tokens.room          -> "c-42" (same as callRoom("42"))
+// tokens.self          -> "u-alice", tokens.peerBroadcast -> "u-bob"
+```
+
+Ids are 1 to 60 characters from `A-Z a-z 0-9 . _ : @ -`; `me` and `peer` must differ.
+Ringing, accepting and declining stay in your application.
+
 ## Key file
 
 A JSON JWK `{ "kty": "OKP", "crv": "Ed25519", "d": "...", "x": "..." }` with
@@ -175,6 +200,7 @@ try {
 | Export | What it is |
 | --- | --- |
 | `createMinter`, `Minter`, `MinterOptions`, `MintInput`, `PublicJwk`, `TransportTokens` | mint tokens and publish the public key |
+| `mintCallTokens`, `callRoom`, `CallTokenInput`, `CallTokens` | the tokens for one side of a one-to-one call |
 | `generateKeyFile` | write a new private key file (mode 0600, never overwrites) |
 | `verifyToken`, `VerifyOptions`, `DEFAULT_SKEW_SECONDS`, `TokenError`, `RefusalReason` | check a token as the relay does |
 | `Claims`, `Limits`, `MAX_LIFETIME_SECONDS`, `TOKEN_TYPE`, `rootPath` | the token's shape and the path a client dials |

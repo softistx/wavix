@@ -139,6 +139,32 @@ void session.closed.then((reason) => {
 });
 ```
 
+## A one-to-one call: `PeerCall`
+
+`PeerCall` publishes your microphone as `<root>/<me>` and plays the other
+person's `<root>/<peer>` once it is announced. It owns the session (closing the
+call closes it) but not the stream or the audio contexts, so a reconnect can
+reuse them.
+
+```ts
+import { PeerCall, Session } from "@softistx/wavix-client";
+
+const session = await Session.connect({ url, token });
+const call = await PeerCall.join(session, {
+  root: "wavix/my-app/c-42",
+  me: "u-alice",
+  peer: "u-bob",
+  stream, // from getUserMedia
+  playoutContext: new AudioContext(),
+  captureContext: new AudioContext(),
+});
+call.onPeerLeft(() => call.close());
+await call.waitForPeer(AbortSignal.timeout(60_000)); // resolves once the peer is playing
+call.setMuted(true);
+call.localLevel(); // 0 to 1
+call.remoteLevel(); // 0 to 1, counted only while frames keep arriving
+```
+
 ## Events and exports
 
 The agent publishes JSON messages on the `events` track (`state`, `transcript`,
@@ -168,6 +194,7 @@ parseEvent({ type: "nope" }); // undefined
 | `LocalBroadcast`, `MicPublisher`, `MicOptions` | what `publish` returns and the microphone publisher it makes |
 | `RemoteBroadcast`, `RemoteAudio`, `RemoteAudioOptions`, `PlayoutStats`, `ReceivedFrame` | what `subscribe` returns and the playback of its `audio` track |
 | `Playout`, `PlayoutOptions`, `PlayoutSlot` | the pure jitter-buffer scheduler |
+| `PeerCall`, `PeerCallOptions`, `PeerSession` | a one-to-one call over a session |
 | `parseEvent`, `WavixEvent`, `AgentState` | the `events` track messages |
 | `WEBSOCKET_DELAY_MS`, `TransportInfo`, `TransportName`, `TransportTokens`, `FallbackReason` | the transport race |
 | `assertBrowserSupport`, `UnsupportedBrowserError` | the browser check |
