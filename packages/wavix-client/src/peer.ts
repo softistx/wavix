@@ -93,6 +93,7 @@ export class PeerCall {
   #lastFrameAt = Number.NEGATIVE_INFINITY;
   #closed = false;
   #leftListeners = new Set<() => void>();
+  #stopWaiting: (() => void) | undefined;
 
   private constructor(
     session: PeerSession,
@@ -133,8 +134,11 @@ export class PeerCall {
   }
 
   /**
-   * Resolves once the peer's broadcast is announced and its voice is playing.
-   * Rejects with the signal's reason when `signal` aborts first.
+   * Resolves once the peer is really present: its broadcast is announced and
+   * its first catalog or audio frame has arrived. A subscription handle alone
+   * never counts, since a relay may answer it before anyone has joined.
+   * Rejects with the signal's reason when `signal` aborts first, and resolves
+   * quietly when the call is closed meanwhile.
    */
   async waitForPeer(signal?: AbortSignal): Promise<void> {
     const remote = await this.#session.subscribe(
@@ -147,16 +151,23 @@ export class PeerCall {
       return;
     }
     this.#remote = remote;
+    let present!: () => void;
+    const arrived = new Promise<void>((resolve) => {
+      present = resolve;
+    });
+    this.#stopWaiting = present;
     this.#audio = remote.playAudio({
       context: this.#options.playoutContext,
       onFrame: (frame) => {
         this.#lastFrameAt = frame.receivedAt;
+        present();
         this.#options.onFrame?.(frame);
       },
       ...(this.#options.onPlayoutError ? { onError: this.#options.onPlayoutError } : {}),
     });
     remote.onCatalog((catalog) => {
       if (this.#closed) return;
+      present();
       const was = this.#remoteEntry !== undefined;
       this.#remoteEntry = catalog.video;
       this.#syncRemoteVideo();
@@ -169,6 +180,23 @@ export class PeerCall {
       for (const listener of this.#leftListeners) listener();
       this.#leftListeners.clear();
     });
+    let onAbort: (() => void) | undefined;
+    const aborted = new Promise<never>((_, reject) => {
+      if (!signal) return;
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      await Promise.race([arrived, aborted]);
+    } catch (cause) {
+      attempt([() => this.#audio?.close(), () => this.#remote?.close()]);
+      this.#audio = undefined;
+      this.#remote = undefined;
+      throw cause;
+    } finally {
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
+      this.#stopWaiting = undefined;
+    }
   }
 
   /** Whether the peer's catalog lists a camera right now. */
@@ -285,6 +313,7 @@ export class PeerCall {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.#stopWaiting?.();
     this.#leftListeners.clear();
     attempt([
       () => this.#camera?.stop(),
