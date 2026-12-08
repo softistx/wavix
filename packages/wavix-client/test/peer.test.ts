@@ -24,6 +24,8 @@ function world() {
 
   let endPeer: () => void = () => {};
   let peerLevel = 0;
+  let catalogReady = true;
+  let catalogListener: ((catalog: object) => void) | undefined;
   let onFrame: ((frame: { receivedAt: number }) => void) | undefined;
   const remote = {
     playAudio: (options: { onFrame?: typeof onFrame }) => {
@@ -34,7 +36,10 @@ function world() {
     onEnded: (listener: () => void) => {
       endPeer = listener;
     },
-    onCatalog: () => {},
+    onCatalog: (listener: (catalog: object) => void) => {
+      catalogListener = listener;
+      if (catalogReady) listener({});
+    },
     close: () => log.push("remote-close"),
   };
   let announced: (() => void) | undefined;
@@ -72,6 +77,12 @@ function world() {
       playoutContext,
     },
     announce: () => announced?.(),
+    /** The relay answers at once, before the peer has published anything. */
+    blind: () => {
+      catalogReady = false;
+      announced?.();
+    },
+    sendCatalog: () => catalogListener?.({}),
     endPeer: () => endPeer(),
     setMic: (v: number) => {
       rmsValue = v;
@@ -95,6 +106,51 @@ describe("PeerCall", () => {
     w.announce();
     await waiting;
     expect(w.log).toContain("play");
+  });
+
+  test("a subscription alone is not the peer: waits for its first catalog", async () => {
+    const w = world();
+    const call = await PeerCall.join(w.session, w.options);
+    let joined = false;
+    const waiting = call.waitForPeer().then(() => {
+      joined = true;
+    });
+    await tick();
+    w.blind();
+    await tick(20);
+    expect(joined).toBe(false);
+    w.sendCatalog();
+    await waiting;
+    expect(joined).toBe(true);
+  });
+
+  test("a subscription alone is not the peer: its first audio frame counts", async () => {
+    const w = world();
+    const call = await PeerCall.join(w.session, w.options);
+    let joined = false;
+    const waiting = call.waitForPeer().then(() => {
+      joined = true;
+    });
+    await tick();
+    w.blind();
+    await tick(20);
+    expect(joined).toBe(false);
+    w.setPeer(0.1);
+    await waiting;
+    expect(joined).toBe(true);
+  });
+
+  test("aborting while the subscription is active but silent rejects and releases it", async () => {
+    const w = world();
+    const call = await PeerCall.join(w.session, w.options);
+    const abort = new AbortController();
+    const waiting = call.waitForPeer(abort.signal);
+    await tick();
+    w.blind();
+    await tick(10);
+    abort.abort(new Error("timeout"));
+    await expect(waiting).rejects.toThrow("timeout");
+    expect(w.log).toContain("remote-close");
   });
 
   test("reports peer-left once, never for my own close", async () => {

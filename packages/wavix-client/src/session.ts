@@ -122,9 +122,16 @@ export class Session {
     return new LocalBroadcast(this.#publishOrigin.createBroadcast(Moq.Path.from(path)));
   }
 
-  /** Waits for the broadcast at `path` to be announced and returns its reader. */
+  /**
+   * Waits for the broadcast at `path` to be announced and returns its reader.
+   * It asks for a routed announcement (`announced: true`): without it the first
+   * attached session may answer with a blind subscription, active before the
+   * publisher has joined. Where discovery is unavailable the library falls
+   * back to a blind subscription, so callers that must know the publisher is
+   * there wait for its first catalog or frame too (`PeerCall.waitForPeer`).
+   */
   async subscribe(path: string, signal?: AbortSignal): Promise<RemoteBroadcast> {
-    const request = this.#consumeOrigin.request(Moq.Path.from(path));
+    const request = this.#consumeOrigin.request(Moq.Path.from(path), { announced: true });
     for (;;) {
       signal?.throwIfAborted();
       const active = request.active.peek();
