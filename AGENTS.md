@@ -77,6 +77,17 @@ Every PR runs, on its head commit:
 - A latency-sensitive change states the echo or first-audio figures it
   measured with the `examples/` page.
 
+Browser runs are local scripts, never run in CI; each one's header says what it
+needs (a built relay, `PLAYWRIGHT_CORE` and `CHROMIUM`) and what it checks:
+
+- `scripts/e2e-agent-browser.ts`: a voice session with the agent.
+- `scripts/e2e-peer-call-browser.ts`: a one-to-one call between two browser
+  contexts through a local relay (throwaway key and JWKS), on WebTransport,
+  the WebSocket fallback and both mixed, through `PeerCall` and through
+  wavix-react's call controller (whose capture runs with processing off, so
+  the microphone is 44.1 kHz stereo). `ONLY=<part of a case name>` runs a few
+  cases; `RUST_LOG=moq_relay=debug` shows the relay's announces.
+
 CI (`.github/workflows/ci.yml`) runs the same steps on a pull request into
 `develop` or `feat/**` only, never on a push. Model downloads and browser runs never happen in CI.
 
