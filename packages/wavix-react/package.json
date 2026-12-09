@@ -1,6 +1,6 @@
 {
   "name": "@softistx/wavix-react",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "React hooks for Wavix: a live voice session, its transcript, mute and audio levels",
   "license": "MIT",
   "repository": {
