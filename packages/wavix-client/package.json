@@ -1,6 +1,6 @@
 {
   "name": "@softistx/wavix-client",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Browser session for Wavix: connect, publish the mic, play remote audio, events",
   "license": "MIT",
   "repository": {
