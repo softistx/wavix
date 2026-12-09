@@ -180,7 +180,9 @@ async function open(
       cause,
     });
   }
-  const root = (credentials.root ?? new URL(credentials.url).pathname).replace(/^\/+|\/+$/g, "");
+  // The relay roots a session at the room it was dialled at, so names are
+  // relative to it: the default is "" and `credentials.root` only adds a prefix.
+  const root = (credentials.root ?? "").replace(/^\/+|\/+$/g, "");
   let closing = false;
   session.closed.then((reason) => {
     if (!closing) handlers.onClosed(reason);
@@ -190,7 +192,7 @@ async function open(
   let audio: RemoteAudio | undefined;
   let agent: RemoteBroadcast | undefined;
   try {
-    const local = session.publish(`${root}/${credentials.user}`);
+    const local = session.publish(under(root, credentials.user));
     mic = await local
       .publishMic(stream, {
         context: contexts.capture,
@@ -213,7 +215,7 @@ async function open(
 
     const waitFor = AbortSignal.timeout(options.agentTimeoutMs ?? 15_000);
     agent = await session
-      .subscribe(`${root}/${credentials.agent ?? "agent"}`, AbortSignal.any([signal, waitFor]))
+      .subscribe(under(root, credentials.agent ?? "agent"), AbortSignal.any([signal, waitFor]))
       .catch((cause) => {
         if (waitFor.aborted && !signal.aborted) {
           throw new VoiceSessionError("agent-timeout", "the agent did not join the room", {
@@ -281,6 +283,11 @@ async function open(
     runAll([() => audio?.close(), () => agent?.close(), () => mic?.stop(), () => session.close()]);
     throw cause;
   }
+}
+
+/** A broadcast name under an optional root: `""` gives the bare name. */
+function under(root: string, name: string): string {
+  return root === "" ? name : `${root}/${name}`;
 }
 
 function message(cause: unknown): string {

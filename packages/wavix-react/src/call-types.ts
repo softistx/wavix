@@ -22,7 +22,11 @@ export interface CallCredentials {
   token?: string | TransportTokens;
   /** Hex SHA-256 of a self-signed relay certificate (dev only). */
   certificateFingerprint?: string;
-  /** The room's broadcast root, `wavix/<app>/<room>`. Default: the path of `url`. */
+  /**
+   * A prefix for the broadcast names, relative to the room the relay URL
+   * dials. Default `""`: the names are `<user>` and `<agent>`, which the
+   * token's grant is relative to. Never the room path itself.
+   */
   root?: string;
   /** The broadcast this person publishes under the root (`self` of `mintCallTokens`, e.g. `u-alice`). */
   me: string;

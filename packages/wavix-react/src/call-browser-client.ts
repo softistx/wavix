@@ -181,7 +181,9 @@ async function open(
       cause,
     });
   }
-  const root = (credentials.root ?? new URL(credentials.url).pathname).replace(/^\/+|\/+$/g, "");
+  // The relay roots a session at the room it was dialled at, so names are
+  // relative to it: the default is "" and `credentials.root` only adds a prefix.
+  const root = (credentials.root ?? "").replace(/^\/+|\/+$/g, "");
   let closing = false;
   session.closed.then((reason) => {
     if (!closing) handlers.onClosed(reason);

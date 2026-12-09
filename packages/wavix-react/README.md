@@ -79,7 +79,7 @@ const voice = useVoiceSession({
 | --- | --- |
 | `url` | the relay's https URL |
 | `token` | from `mintForTransports` (or `mint`); omit against a dev relay |
-| `root` | the room's broadcast root, `wavix/<app>/<room>` (default: the path of `url`) |
+| `root` | a prefix under the dialled room for the broadcast names (default `""`: names are relative to the room `url` dials; never the room path itself) |
 | `user` | the broadcast the user publishes under the root, e.g. `u-42` |
 | `agent` | the agent's broadcast (default `agent`) |
 | `certificateFingerprint` | hex SHA-256 of a self-signed certificate (dev only) |

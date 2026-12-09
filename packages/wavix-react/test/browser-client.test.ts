@@ -9,6 +9,7 @@ const saved: Record<string, unknown> = {};
 const mediaDevices = Object.getOwnPropertyDescriptor(globalThis.navigator, "mediaDevices");
 
 const log: string[] = [];
+const paths: string[] = [];
 let contextCount = 0;
 
 class FakeContext {
@@ -63,6 +64,7 @@ beforeEach(() => {
   for (const name of NAMES) saved[name] = g[name];
   for (const name of NAMES) g[name] = name === "AudioContext" ? FakeContext : class {};
   log.length = 0;
+  paths.length = 0;
   contextCount = 0;
 });
 afterEach(() => {
@@ -108,13 +110,17 @@ function fakeSession(opts: { playClose?: () => void } = {}) {
   const session = {
     info: { transport: "webtransport", connectMs: 1 },
     closed: new Promise<Error | null>(() => {}),
-    publish: () => ({
+    publish: (path: string) => ({
       publishMic: async (_stream: unknown, options: { onError?: (e: Error) => void }) => {
+        paths.push(`publish ${path}`);
         if (options.onError) ctl.micFail = options.onError;
         return { stop: () => log.push("mic stopped") };
       },
     }),
-    subscribe: async () => agent,
+    subscribe: async (path: string) => {
+      paths.push(`subscribe ${path}`);
+      return agent;
+    },
     close: () => log.push("session closed"),
   };
   return { session: session as unknown as SessionLike, ctl };
@@ -169,6 +175,21 @@ describe("createClient", () => {
     expect((failure as VoiceSessionError).code).toBe("connect-failed");
     expect(log).toContain("track stopped");
     expect(log.filter((l) => l.startsWith("context"))).toHaveLength(2);
+  });
+
+  test("the names are relative to the room the URL dials (no root by default)", async () => {
+    useMic(Promise.resolve(fakeStream()));
+    const client = createClient({ connect: async () => fakeSession().session }, {});
+    const connection = await client.connect(async () => credentials(1), handlers().value);
+    expect(paths).toEqual(["publish u-1", "subscribe agent"]);
+    connection.close();
+    paths.length = 0;
+    const prefixed = await client.connect(
+      async () => ({ ...credentials(1), root: "sub" }),
+      handlers().value,
+    );
+    expect(paths).toEqual(["publish sub/u-1", "subscribe sub/agent"]);
+    prefixed.close();
   });
 
   test("close runs every step in order, even when one throws, and stops the microphone", async () => {

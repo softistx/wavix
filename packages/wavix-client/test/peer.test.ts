@@ -95,6 +95,18 @@ function world() {
 }
 
 describe("PeerCall", () => {
+  test("an empty root publishes and subscribes the bare names (relative to the dialled room)", async () => {
+    const w = world();
+    const call = await PeerCall.join(w.session, { ...w.options, root: "" });
+    expect(w.log).toContain("publish u-a");
+    const waiting = call.waitForPeer();
+    await tick();
+    expect(w.subscribed).toEqual(["u-b"]);
+    w.announce();
+    await waiting;
+    call.close();
+  });
+
   test("publishes my broadcast, then subscribes to the peer's and plays it", async () => {
     const w = world();
     const call = await PeerCall.join(w.session, w.options);
