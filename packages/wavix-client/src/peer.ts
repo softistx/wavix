@@ -11,7 +11,7 @@ import type { RemoteVideo, VideoStats } from "./video-playback";
 export type PeerSession = Pick<Session, "publish" | "subscribe" | "close">;
 
 export interface PeerCallOptions {
-  /** The room's broadcast root, `wavix/<app>/<room>` (the path of the relay URL). */
+  /** A prefix under the dialled room, `""` for none: names are relative to the room the relay roots the session at. */
   root: string;
   /** The broadcast this side publishes under the root, e.g. `u-alice`. */
   me: string;
@@ -39,6 +39,11 @@ export interface PeerCallOptions {
 
 /** A frame older than this no longer counts as the peer's voice (frames are 20 ms). */
 const PEER_SILENCE_MS = 120;
+
+/** A broadcast name under an optional root: `""` gives the bare name. */
+function under(root: string, name: string): string {
+  return root === "" ? name : `${root}/${name}`;
+}
 
 function rms(analyser: AnalyserNode, block: Float32Array<ArrayBuffer>): number {
   analyser.getFloatTimeDomainData(block);
@@ -114,7 +119,7 @@ export class PeerCall {
 
   /** Publishes the microphone as `<root>/<me>`. Does not wait for the peer. */
   static async join(session: PeerSession, options: PeerCallOptions): Promise<PeerCall> {
-    const local = session.publish(`${options.root}/${options.me}`);
+    const local = session.publish(under(options.root, options.me));
     let mic: MicPublisher;
     try {
       mic = await local.publishMic(options.stream, {
@@ -142,7 +147,7 @@ export class PeerCall {
    */
   async waitForPeer(signal?: AbortSignal): Promise<void> {
     const remote = await this.#session.subscribe(
-      `${this.#options.root}/${this.#options.peer}`,
+      under(this.#options.root, this.#options.peer),
       signal,
     );
     if (this.#closed || signal?.aborted) {

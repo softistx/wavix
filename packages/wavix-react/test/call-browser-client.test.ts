@@ -8,6 +8,7 @@ const NAMES = ["AudioContext", "AudioEncoder", "AudioDecoder", "AudioData", "Enc
 const saved: Record<string, unknown> = {};
 const mediaDevices = Object.getOwnPropertyDescriptor(globalThis.navigator, "mediaDevices");
 const log: string[] = [];
+const paths: string[] = [];
 let contextCount = 0;
 
 class FakeContext {
@@ -57,6 +58,7 @@ beforeEach(() => {
   for (const name of NAMES) saved[name] = g[name];
   for (const name of NAMES) g[name] = name === "AudioContext" ? FakeContext : class {};
   log.length = 0;
+  paths.length = 0;
   contextCount = 0;
 });
 afterEach(() => {
@@ -94,15 +96,20 @@ function fakeSession() {
   const session = {
     info: { transport: "webtransport", connectMs: 1 },
     closed: new Promise<Error | null>(() => {}),
-    publish: () => ({
-      publishMic: async () => ({ stop: () => log.push("mic stopped") }),
+    publish: (path: string) => ({
+      publishMic: async () => {
+        paths.push(`publish ${path}`);
+        return { stop: () => log.push("mic stopped") };
+      },
       close: () => log.push("local closed"),
     }),
-    subscribe: (_path: string, signal?: AbortSignal) =>
-      new Promise((resolve, reject) => {
+    subscribe: (path: string, signal?: AbortSignal) => {
+      paths.push(`subscribe ${path}`);
+      return new Promise((resolve, reject) => {
         ctl.announce = () => resolve(peer);
         signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
-      }),
+      });
+    },
     close: () => log.push("session closed"),
   };
   return { session: session as never, ctl };
@@ -143,6 +150,35 @@ describe("createCallClient", () => {
       .catch((e: unknown) => e);
     expect((failure as CallSessionError).code).toBe("connect-failed");
     expect(log).toContain("track stopped");
+  });
+
+  test("the room is the URL's path, so the names are relative to it (no root by default)", async () => {
+    useMic(Promise.resolve(fakeStream()));
+    const client = createCallClient({ connect: async () => fakeSession().session });
+    const connection = await client.connect(async () => callCredentials(1), handlers().value);
+    await tick();
+    expect(paths).toEqual(["publish u-a", "subscribe u-b"]);
+    connection.close();
+  });
+
+  test("an explicit root still prefixes the names, and an explicit empty root is the default", async () => {
+    useMic(Promise.resolve(fakeStream()));
+    const client = createCallClient({ connect: async () => fakeSession().session });
+    const prefixed = await client.connect(
+      async () => ({ ...callCredentials(1), root: "/sub/" }),
+      handlers().value,
+    );
+    await tick();
+    prefixed.close();
+    expect(paths).toEqual(["publish sub/u-a", "subscribe sub/u-b"]);
+    paths.length = 0;
+    const empty = await client.connect(
+      async () => ({ ...callCredentials(1), root: "" }),
+      handlers().value,
+    );
+    await tick();
+    empty.close();
+    expect(paths).toEqual(["publish u-a", "subscribe u-b"]);
   });
 
   test("a live call reports the peer joining and leaving, and close releases everything", async () => {

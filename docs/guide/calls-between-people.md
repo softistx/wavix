@@ -29,14 +29,19 @@ import { callRoom, mintCallTokens } from "@softistx/wavix-server";
 export async function credentials(callId: string, me: string, peer: string) {
   const tokens = await mintCallTokens(minter, { callId, me, peer });
   return {
-    url: "https://relay.example.com",
+    // The URL dials the room: the relay admits a token only at its room's path.
+    url: `https://relay.example.com/wavix/my-app/${callRoom(callId)}`,
     token: tokens.token, // { webtransport, websocket }
-    root: `wavix/my-app/${callRoom(callId)}`,
     me: tokens.self,
     peer: tokens.peerBroadcast,
   };
 }
 ```
+
+The broadcast names (`me`, `peer`) are relative to the room the `url` dials,
+so no `root` is needed. Leave it out, or pass `root: ""`: a `root` is only a
+prefix under the room, never the room path itself (that path would be doubled and
+fall outside the token's grant, so no media would flow).
 
 ## Your UI: join and talk
 
