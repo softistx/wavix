@@ -1,4 +1,4 @@
-import { CAPTURE_WORKLET_SOURCE, FRAME_SAMPLES, FrameAssembler } from "./capture";
+import { CAPTURE_WORKLET_SOURCE, downmix, FRAME_SAMPLES, FrameAssembler } from "./capture";
 import { FRAME_MS, SAMPLE_RATE } from "./header";
 import type { LocalBroadcast } from "./local";
 import { UnsupportedBrowserError } from "./support";
@@ -65,6 +65,10 @@ export class MicPublisher {
   #sequence = 0;
   #stopped = false;
   #firstUs: number | undefined;
+  /** The resampler of a track that is not 48 kHz mono, and the rate it was made for. */
+  #resampler:
+    | { rate: number; assembler: FrameAssembler; startUs: number; frame: number }
+    | undefined;
 
   private constructor(local: LocalBroadcast, config: AudioEncoderConfig, options: MicOptions) {
     this.#onError = options.onError;
@@ -109,9 +113,57 @@ export class MicPublisher {
       for (;;) {
         const { value, done } = await reader.read();
         if (done) return;
-        this.#feed(value);
+        this.#conform(value);
       }
     })().catch((cause) => this.#fail(cause));
+  }
+
+  /**
+   * Feeds one block read from the track, as 48 kHz mono frames. The encoder is
+   * configured for 48 kHz mono and refuses anything else ("Input audio buffer
+   * is incompatible with codec parameters"), while a track delivers its
+   * device's rate and channels: 44.1 kHz or stereo when the browser's audio
+   * processing is off or the device runs at another rate. Such blocks are
+   * downmixed and resampled, as the AudioWorklet path does.
+   */
+  #conform(data: AudioData): void {
+    if (data.sampleRate === SAMPLE_RATE && data.numberOfChannels === 1) {
+      this.#feed(data);
+      return;
+    }
+    // A closed AudioData reads as 0 Hz at 0 µs: take what is needed first.
+    const rate = data.sampleRate;
+    const timestamp = data.timestamp;
+    let samples: Float32Array;
+    try {
+      samples = downmix(data);
+    } catch (cause) {
+      this.#fail(cause);
+      return;
+    } finally {
+      data.close();
+    }
+    if (this.#resampler?.rate !== rate) {
+      this.#resampler = {
+        rate,
+        assembler: new FrameAssembler(rate),
+        startUs: timestamp,
+        frame: 0,
+      };
+    }
+    const resampler = this.#resampler;
+    for (const frame of resampler.assembler.push(samples)) {
+      this.#feed(
+        new AudioData({
+          format: "f32",
+          sampleRate: SAMPLE_RATE,
+          numberOfFrames: FRAME_SAMPLES,
+          numberOfChannels: 1,
+          timestamp: resampler.startUs + resampler.frame++ * FRAME_MS * 1000,
+          data: frame,
+        }),
+      );
+    }
   }
 
   async #captureWithWorklet(stream: MediaStream, given: AudioContext | undefined): Promise<void> {

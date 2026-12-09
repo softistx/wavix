@@ -61,6 +61,33 @@ export class FrameAssembler {
   }
 }
 
+/** The part of a WebCodecs `AudioData` that {@link downmix} reads. */
+export interface PlanarSource {
+  readonly numberOfChannels: number;
+  readonly numberOfFrames: number;
+  copyTo(destination: Float32Array, options: { planeIndex: number; format: "f32-planar" }): void;
+}
+
+/**
+ * The mean of every channel of `data`, as one block of f32 samples at the
+ * data's own rate. A capture track may hand over stereo (or more) whatever
+ * the constraints asked; the Opus encoder takes mono.
+ */
+export function downmix(data: PlanarSource): Float32Array<ArrayBuffer> {
+  const frames = data.numberOfFrames;
+  const channels = Math.max(1, data.numberOfChannels);
+  const mono = new Float32Array(frames);
+  data.copyTo(mono, { planeIndex: 0, format: "f32-planar" });
+  if (channels === 1) return mono;
+  const plane = new Float32Array(frames);
+  for (let c = 1; c < channels; c++) {
+    data.copyTo(plane, { planeIndex: c, format: "f32-planar" });
+    for (let i = 0; i < frames; i++) mono[i] = (mono[i] ?? 0) + (plane[i] ?? 0);
+  }
+  for (let i = 0; i < frames; i++) mono[i] = (mono[i] ?? 0) / channels;
+  return mono;
+}
+
 /** The worklet's code: it copies each mono input block to the main thread. */
 export const CAPTURE_WORKLET_SOURCE = `
 class WavixCapture extends AudioWorkletProcessor {

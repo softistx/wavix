@@ -204,6 +204,14 @@ still opening, the message is `the connection dropped while opening` (the
 relay closed it, or the network changed between the token and the first
 frame): start again.
 
+When the message is `the microphone encoder failed: Input audio buffer is
+incompatible with codec parameters` (seen as a call that stays at
+`waiting-peer` on both sides, then fails or reconnects, with no bytes through
+the relay): the capture track was not 48 kHz mono (audio processing turned
+off, a 44.1 kHz or stereo device) and the Chromium path handed it to the Opus
+encoder unchanged. `@softistx/wavix-client` 0.3.3 downmixes and resamples it;
+upgrade it (and `@softistx/wavix-react` with it).
+
 ### `wavix: a VoiceSessionProvider serves one useVoiceSession; give each session its own provider`
 
 **When:** a second `useVoiceSession` mounts below the same `VoiceSessionProvider`.
