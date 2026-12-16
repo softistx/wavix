@@ -1,5 +1,14 @@
 # @softistx/wavix-server
 
+## 0.3.0
+
+### Minor Changes
+
+- 76970e8: Add `mintRoomTokens`: listen-only and publishing grants for one person of a one-to-many room.
+- f431ee1: Add `verifyRelayEvent`, which checks the signature and timestamp of a session open or close event the relay posts to your API and returns the typed event.
+- 4c875d2: `mintRoomTokens` takes `screen: true` to grant publishing `u-<me>-screen` (`tokens.screenSelf`), and `listenScreens` (default true) so an explicit `listen` list also covers each person's screen. A user id ending in `-screen` is refused.
+- e9d21fc: Add `closeParticipant`, which ends every live session of a participant in a room through the relay's ops listener and returns the number closed, with a typed `CloseParticipantError`, and `minter.mintAdmin`, which signs the short-lived admin token it sends.
+
 ## 0.2.0
 
 ### Minor Changes

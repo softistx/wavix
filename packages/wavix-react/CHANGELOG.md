@@ -1,5 +1,18 @@
 # @softistx/wavix-react
 
+## 0.4.0
+
+### Minor Changes
+
+- 76970e8: Add `useRoom` for one-to-many rooms: subscriptions by name, publishing on demand (reconnects with a publishing token, keeps listening if refused), levels and the active speaker.
+- 4c875d2: `useRoom` gains `startScreenShare`, `stopScreenShare`, `sharing`, `screens`, `screenError` and `screenRef(name)`. `getCredentials` receives `screen`; a share without a screen grant reconnects once with it. New error codes `screen-denied` and `screen-unavailable`.
+
+### Patch Changes
+
+- Updated dependencies [76970e8]
+- Updated dependencies [4c875d2]
+  - @softistx/wavix-client@0.4.0
+
 ## 0.3.2
 
 ### Patch Changes
