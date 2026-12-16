@@ -136,6 +136,33 @@ const tokens = await mintCallTokens(minter, {
 Ids are 1 to 60 characters from `A-Z a-z 0-9 . _ : @ -`; `me` and `peer` must differ.
 Ringing, accepting and declining stay in your application.
 
+## Mint a room's tokens
+
+For one or a few speakers and many listeners, `mintRoomTokens` mints one
+person's tokens. The room is `r-<roomId>`. A listener (the default) gets a
+listen-only grant with no publish right; a speaker (`publish: true`) may publish
+only their own broadcast `u-<me>`. `listen` is `"all"` (default) or up to 32 user
+ids.
+`screen: true` also grants publishing `u-<me>-screen` (`tokens.screenSelf`);
+`listenScreens` (default true) makes an explicit `listen` list cover each person's
+screen too, which caps it at 16 ids. A user id may not end in `-screen`.
+
+```ts
+import { mintRoomTokens, roomName } from "@softistx/wavix-server";
+
+const tokens = await mintRoomTokens(minter, {
+  roomId: "42",
+  me: "alice",
+  publish: false, // listen-only
+  listen: "all",
+  lim: { maxKbps: 1500 }, // optional
+});
+// tokens.room -> "r-42" (roomName("42")), tokens.self -> undefined, tokens.listen -> ["*"]
+```
+
+To let a listener speak, mint a fresh token with `publish: true`. See
+[large rooms](../../docs/guide/large-rooms.md).
+
 ## Key file
 
 A JSON JWK `{ "kty": "OKP", "crv": "Ed25519", "d": "...", "x": "..." }` with
@@ -195,14 +222,62 @@ try {
 `wrong-audience`, `wrong-issuer`, `expired`, `not-yet-valid`,
 `lifetime-too-long`, `bad-claims` ([what each means](../../docs/troubleshooting.md)).
 
+## Receiving session events
+
+The relay posts a signed `session.opened` / `session.closed` to your API.
+`verifyRelayEvent` checks the signature and the timestamp and returns the typed
+event; it throws a `RelayEventError` (`reason`: `missing-header`, `unknown-key`,
+`bad-signature`, `stale-timestamp`, `malformed`) otherwise:
+
+```ts
+import { verifyRelayEvent } from "@softistx/wavix-server";
+
+export async function POST(request: Request): Promise<Response> {
+  const event = await verifyRelayEvent(
+    await request.text(),
+    request.headers,
+    process.env.WAVIX_RELAY_EVENTS_PUBLIC_KEY!,
+  );
+  console.log(event.type, event.room, event.participant);
+  return new Response(null, { status: 204 });
+}
+```
+
+See [Know who is in a room](../../docs/guide/session-events.md).
+
+## Closing a participant's sessions
+
+`closeParticipant` ends every live session of a participant in a room, through
+the relay's ops listener, with a 60-second admin token your minter signs with
+the key it already holds. It returns the number closed (`0` when there is none)
+and throws a `CloseParticipantError` otherwise:
+
+```ts
+import { closeParticipant } from "@softistx/wavix-server";
+
+const closed = await closeParticipant({
+  minter,
+  relayUrl: "http://relay.internal:9100",
+  room: "class-12",
+  participant: "u-42",
+});
+```
+
+Each ended session posts `session.closed` with reason `CLOSED`. Stop minting
+tokens for the person first: closing does not block a new join. See
+[Closing a participant's sessions](../../docs/guide/session-events.md#closing-a-participants-sessions).
+
 ## Exports
 
 | Export | What it is |
 | --- | --- |
 | `createMinter`, `Minter`, `MinterOptions`, `MintInput`, `PublicJwk`, `TransportTokens` | mint tokens and publish the public key |
 | `mintCallTokens`, `callRoom`, `CallTokenInput`, `CallTokens` | the tokens for one side of a one-to-one call |
+| `mintRoomTokens`, `roomName`, `RoomTokenInput`, `RoomTokens` | the tokens for one person of a large room |
 | `generateKeyFile` | write a new private key file (mode 0600, never overwrites) |
 | `verifyToken`, `VerifyOptions`, `DEFAULT_SKEW_SECONDS`, `TokenError`, `RefusalReason` | check a token as the relay does |
+| `verifyRelayEvent`, `RelayEvent`, `SessionOpened`, `SessionClosed`, `SessionEndReason`, `RelayEventError`, `DEFAULT_TOLERANCE_SECONDS` | check a session event the relay posted |
+| `closeParticipant`, `CloseParticipantError`, `CloseParticipantOptions`, `CloseParticipantErrorReason`, `CLOSE_PARTICIPANT_PATH`, `DEFAULT_CLOSE_TIMEOUT_MS`, `AdminClaims`, `AdminInput`, `ADMIN_TOKEN_TYPE`, `Minter.mintAdmin` | close a participant's sessions from your API |
 | `Claims`, `Limits`, `MAX_LIFETIME_SECONDS`, `TOKEN_TYPE`, `rootPath` | the token's shape and the path a client dials |
 | `pathMatches`, `anyMatches`, `isValidPath`, `isValidPattern` | the `pubs` / `subs` pattern rules |
 | `BrainRequest`, `BrainEvent`, `BrainHandler`, `BrainInterruption`, `sseFrame`, `brainRequestProblem` | the brain port |

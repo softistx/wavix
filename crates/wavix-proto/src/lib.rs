@@ -4,6 +4,7 @@ mod catalog;
 mod events;
 mod header;
 mod token;
+mod token_admin;
 mod token_jwks;
 mod token_path;
 mod token_verify;
@@ -15,6 +16,7 @@ pub use header::{
     VideoHeader,
 };
 pub use token::{Claims, DEFAULT_SESSION_SECS, Limits, MAX_LIFETIME_SECS, TOKEN_TYPE, TokenError};
+pub use token_admin::{ADMIN_TOKEN_TYPE, AdminClaims, verify_admin};
 pub use token_jwks::{Jwks, JwksError, PublicKey};
 pub use token_path::{PathError, any_matches, path_matches, validate_path, validate_pattern};
 #[cfg(feature = "test-support")]

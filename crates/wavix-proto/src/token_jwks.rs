@@ -14,6 +14,9 @@ pub struct PublicKey {
     pub app: String,
     /// The raw 32-byte Ed25519 public key.
     pub x: [u8; 32],
+    /// Where the relay posts this application's session events (`http` or
+    /// `https`); `None` posts nothing.
+    pub events_url: Option<String>,
 }
 
 /// Why a JWKS file is refused.
@@ -28,6 +31,10 @@ pub enum JwksError {
     MissingApp {
         kid: String,
     },
+    /// An `events_url` that is not an absolute `http` or `https` URL.
+    BadEventsUrl {
+        kid: String,
+    },
     DuplicateKid(String),
     Empty,
 }
@@ -39,6 +46,12 @@ impl std::fmt::Display for JwksError {
             Self::BadKey { kid } => write!(f, "key {kid:?} is not an Ed25519 OKP public key"),
             Self::MissingKid => write!(f, "a key has no kid"),
             Self::MissingApp { kid } => write!(f, "key {kid:?} has no app"),
+            Self::BadEventsUrl { kid } => {
+                write!(
+                    f,
+                    "key {kid:?} has an events_url that is not an http(s) URL"
+                )
+            }
             Self::DuplicateKid(kid) => write!(f, "kid {kid:?} appears twice"),
             Self::Empty => write!(f, "the JWKS holds no key"),
         }
@@ -59,6 +72,7 @@ struct RawKey {
     x: Option<String>,
     kid: Option<String>,
     app: Option<String>,
+    events_url: Option<String>,
     /// A private key in a public file is a deployment mistake: refuse it.
     d: Option<String>,
 }
@@ -95,7 +109,13 @@ impl Jwks {
                 .app
                 .filter(|a| !a.is_empty())
                 .ok_or_else(|| JwksError::MissingApp { kid: kid.clone() })?;
-            if keys.insert(kid.clone(), PublicKey { app, x }).is_some() {
+            let events_url = match key.events_url {
+                None => None,
+                Some(url) if is_http_url(&url) => Some(url),
+                Some(_) => return Err(JwksError::BadEventsUrl { kid }),
+            };
+            let public = PublicKey { app, x, events_url };
+            if keys.insert(kid.clone(), public).is_some() {
                 return Err(JwksError::DuplicateKid(kid));
             }
         }
@@ -109,6 +129,23 @@ impl Jwks {
         self.keys.get(kid)
     }
 
+    /// Where to post the events of sessions whose token `iss` is `app`: the
+    /// `events_url` of the first key (by `kid`) of that application that has
+    /// one.
+    pub fn events_url(&self, app: &str) -> Option<&str> {
+        self.keys
+            .iter()
+            .filter(|(_, k)| k.app == app)
+            .filter_map(|(kid, k)| k.events_url.as_deref().map(|u| (kid, u)))
+            .min_by_key(|(kid, _)| *kid)
+            .map(|(_, url)| url)
+    }
+
+    /// Whether any key names an events URL.
+    pub fn has_events(&self) -> bool {
+        self.keys.values().any(|k| k.events_url.is_some())
+    }
+
     pub fn len(&self) -> usize {
         self.keys.len()
     }
@@ -116,6 +153,15 @@ impl Jwks {
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
     }
+}
+
+/// An absolute `http(s)` URL with a host and no whitespace or control byte.
+fn is_http_url(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"));
+    rest.is_some_and(|r| !r.is_empty() && !r.starts_with('/'))
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 #[cfg(test)]
@@ -158,5 +204,45 @@ mod tests {
             .is_err()
         );
         assert!(Jwks::parse("nope").is_err());
+    }
+
+    #[test]
+    fn events_urls_are_read_per_application() {
+        let key = |kid: &str, app: &str, extra: &str| {
+            format!(
+                r#"{{"kty":"OKP","crv":"Ed25519","x":"{X}","kid":"{kid}","app":"{app}"{extra}}}"#
+            )
+        };
+        let set = format!(
+            "{},{},{}",
+            key("k2", "a", r#","events_url":"https://a.example/hook""#),
+            key("k1", "a", ""),
+            key("k3", "b", "")
+        );
+        let jwks = Jwks::parse(&doc(&set)).unwrap();
+        assert_eq!(jwks.events_url("a"), Some("https://a.example/hook"));
+        assert_eq!(jwks.events_url("b"), None);
+        assert_eq!(jwks.events_url("c"), None);
+        assert!(jwks.has_events());
+    }
+
+    #[test]
+    fn a_bad_events_url_is_refused() {
+        for url in [
+            "ftp://x",
+            "https://",
+            "https:///p",
+            "x.example",
+            "https://a b",
+        ] {
+            let key = format!(
+                r#"{{"kty":"OKP","crv":"Ed25519","x":"{X}","kid":"k1","app":"a","events_url":"{url}"}}"#
+            );
+            assert_eq!(
+                Jwks::parse(&doc(&key)),
+                Err(JwksError::BadEventsUrl { kid: "k1".into() }),
+                "{url}"
+            );
+        }
     }
 }

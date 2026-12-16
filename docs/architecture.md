@@ -222,6 +222,28 @@ See ADR 0003.
    `agent/events`.
 4. Either side leaving ends the room; the agent stops after 30 s alone.
 
+### 5.1 Session events
+
+When a key entry of the JWKS names an `events_url` and the relay has an events
+key, the relay posts `session.opened` after admitting a session and
+`session.closed` when it ends. The post is made from a bounded queue (1024) by
+background tasks: `emit` is a `try_send`, so media never waits and a full queue
+drops the new event (counted). A task retries a network error, `5xx`, `408` and
+`429` up to 10 times with backoff (1 s to 60 s, jittered); other `4xx` are final.
+The body is JSON `{type, room, participant, sessionId, at, reason?}`, signed
+with the relay's Ed25519 events key: headers `wavix-key-id`, `wavix-timestamp`
+and `wavix-signature` (base64url over `"<timestamp>.<body>"`). `participant` is
+the token's `sub`. Delivery is at least once and unordered. The relay's end
+reasons map to `reason`: bitrate and shutdown to `CLOSED`, an expired, refused
+or invalid lease to `DROPPED`, everything else to `LEFT`. See
+[the guide](guide/session-events.md) and [ADR 0007](adr/0007-session-events-to-the-application.md).
+
+The application can close a participant's sessions through the ops listener's
+`POST /admin/close-participant`, authenticated by a short-lived `wavix-admin+jwt`
+signed with its minting key and verified against the same JWKS; each session ends
+with the reason `admin` (reported as `CLOSED`). See
+[ADR 0008](adr/0008-close-a-participants-sessions.md).
+
 ## 6. WebTransport and the WebSocket fallback
 
 - **Primary**: WebTransport (HTTP/3 over QUIC, UDP 443), unreliable-order
@@ -410,6 +432,8 @@ named with the house telemetry conventions; TypeScript packages use
 - Relay: `wavix_relay_sessions{transport}`, `wavix_relay_auth_refused_total{reason}`,
   `wavix_relay_limit_refused_total{reason}`, `wavix_relay_sessions_ended_total{reason}`,
   `wavix_relay_bytes_total{direction}`, `wavix_relay_objects_dropped_total`.
+- Relay, also: `wavix_relay_events_total{outcome}` (`delivered`, `retried`,
+  `failed`, `dropped`): session events to the application (section 5.1).
 - Agent: `wavix_agent_sessions`, `wavix_agent_stage_ms{stage}` (histogram per
   stage of section 9), `wavix_agent_first_audio_ms`, `wavix_agent_barge_in_total`,
   `wavix_agent_brain_errors_total{code}`. The speech-to-text real-time factor

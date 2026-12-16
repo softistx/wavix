@@ -24,6 +24,8 @@ crates/                     Rust (one cargo workspace at the root)
                             WebSocket fallback), verifies tokens offline
   wavix-agent/              the voice agent: VAD, streaming STT, brain port,
                             sentence TTS, Opus; a MoQ client of the relay
+  wavix-loadtest/           headless load generator for the one-to-many load test
+                            (not published; run by scripts/loadtest-room.ts)
 packages/                   Bun / TypeScript (bun workspaces)
   wavix-client/             @softistx/wavix-client: browser session (connect,
                             publish the mic, play remote audio, events)
@@ -43,8 +45,13 @@ conformance spec in each language reads the same JSON fixtures under
 
 ## Invariants
 
-- **The relay never stores media and never calls the application.** It
-  verifies a token with public keys it already holds (offline) and forwards.
+- **The relay never stores media and sends the application nothing but
+  signed session events; it takes from it nothing but a signed request to close
+  a participant's sessions.** It verifies a token with public keys it already
+  holds (offline) and forwards. It never asks the application anything and
+  never waits for it: events leave through a bounded queue off the media path
+  (ADR 0007), and the close request is verified offline against the same keys
+  (ADR 0008).
 - **The agent runs no LLM.** What the persona says comes from the
   application's brain port (HTTP + SSE). Speech models sit behind ports
   (`Vad`, `SpeechToText`, `TextToSpeech`) so a model can be swapped without
@@ -80,6 +87,8 @@ Every PR runs, on its head commit:
 Browser runs are local scripts, never run in CI; each one's header says what it
 needs (a built relay, `PLAYWRIGHT_CORE` and `CHROMIUM`) and what it checks:
 
+- `scripts/loadtest-room.ts`: the one-to-many load test (a local relay and
+  `crates/wavix-loadtest`, N subscribers, CPU and memory sampled); no browser.
 - `scripts/e2e-agent-browser.ts`: a voice session with the agent.
 - `scripts/e2e-peer-call-browser.ts`: a one-to-one call between two browser
   contexts through a local relay (throwaway key and JWKS), on WebTransport,

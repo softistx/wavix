@@ -1,3 +1,4 @@
+export { ActiveSpeaker, type ActiveSpeakerOptions } from "./active-speaker";
 export { type CameraOptions, CameraPublisher } from "./camera";
 export {
   type AudioCatalogEntry,
@@ -21,6 +22,7 @@ export {
 } from "./header";
 export { LocalBroadcast } from "./local";
 export { type MicOptions, MicPublisher } from "./mic";
+export { RemoteParticipant, type RemoteParticipantOptions } from "./participant";
 export { PeerCall, type PeerCallOptions, type PeerSession } from "./peer";
 export {
   type PlayoutStats,
@@ -37,6 +39,32 @@ export {
   WEBSOCKET_DELAY_MS,
 } from "./race";
 export { RemoteBroadcast } from "./remote";
+export {
+  DEFAULT_MAX_SUBSCRIPTIONS,
+  type PublishOptions,
+  RoomCall,
+  type RoomCallOptions,
+  RoomError,
+  type RoomErrorCode,
+  type RoomSession,
+  type ScreenShareOptions,
+} from "./room";
+export {
+  captureScreen,
+  publishScreen,
+  SCREEN_BITRATE,
+  SCREEN_FPS,
+  SCREEN_KEY_FRAME_INTERVAL_MS,
+  SCREEN_MAX_HEIGHT,
+  SCREEN_MAX_WIDTH,
+  SCREEN_SUFFIX,
+  type ScreenCaptureOptions,
+  type ScreenOptions,
+  ScreenShareError,
+  type ScreenShareErrorCode,
+  screenName,
+  screenOwner,
+} from "./screen";
 export { type ConnectOptions, Session } from "./session";
 export { assertBrowserSupport, assertVideoSupport, UnsupportedBrowserError } from "./support";
 export {

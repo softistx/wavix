@@ -27,7 +27,32 @@ pub const AUTH_REASONS: &[&str] = &[
 pub const LIMIT_REASONS: &[&str] = &["rate-limited", "too-many-sessions", "relay-full"];
 
 /// Every reason an admitted session ends.
-pub const END_REASONS: &[&str] = &["closed", "duration", "bitrate", "shutdown", "other"];
+pub const END_REASONS: &[&str] = &[
+    "closed", "duration", "bitrate", "shutdown", "admin", "other",
+];
+
+/// What became of each request to the admin endpoint: `closed` (accepted) or
+/// the label of the refusal.
+pub const ADMIN_OUTCOMES: &[&str] = &[
+    "closed",
+    "no-token",
+    "malformed",
+    "bad-header",
+    "unknown-kid",
+    "bad-signature",
+    "wrong-audience",
+    "wrong-issuer",
+    "expired",
+    "not-yet-valid",
+    "lifetime-too-long",
+    "bad-claims",
+    "replayed",
+];
+
+/// What became of each session event: `delivered`, `retried` (one count per
+/// failed attempt that will be tried again), `failed` (given up) or `dropped`
+/// (the queue was full).
+pub const EVENT_OUTCOMES: &[&str] = &["delivered", "retried", "failed", "dropped"];
 
 /// The transports a session can arrive on, as the metric labels them.
 pub const TRANSPORTS: &[&str] = &["webtransport", "websocket", "other"];
@@ -101,6 +126,8 @@ pub struct Metrics {
     pub auth_refused: Counters,
     pub limit_refused: Counters,
     pub ended: Counters,
+    pub events: Counters,
+    pub admin: Counters,
     sessions: [AtomicI64; 3],
 }
 
@@ -110,6 +137,8 @@ impl Default for Metrics {
             auth_refused: Counters::new(AUTH_REASONS),
             limit_refused: Counters::new(LIMIT_REASONS),
             ended: Counters::new(END_REASONS),
+            events: Counters::new(EVENT_OUTCOMES),
+            admin: Counters::new(ADMIN_OUTCOMES),
             sessions: [AtomicI64::new(0), AtomicI64::new(0), AtomicI64::new(0)],
         }
     }
@@ -174,6 +203,18 @@ impl Metrics {
             "reason",
             "Admitted sessions that ended, by reason.",
         );
+        self.events.render(
+            &mut out,
+            "wavix_relay_events_total",
+            "outcome",
+            "Session events posted to the application, by outcome.",
+        );
+        self.admin.render(
+            &mut out,
+            "wavix_relay_admin_requests_total",
+            "outcome",
+            "Requests to the admin endpoint, by outcome.",
+        );
         out.push_str(&format!(
             "# HELP wavix_relay_bytes_total Media payload bytes, by direction.\n\
              # TYPE wavix_relay_bytes_total counter\n\
@@ -199,6 +240,9 @@ mod tests {
         m.auth_refused.count("expired");
         m.limit_refused.count("too-many-sessions");
         m.ended.count("bitrate");
+        m.events.count("delivered");
+        m.admin.count("closed");
+        m.admin.count("replayed");
         m.auth_refused.count("not a reason");
         m.session_started("websocket");
         m.session_started("webtransport");
@@ -216,6 +260,11 @@ mod tests {
             "wavix_relay_auth_refused_total{reason=\"expired\"} 2",
             "wavix_relay_limit_refused_total{reason=\"too-many-sessions\"} 1",
             "wavix_relay_sessions_ended_total{reason=\"bitrate\"} 1",
+            "wavix_relay_events_total{outcome=\"delivered\"} 1",
+            "wavix_relay_admin_requests_total{outcome=\"closed\"} 1",
+            "wavix_relay_admin_requests_total{outcome=\"replayed\"} 1",
+            "wavix_relay_sessions_ended_total{reason=\"admin\"} 0",
+            "wavix_relay_events_total{outcome=\"dropped\"} 0",
             "wavix_relay_bytes_total{direction=\"in\"} 7",
             "wavix_relay_bytes_total{direction=\"out\"} 9",
             "wavix_relay_objects_dropped_total 2",

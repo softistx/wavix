@@ -5,7 +5,29 @@ through their integration branch (`feat/v0`, `feat/v1`, …).
 
 ## Now
 
-Nothing in progress.
+### Rooms for classes: presence, closing sessions, one-to-many, screen share
+
+An application running a class gets, in steps:
+
+- **Presence** (shipped on the integration branch): the relay posts a signed
+  `session.opened` and `session.closed` to the application, which verifies them
+  with `verifyRelayEvent` ([guide](guide/session-events.md)).
+- **Closing a person's sessions from the application** (in progress on the
+  integration branch): `closeParticipant` in `@softistx/wavix-server` ends every
+  live session of a participant in a room, and the relay reports each as
+  `CLOSED` ([guide](guide/session-events.md#closing-a-participants-sessions),
+  [ADR 0008](adr/0008-close-a-participants-sessions.md)).
+- **One-to-many rooms** (in progress on the integration branch): `mintRoomTokens`
+  gives listen-only and publishing grants, `RoomCall` and `useRoom` subscribe to
+  a dynamic set of broadcasts, publish on demand and report levels and the
+  active speaker; a load test records what 250 listeners cost
+  ([guide](guide/large-rooms.md)). Later: a relay-side listing of a room's
+  broadcasts, so a client does not need the application's roster.
+- **Screen share** (in progress on the integration branch): a publisher shares a
+  screen as its own broadcast `u-<me>-screen`, light by default (5 fps,
+  800 kbit/s, up to 1080p); `RoomCall.startScreenShare`, `useRoom` with
+  `startScreenShare`, `stopScreenShare`, `sharing`, `screens` and `screenRef`,
+  and `screen: true` in `mintRoomTokens` ([guide](guide/large-rooms.md#sharing-a-screen)).
 
 ## Next
 

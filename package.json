@@ -14,7 +14,7 @@
     "build": "bun run --filter '*' build",
     "test": "bun test",
     "changeset": "changeset",
-    "fixtures": "bun scripts/gen-fixture-keys.ts",
+    "fixtures": "bun scripts/gen-fixture-keys.ts && bun scripts/gen-relay-event-fixture.ts",
     "verify:artifacts": "bun scripts/verify-artifacts.ts"
   },
   "devDependencies": {

@@ -9,7 +9,10 @@ Every code below is emitted by the code in this repository.
 | Where you see it | Codes |
 | --- | --- |
 | `VoiceSession.error.code` (React) | `get-session-failed`, `mic-denied`, `mic-unavailable`, `unsupported-browser`, `connect-failed`, `agent-timeout`, `connection-lost` |
+| `RoomError.code`, `Room.error.code` (React) | `room-full`, `not-publishing`, `closed`; `publish-refused` ([large rooms](#large-rooms)) |
 | `wavix_relay_auth_refused_total{reason}` | `no-token`, `malformed`, `bad-header`, `unknown-kid`, `bad-signature`, `wrong-audience`, `wrong-issuer`, `expired`, `not-yet-valid`, `lifetime-too-long`, `bad-claims`, `wrong-room`, `replayed` |
+| `wavix_relay_events_total{outcome}`, `verifyRelayEvent` | `delivered`, `retried`, `failed`, `dropped`; `missing-header`, `unknown-key`, `bad-signature`, `stale-timestamp`, `malformed` ([session events](#session-events)) |
+| `wavix_relay_admin_requests_total{outcome}`, `CloseParticipantError.reason` | `closed`, the token refusals above and `replayed`; `unreachable`, `unexpected-response` ([closing](#closing-a-participants-sessions)) |
 | `wavix_relay_limit_refused_total{reason}` | `rate-limited`, `too-many-sessions`, `relay-full` |
 | agent control API, `{ "error": ... }` | `unauthorized`, `invalid-body`, `invalid-field`, `busy`, `relay-unreachable`, `vad-unavailable`, `stt-unavailable`, `unknown-brain`, `unsupported-language`, `no-such-session` |
 | `wavix_agent_brain_errors_total{code}` and the `error` event | `brain-unreachable`, `brain-timeout`, `brain-redirect`, `brain-status`, `brain-oversized`, `brain-protocol`, `brain-failed`, `brain-truncated`, plus the code your brain sends |
@@ -98,6 +101,89 @@ a single string was given where the client races two transports (use
 `mintForTransports`, see the WebSocket section below); or the page connected
 twice (React StrictMode in development with a hand-rolled effect; the hooks
 are safe).
+
+## Session events
+
+### The application receives no events
+
+The relay posts only when the application's key entry in the JWKS has an
+`events_url` **and** the relay has an events key (`--events-key`). Without the
+key it logs a warning at start and posts nothing. Check
+`wavix_relay_events_total{outcome}`: `failed` means the application answered a
+final `4xx` or never answered after 10 attempts; `dropped` means the queue was full.
+
+### `bad-signature` or `unknown-key` from `verifyRelayEvent`
+
+You verified with the wrong public key, or read the body as parsed JSON and
+re-serialised it. Verify the exact bytes (`await request.text()`), with the
+public half of the relay's **events** key (not your minting key). During
+rotation pass an array of keys.
+
+### `stale-timestamp`
+
+Your clock and the relay's differ by more than 300 seconds, or a message was
+replayed late. Fix the clock, or raise `toleranceSeconds`.
+
+### A session shows as opened after it closed
+
+Delivery is unordered. Keep one record per `sessionId` and let a close win.
+
+## Closing a participant's sessions
+
+`closeParticipant` throws a `CloseParticipantError` whose `reason` says why.
+The relay answers `401` with the same reason; it is counted in
+`wavix_relay_admin_requests_total{outcome}`.
+
+### `no-token`, `malformed`, `bad-header`
+
+No `Authorization: Bearer` header, a token that is not a compact JWS, or a
+header that is not `EdDSA` with `typ` `wavix-admin+jwt`. A session token is not
+an admin token: use `closeParticipant` (or `minter.mintAdmin`), not `mint`. A
+proxy that strips `Authorization` gives `no-token`.
+
+### `unknown-kid`, `bad-signature`
+
+The key is not in the relay's JWKS, or the signature does not match it. Use the
+minter whose key the relay holds (the same `kid` as your session tokens), and
+reload the relay's JWKS after a rotation.
+
+### `wrong-audience`, `wrong-issuer`
+
+`audience` of the minter must be the relay's `--audience`, and `app` must be the
+`app` of the key in the JWKS (as for session tokens).
+
+### `expired`, `not-yet-valid`, `lifetime-too-long`
+
+The admin token lives 60 seconds and the relay allows 5 seconds of skew: sync
+the clock of the machine that calls. A token cannot be reused later; each call
+mints a new one.
+
+### `bad-claims`
+
+`room` or `sub` is not a valid id: 1 to 128 printable ASCII characters with no
+space, as for session tokens.
+
+### `replayed`
+
+The token's `jti` was already used. Never resend a token: call again, which mints
+a new one. Retrying a request your own HTTP layer duplicated gives this on the
+copy; the first one succeeded.
+
+### `unreachable`
+
+The relay's ops listener did not answer in time (`timeoutMs`, 5 seconds by
+default). `relayUrl` must be the ops listener (`--ops-bind`, default
+`127.0.0.1:9100`), reachable from your API; it is not the public address.
+
+### `unexpected-response`
+
+The answer was not the relay's JSON: a proxy error page, a redirect (not
+followed), or a relay that predates the endpoint. Check `status` and the URL.
+
+### Closed, but the person is back
+
+Closing ends the running sessions only. Stop minting tokens for that person
+first.
 
 ## Relay limits
 
@@ -330,3 +416,55 @@ current utterance with what the model has (a forced final transcript), and the
 rest of that speech is not transcribed. A turn the VAD cancelled has its queued
 audio skipped, not decoded. Fix the load: fewer sessions per agent, or a faster
 machine; `wavix_agent_stt_backlog_max_ms` shows how close to the limit it runs.
+
+## Large rooms
+
+### `room-full`
+
+`setSubscriptions` or `subscribe` was asked for more broadcasts than
+`maxSubscriptions` (64 by default). Every subscription is a stream of media in
+the browser. Subscribe only to the speakers and a page of tiles; raise
+`maxSubscriptions` only after measuring the device.
+
+### `not-publishing`
+
+`startPublishing` was called on a `RoomCall` joined without `me`. Pass `me`
+(your own `u-<id>` name, `tokens.self`) when you join.
+
+### `publish-refused`
+
+The client tried to publish and could not: the credentials carry no `self`
+(your API minted a listen-only token, `publish` was false), or a connection that
+was listen-only was asked to publish. In `useRoom`, `getCredentials` receives
+`publish: true` for that attempt: mint with `publish: true` there, after your
+own check that the person may speak. The room keeps listening and `publishError`
+holds the reason.
+
+### `screen-denied`
+
+The browser's screen picker was cancelled or refused (permission denied, or the
+person closed the dialog). Nothing was published; the room goes on, and
+`screenError` holds the code. The picker must open inside a click: call
+`startScreenShare` from the button's handler, not after an `await`.
+
+### `screen-unavailable`, or "does not support screen capture"
+
+`getDisplayMedia` failed for another reason, or the browser lacks it or WebCodecs
+(`VideoEncoder`, `MediaStreamTrackProcessor`): use a recent Chromium-based
+browser. Mobile browsers mostly cannot share a screen.
+
+### `publish-refused` on a screen share
+
+The credentials carry no `screen` id: your API did not mint with `screen: true`.
+In `useRoom`, `getCredentials` receives `screen: true` for that attempt; pass
+`screen: canShare` to `mintRoomTokens` after your own check. A user id ending in
+`-screen` is refused by `mintRoomTokens`.
+
+### A listener hears nothing from a speaker
+
+The speaker's `u-<id>` is missing from the listener's `subs` (a token minted with
+`listen` ids that leave them out) or from `setSubscriptions`. A subscription to a
+broadcast that has not started waits silently until it does. Against a
+production relay a big class can also hit `rate-limited` (60 connections a
+minute per address) or `relay-full` (256 sessions): see
+[large rooms](guide/large-rooms.md#raise-the-relays-limits-first).

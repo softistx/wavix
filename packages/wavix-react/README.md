@@ -218,6 +218,39 @@ Also returned: `muted`, `setMuted`, `toggleMute`, `transport`, `reconnects`,
 while in the room). For tests, pass a fake `client` (a `CallClient`) as for
 `useVoiceSession`.
 
+## `useRoom(options)`: a large room
+
+For one or a few speakers and many listeners ([guide](../../docs/guide/large-rooms.md)).
+Mint the tokens with `mintRoomTokens`; `getCredentials` receives `{ publish,
+reconnect }` and returns `{ url, token, root, me }`.
+
+```tsx
+import { useRoom } from "@softistx/wavix-react";
+
+function Room({ roomId, speakers }: { roomId: string; speakers: string[] }) {
+  const room = useRoom({
+    getCredentials: ({ publish }) =>
+      fetch(`/api/rooms/${roomId}/credentials?publish=${publish}`).then((r) => r.json()),
+  });
+  // join() from a click, then:
+  // room.setSubscriptions(speakers.map((id) => `u-${id}`));
+  // <canvas ref={room.videoRef("u-bob")} />
+  // room.startScreenShare() / stopScreenShare(): a screen as its own broadcast
+//   (u-<me>-screen); room.sharing, room.screens, room.screenRef("u-bob").
+// room.setPublishing(true) asks for a publishing token and reconnects.
+  return <button onClick={() => void room.join()}>{room.state}</button>;
+}
+```
+
+It returns the state (`idle`, `connecting`, `live`, `reconnecting`, `ended`,
+`error`), `publishing`, `muted`, `peers`, `cameras`, `publishError`,
+`subscribeErrors`, and `join`, `leave`, `setSubscriptions`, `setPublishing`,
+`setMuted`, `toggleMute`, `videoRef(name)`, `startScreenShare`, `stopScreenShare`,
+`sharing`, `screens`, `screenError`, `screenRef(name)`, `localLevel()`, `levels()` and
+`activeSpeaker()`. Error codes: `room-full`, `publish-refused`, `screen-denied`, `screen-unavailable`, plus the
+connection codes of `useCall`. Listening never asks for the microphone; if
+publishing is refused, the room goes on listening.
+
 ## `VoiceSessionProvider`
 
 Lets `useAudioLevel` find the session of a `useVoiceSession` below the same
