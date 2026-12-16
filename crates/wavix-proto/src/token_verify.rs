@@ -124,6 +124,14 @@ pub mod testkit {
             )
         }
 
+        /// Like [`Self::jwks_json`], with the URL the relay posts events to.
+        pub fn jwks_json_with_events(&self, kid: &str, app: &str, events_url: &str) -> String {
+            let x = URL_SAFE_NO_PAD.encode(self.pair.public_key().as_ref());
+            format!(
+                r#"{{"keys":[{{"kty":"OKP","crv":"Ed25519","x":"{x}","kid":"{kid}","app":"{app}","events_url":"{events_url}"}}]}}"#
+            )
+        }
+
         pub fn jwks(&self, kid: &str, app: &str) -> Jwks {
             Jwks::parse(&self.jwks_json(kid, app)).unwrap()
         }

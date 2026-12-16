@@ -5,7 +5,16 @@ through their integration branch (`feat/v0`, `feat/v1`, …).
 
 ## Now
 
-Nothing in progress.
+### Rooms for classes: presence, closing sessions, one-to-many, screen share
+
+An application running a class gets, in steps:
+
+- **Presence** (shipped on the integration branch): the relay posts a signed
+  `session.opened` and `session.closed` to the application, which verifies them
+  with `verifyRelayEvent` ([guide](guide/session-events.md)).
+- Closing a person's session from the application.
+- One-to-many rooms: one teacher publishes, many students only listen.
+- Screen sharing in a room.
 
 ## Next
 

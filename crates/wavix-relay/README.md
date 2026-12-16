@@ -44,6 +44,7 @@ variables, then flags. An unknown key in the file is an error.
 | `--tls-cert`, `--tls-key` | `WAVIX_RELAY_TLS_CERT`, `_TLS_KEY` | `[tls] cert`, `key` | the certificate and its key (PEM), or `--tls-self-signed` / `[tls] self_signed = true` for a local trial |
 | `--bind <addr:port>` | `WAVIX_RELAY_BIND` | `bind` | QUIC (UDP) and, unless `--web-bind` is given, HTTP / WebSocket (TCP) address |
 | `--web-bind <addr:port>` | `WAVIX_RELAY_WEB_BIND` | `web_bind` | TCP address of the plain HTTP listener that serves MoQ over WebSocket (the fallback) |
+| `--events-key <file>` | `WAVIX_RELAY_EVENTS_KEY` | `events_key` | the relay's private Ed25519 key (mode 0600) that signs session events; events go to each key entry's `events_url` ([guide](../../docs/guide/session-events.md)) |
 | `--ops-bind <addr:port>` | `WAVIX_RELAY_OPS_BIND` | `ops_bind` | operations listener (`/metrics`, `/health`); default `127.0.0.1:9100` |
 
 ```toml
@@ -118,6 +119,7 @@ Bind it to the loopback or an internal network, never a public address.
 | `wavix_relay_limit_refused_total` | `reason` (`rate-limited`, `too-many-sessions`, `relay-full`) |
 | `wavix_relay_sessions_ended_total` | `reason` (`closed`, `duration`, `bitrate`, `shutdown`, `other`) |
 | `wavix_relay_bytes_total` | `direction` (`in` from publishers, `out` to subscribers) |
+| `wavix_relay_events_total` | `outcome` (`delivered`, `retried`, `failed`, `dropped`) |
 | `wavix_relay_objects_dropped_total` | none (frames skipped past a subscriber's latency budget) |
 
 `wavix-relay health [--config <file>] [--ops-bind <addr:port>]` probes a

@@ -7,7 +7,7 @@
 //! relay drives; this module keeps the producing side to end it.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use moq_auth::lease::{self, Reason};
@@ -17,6 +17,7 @@ use moq_relay::auth::{Admission, Admissions, Error as AdmitError};
 use tokio::sync::oneshot;
 
 use crate::auth::{TokenAuth, unix_now};
+use crate::events::{Emitter, EndReason, EventTarget, end_reason};
 use crate::limits::{AddrLimiter, Cidr, Limits, Meter, Slot, Slots, SubCounter, SubGuard};
 use crate::metrics::{Metrics, transport_label};
 
@@ -47,6 +48,7 @@ struct Admitted {
     held: Held,
     transport: &'static str,
     cap_kbps: Option<u32>,
+    events: Option<EventTarget>,
 }
 
 /// What a live session holds until it ends.
@@ -74,6 +76,8 @@ pub struct Admitter {
     metrics: Arc<Metrics>,
     stats: Registry,
     watched: Mutex<HashMap<String, Watched>>,
+    /// Posts session open and close to the application; unset posts nothing.
+    events: OnceLock<Arc<Emitter>>,
 }
 
 impl Admitter {
@@ -106,7 +110,14 @@ impl Admitter {
             metrics,
             stats,
             watched: Mutex::default(),
+            events: OnceLock::new(),
         })
+    }
+
+    /// Turns on session events: every admitted session of an application with
+    /// an `events_url` is posted when it opens and when it closes.
+    pub fn send_events(&self, emitter: Arc<Emitter>) {
+        let _ = self.events.set(emitter);
     }
 
     /// Every check, in order, at unix time `now_unix` and instant `now`.
@@ -140,6 +151,7 @@ impl Admitter {
             held: Held { _sub: sub, slot },
             transport: transport_label(request.transport),
             cap_kbps: self.limits.kbps_cap(decision.token_kbps),
+            events: decision.events,
         })
     }
 
@@ -188,6 +200,7 @@ impl Admitter {
             held,
             transport,
             cap_kbps,
+            events,
         } = admitted;
         let tier = held.slot.tier();
         let (kill, killed) = oneshot::channel();
@@ -201,15 +214,22 @@ impl Admitter {
             );
         }
         self.metrics.session_started(transport);
+        let report = self.events.get().cloned().zip(events);
+        if let Some((emitter, target)) = &report {
+            emitter.emit(target, &target.opened());
+        }
         let me = self.clone();
         tokio::spawn(async move {
-            let why = tokio::select! {
-                (reason, _) = producer.closed() => end_label(&reason),
+            let (why, ended) = tokio::select! {
+                (reason, _) = producer.closed() => (end_label(&reason), end_reason(&reason)),
                 Ok(()) = killed => {
                     producer.revoke(Reason::Session("bitrate".into()));
-                    "bitrate"
+                    ("bitrate", EndReason::Closed)
                 }
             };
+            if let Some((emitter, target)) = &report {
+                emitter.emit(target, &target.closed(ended));
+            }
             me.watched.lock().expect("watched lock").remove(&tier);
             me.metrics.ended.count(why);
             me.metrics.session_ended(transport);

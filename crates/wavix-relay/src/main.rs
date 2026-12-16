@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use moq_relay::Relay;
 use wavix_relay::config::Mode;
-use wavix_relay::{admit, auth, config, health, metrics, ops};
+use wavix_relay::{admit, auth, config, events, health, metrics, ops};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -52,6 +52,22 @@ async fn main() -> anyhow::Result<()> {
                 Arc::new(metrics::Metrics::default()),
                 relay.cluster().stats.clone(),
             );
+            if let Some(file) = &p.events_key {
+                let signer = events::Signer::load(file)?;
+                eprintln!(
+                    "wavix-relay: posting session events, signed by key {:?}",
+                    signer.kid()
+                );
+                admitter.send_events(events::Emitter::start(
+                    signer,
+                    events::Policy::default(),
+                    admitter.metrics().clone(),
+                )?);
+            } else if token_auth.wants_events() {
+                eprintln!(
+                    "wavix-relay: WARNING a key names an events_url but no events key is set (--events-key): nothing is posted"
+                );
+            }
             tokio::spawn(admitter.clone().serve(admissions));
             token_auth.clone().watch_keys();
             let ops = ops::serve(p.ops_bind, admitter).await?;

@@ -10,6 +10,7 @@ Every code below is emitted by the code in this repository.
 | --- | --- |
 | `VoiceSession.error.code` (React) | `get-session-failed`, `mic-denied`, `mic-unavailable`, `unsupported-browser`, `connect-failed`, `agent-timeout`, `connection-lost` |
 | `wavix_relay_auth_refused_total{reason}` | `no-token`, `malformed`, `bad-header`, `unknown-kid`, `bad-signature`, `wrong-audience`, `wrong-issuer`, `expired`, `not-yet-valid`, `lifetime-too-long`, `bad-claims`, `wrong-room`, `replayed` |
+| `wavix_relay_events_total{outcome}`, `verifyRelayEvent` | `delivered`, `retried`, `failed`, `dropped`; `missing-header`, `unknown-key`, `bad-signature`, `stale-timestamp`, `malformed` ([session events](#session-events)) |
 | `wavix_relay_limit_refused_total{reason}` | `rate-limited`, `too-many-sessions`, `relay-full` |
 | agent control API, `{ "error": ... }` | `unauthorized`, `invalid-body`, `invalid-field`, `busy`, `relay-unreachable`, `vad-unavailable`, `stt-unavailable`, `unknown-brain`, `unsupported-language`, `no-such-session` |
 | `wavix_agent_brain_errors_total{code}` and the `error` event | `brain-unreachable`, `brain-timeout`, `brain-redirect`, `brain-status`, `brain-oversized`, `brain-protocol`, `brain-failed`, `brain-truncated`, plus the code your brain sends |
@@ -98,6 +99,32 @@ a single string was given where the client races two transports (use
 `mintForTransports`, see the WebSocket section below); or the page connected
 twice (React StrictMode in development with a hand-rolled effect; the hooks
 are safe).
+
+## Session events
+
+### The application receives no events
+
+The relay posts only when the application's key entry in the JWKS has an
+`events_url` **and** the relay has an events key (`--events-key`). Without the
+key it logs a warning at start and posts nothing. Check
+`wavix_relay_events_total{outcome}`: `failed` means the application answered a
+final `4xx` or never answered after 10 attempts; `dropped` means the queue was full.
+
+### `bad-signature` or `unknown-key` from `verifyRelayEvent`
+
+You verified with the wrong public key, or read the body as parsed JSON and
+re-serialised it. Verify the exact bytes (`await request.text()`), with the
+public half of the relay's **events** key (not your minting key). During
+rotation pass an array of keys.
+
+### `stale-timestamp`
+
+Your clock and the relay's differ by more than 300 seconds, or a message was
+replayed late. Fix the clock, or raise `toleranceSeconds`.
+
+### A session shows as opened after it closed
+
+Delivery is unordered. Keep one record per `sessionId` and let a close win.
 
 ## Relay limits
 
