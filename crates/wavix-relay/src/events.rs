@@ -57,7 +57,7 @@ pub fn end_reason(reason: &moq_auth::lease::Reason) -> EndReason {
     use moq_auth::lease::Reason;
     match reason {
         Reason::Expired | Reason::Refused | Reason::Invalid => EndReason::Dropped,
-        Reason::Session(s) if matches!(s.as_str(), "bitrate" | "shutdown" | "closed") => {
+        Reason::Session(s) if matches!(s.as_str(), "bitrate" | "shutdown" | "closed" | "admin") => {
             EndReason::Closed
         }
         _ => EndReason::Left,
@@ -529,7 +529,7 @@ mod tests {
         );
         assert_eq!(end_reason(&Reason::Expired), EndReason::Dropped);
         assert_eq!(end_reason(&Reason::Refused), EndReason::Dropped);
-        for s in ["bitrate", "shutdown", "closed"] {
+        for s in ["bitrate", "shutdown", "closed", "admin"] {
             assert_eq!(end_reason(&Reason::Session(s.into())), EndReason::Closed);
         }
     }

@@ -16,6 +16,8 @@ export {
   mintCallTokens,
 } from "./call";
 export {
+  ADMIN_TOKEN_TYPE,
+  type AdminClaims,
   type Claims,
   type Limits,
   MAX_LIFETIME_SECONDS,
@@ -24,8 +26,17 @@ export {
   TOKEN_TYPE,
   TokenError,
 } from "./claims";
+export {
+  CLOSE_PARTICIPANT_PATH,
+  CloseParticipantError,
+  type CloseParticipantErrorReason,
+  type CloseParticipantOptions,
+  closeParticipant,
+  DEFAULT_CLOSE_TIMEOUT_MS,
+} from "./close";
 export { generateKeyFile } from "./key-file";
 export {
+  type AdminInput,
   createMinter,
   type Minter,
   type MinterOptions,

@@ -238,6 +238,12 @@ reasons map to `reason`: bitrate and shutdown to `CLOSED`, an expired, refused
 or invalid lease to `DROPPED`, everything else to `LEFT`. See
 [the guide](guide/session-events.md) and [ADR 0007](adr/0007-session-events-to-the-application.md).
 
+The application can close a participant's sessions through the ops listener's
+`POST /admin/close-participant`, authenticated by a short-lived `wavix-admin+jwt`
+signed with its minting key and verified against the same JWKS; each session ends
+with the reason `admin` (reported as `CLOSED`). See
+[ADR 0008](adr/0008-close-a-participants-sessions.md).
+
 ## 6. WebTransport and the WebSocket fallback
 
 - **Primary**: WebTransport (HTTP/3 over QUIC, UDP 443), unreliable-order

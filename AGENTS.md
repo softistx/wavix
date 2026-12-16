@@ -44,10 +44,12 @@ conformance spec in each language reads the same JSON fixtures under
 ## Invariants
 
 - **The relay never stores media and sends the application nothing but
-  signed session events.** It verifies a token with public keys it already
+  signed session events; it takes from it nothing but a signed request to close
+  a participant's sessions.** It verifies a token with public keys it already
   holds (offline) and forwards. It never asks the application anything and
   never waits for it: events leave through a bounded queue off the media path
-  (ADR 0007).
+  (ADR 0007), and the close request is verified offline against the same keys
+  (ADR 0008).
 - **The agent runs no LLM.** What the persona says comes from the
   application's brain port (HTTP + SSE). Speech models sit behind ports
   (`Vad`, `SpeechToText`, `TextToSpeech`) so a model can be swapped without

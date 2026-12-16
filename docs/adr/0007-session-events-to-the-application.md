@@ -54,7 +54,9 @@ application nothing but these signed events, off the hot path.
   reconcile, not a ledger. An application that needs more reads its own records
   of the room.
 - Closing a session from the application (`CLOSED` by request) is not part of
-  this decision; it needs an inbound path and gets its own ADR.
+  this decision; it needs an inbound path and has its own ADR
+  ([0008](0008-close-a-participants-sessions.md)), which amends the invariant
+  above.
 
 ## When to revisit
 

@@ -175,6 +175,48 @@ Delivery is **at least once**, and **not ordered**.
 Watch `wavix_relay_events_total{outcome}` (`delivered`, `retried`, `failed`,
 `dropped`) to see it work.
 
+## Closing a participant's sessions
+
+`closeParticipant` ends every live session a participant has in a room, for
+example when a student is removed from a class. Each ended session posts a
+`session.closed` event with reason `CLOSED`, so your presence records update
+the same way as for any other end.
+
+```ts
+import { closeParticipant, createMinter } from "@softistx/wavix-server";
+
+const closed = await closeParticipant({
+  minter, // the minter you already mint session tokens with
+  relayUrl: "http://relay.internal:9100", // the relay's ops listener
+  room: "class-12",
+  participant: "u-42",
+});
+// closed is the number of sessions ended; 0 when the person was not connected.
+```
+
+- It is idempotent: with no live session it succeeds and returns `0`.
+- `relayUrl` is the relay's **ops listener** (`--ops-bind`), not its public
+  address. It speaks plain HTTP: route it to your API over a private network or
+  a proxy, never to the internet.
+- The call is authenticated by a token the minter signs with the same key as
+  your session tokens (type `wavix-admin+jwt`, 60 seconds, single use), so there
+  is no extra secret to configure. It can only close sessions your application
+  admitted.
+- It throws a `CloseParticipantError`; `reason` is one of the relay's refusals
+  (`bad-signature`, `unknown-kid`, `wrong-audience`, `wrong-issuer`, `expired`,
+  `not-yet-valid`, `lifetime-too-long`, `bad-claims`, `malformed`,
+  `bad-header`, `no-token`, `replayed`, each with `status` 401), `unreachable`
+  (no answer) or `unexpected-response`
+  ([what each means](../troubleshooting.md#closing-a-participants-sessions)).
+- Closing does not stop the person from joining again with a token you already
+  issued or issue next. Stop minting tokens for them first, then close.
+
+Behind the call, `POST /admin/close-participant` with `Authorization: Bearer
+<token>` answers `200 {"closed": n}` or `401 {"error": reason}`; see
+[ADR 0008](../adr/0008-close-a-participants-sessions.md). The relay counts calls
+in `wavix_relay_admin_requests_total{outcome}` and the ended sessions in
+`wavix_relay_sessions_ended_total{reason="admin"}`.
+
 ## Try it locally
 
 The relay's test suite includes a stub application that checks the signature;
@@ -183,4 +225,5 @@ throwaway key, public half only) that both the Rust and the TypeScript tests
 verify, so you can check your own receiver against it.
 
 See also [troubleshooting](../troubleshooting.md#session-events) and
-[ADR 0007](../adr/0007-session-events-to-the-application.md).
+[ADR 0007](../adr/0007-session-events-to-the-application.md) and
+[ADR 0008](../adr/0008-close-a-participants-sessions.md).

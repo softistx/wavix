@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use moq_auth::{Grant, Patterns, Request};
-use wavix_proto::{Claims, Jwks, TokenError, VerifyOptions};
+use wavix_proto::{AdminClaims, Claims, Jwks, TokenError, VerifyOptions, verify_admin};
 
 use crate::events::EventTarget;
 use crate::limits::{Limits, SubKey};
@@ -111,7 +111,17 @@ pub struct TokenAuth {
     keys: KeyStore,
     options: VerifyOptions,
     replay: Mutex<ReplaySet>,
+    /// `jti`s of admin tokens, kept apart from the session tokens'.
+    admin_replay: Mutex<ReplaySet>,
     limits: Limits,
+}
+
+/// Whose session it is: the application, the room and the participant.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Who {
+    pub iss: String,
+    pub room: String,
+    pub sub: String,
 }
 
 /// What a verified token admits, and what the admission layer needs of it.
@@ -119,6 +129,8 @@ pub struct Decision {
     pub grant: Grant,
     /// Whose sessions the per-participant cap counts this one with.
     pub sub: SubKey,
+    /// Whom the session belongs to, for a close requested by the application.
+    pub who: Who,
     /// The token's own `lim.maxKbps`.
     pub token_kbps: Option<u32>,
     /// Where this session's open and close are posted, when its application
@@ -138,6 +150,7 @@ impl TokenAuth {
             keys: KeyStore::load(jwks_file)?,
             options: VerifyOptions::new(audience),
             replay: Mutex::default(),
+            admin_replay: Mutex::default(),
             limits,
         })
     }
@@ -158,6 +171,7 @@ impl TokenAuth {
             },
             options: VerifyOptions::new(audience),
             replay: Mutex::default(),
+            admin_replay: Mutex::default(),
             limits: Limits::default(),
         }
     }
@@ -209,6 +223,11 @@ impl TokenAuth {
         Ok(Decision {
             grant,
             sub: SubKey::new(&claims.iss, &claims.sub, &claims.room),
+            who: Who {
+                iss: claims.iss.clone(),
+                room: claims.room.clone(),
+                sub: claims.sub.clone(),
+            },
             token_kbps: claims.lim.as_ref().and_then(|l| l.max_kbps),
             events: jwks
                 .events_url(&claims.iss)
@@ -216,6 +235,27 @@ impl TokenAuth {
             jti: claims.jti.clone(),
             until,
         })
+    }
+
+    /// Verifies an admin token (ADR 0008) at unix time `now` and burns its
+    /// `jti`: the application's request, or the refusal label.
+    pub fn decide_admin(&self, token: &str, now: u64) -> Result<AdminClaims, &'static str> {
+        if token.is_empty() {
+            return Err("no-token");
+        }
+        let claims = verify_admin(token, &self.keys.current(), &self.options, now)
+            .map_err(|e: TokenError| e.reason())?;
+        let until = claims.exp.saturating_add(self.options.skew_secs);
+        if self
+            .admin_replay
+            .lock()
+            .expect("admin replay lock")
+            .insert(&claims.jti, until, now)
+        {
+            Ok(claims)
+        } else {
+            Err("replayed")
+        }
     }
 
     /// Whether any key of the JWKS names an events URL right now.

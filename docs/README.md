@@ -20,6 +20,7 @@ For people who run the relay and the agent, or change Wavix:
 | [ADR 0005: models behind ports](adr/0005-models-behind-ports.md) | you want to swap a speech model |
 | [ADR 0006: one-to-one call media through the relay](adr/0006-one-to-one-call-media-through-the-relay.md) | you ask why calls between people do not go peer to peer |
 | [ADR 0007: session events to the application](adr/0007-session-events-to-the-application.md) | you ask why the relay now calls your API, and what it promises |
+| [ADR 0008: close a participant's sessions](adr/0008-close-a-participants-sessions.md) | you ask how your API removes someone from a room, and how the call is authenticated |
 
 The packages' own pages: [`wavix-client`](../packages/wavix-client/README.md),
 [`wavix-react`](../packages/wavix-react/README.md),

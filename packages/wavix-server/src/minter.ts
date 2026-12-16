@@ -1,6 +1,13 @@
-import { type Claims, type Limits, MAX_LIFETIME_SECONDS, TOKEN_TYPE } from "./claims";
+import {
+  ADMIN_TOKEN_TYPE,
+  type AdminClaims,
+  type Claims,
+  type Limits,
+  MAX_LIFETIME_SECONDS,
+  TOKEN_TYPE,
+} from "./claims";
 import { loadKeyFile } from "./key-file";
-import { checkShape } from "./paths";
+import { checkAdminShape, checkShape } from "./paths";
 
 export interface MinterOptions {
   /** Path of the private key file (JWK, mode 0600). */
@@ -24,6 +31,13 @@ export interface MintInput {
   pubs: string[];
   subs: string[];
   lim?: Limits;
+}
+
+/** What an admin token asks the relay to do. */
+export interface AdminInput {
+  room: string;
+  /** The `sub` your application minted for the participant. */
+  participant: string;
 }
 
 /** One entry of the relay's JWKS file. */
@@ -56,6 +70,12 @@ export interface Minter {
    * agent's own token is made, so never pass a user-supplied `sub` to `mint`.
    */
   mintForTransports(input: MintInput): Promise<TransportTokens>;
+  /**
+   * A short-lived token (typ `wavix-admin+jwt`, same key and `kid`) that asks
+   * the relay to close `participant`'s sessions in `room`. One `jti` per call:
+   * the relay accepts each once. Send it with `closeParticipant`.
+   */
+  mintAdmin(input: AdminInput): Promise<string>;
   /** The public key to mount in the relay's JWKS. */
   publicJwk(): PublicJwk;
   /** The ready-made JWKS document for this one key. */
@@ -87,6 +107,17 @@ export async function createMinter(options: MinterOptions): Promise<Minter> {
     app: options.app,
   };
 
+  async function sign(typ: string, claims: object): Promise<string> {
+    const header = encode({ alg: "EdDSA", typ, kid: options.kid });
+    const signingInput = `${header}.${encode(claims)}`;
+    const signature = await crypto.subtle.sign(
+      "Ed25519",
+      privateKey,
+      new TextEncoder().encode(signingInput),
+    );
+    return `${signingInput}.${Buffer.from(signature).toString("base64url")}`;
+  }
+
   async function mint(input: MintInput): Promise<string> {
     const iat = clock();
     const claims: Claims = {
@@ -103,18 +134,26 @@ export async function createMinter(options: MinterOptions): Promise<Minter> {
     };
     const bad = checkShape(claims);
     if (bad) throw new Error(`cannot mint a token: invalid ${bad}`);
-    const header = encode({ alg: "EdDSA", typ: TOKEN_TYPE, kid: options.kid });
-    const signingInput = `${header}.${encode(claims)}`;
-    const signature = await crypto.subtle.sign(
-      "Ed25519",
-      privateKey,
-      new TextEncoder().encode(signingInput),
-    );
-    return `${signingInput}.${Buffer.from(signature).toString("base64url")}`;
+    return sign(TOKEN_TYPE, claims);
   }
 
   return {
     mint,
+    async mintAdmin(input) {
+      const iat = clock();
+      const claims: AdminClaims = {
+        iss: options.app,
+        aud: options.audience,
+        iat,
+        exp: iat + ttl,
+        jti: crypto.randomUUID(),
+        room: input.room,
+        sub: input.participant,
+      };
+      const bad = checkAdminShape(claims);
+      if (bad) throw new Error(`cannot mint an admin token: invalid ${bad}`);
+      return sign(ADMIN_TOKEN_TYPE, claims);
+    },
     async mintForTransports(input) {
       if (input.sub === AGENT_ID) {
         throw new Error(`cannot mint a user token: "${AGENT_ID}" is the agent's id`);
