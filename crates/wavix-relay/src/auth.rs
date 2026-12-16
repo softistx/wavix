@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use moq_auth::{Grant, Patterns, Request};
 use wavix_proto::{Claims, Jwks, TokenError, VerifyOptions};
 
+use crate::events::EventTarget;
 use crate::limits::{Limits, SubKey};
 
 /// How often the JWKS file is looked at for a change.
@@ -120,6 +121,9 @@ pub struct Decision {
     pub sub: SubKey,
     /// The token's own `lim.maxKbps`.
     pub token_kbps: Option<u32>,
+    /// Where this session's open and close are posted, when its application
+    /// has an `events_url`.
+    pub events: Option<EventTarget>,
     /// The token's `jti` and the time until which it must stay recorded.
     /// [`TokenAuth::record`] burns it, once the session is really admitted.
     jti: String,
@@ -186,7 +190,8 @@ impl TokenAuth {
     /// need. Nothing is recorded: see [`Self::record`].
     pub fn decide_full(&self, request: &Request, now: u64) -> Result<Decision, &'static str> {
         let token = presented_token(request).ok_or("no-token")?;
-        let claims = wavix_proto::verify(&token, &self.keys.current(), &self.options, now)
+        let jwks = self.keys.current();
+        let claims = wavix_proto::verify(&token, &jwks, &self.options, now)
             .map_err(|e: TokenError| e.reason())?;
         if request.path.trim_matches('/') != claims.root_path() {
             return Err("wrong-room");
@@ -205,9 +210,17 @@ impl TokenAuth {
             grant,
             sub: SubKey::new(&claims.iss, &claims.sub, &claims.room),
             token_kbps: claims.lim.as_ref().and_then(|l| l.max_kbps),
+            events: jwks
+                .events_url(&claims.iss)
+                .map(|url| EventTarget::new(url, &claims.room, &claims.sub)),
             jti: claims.jti.clone(),
             until,
         })
+    }
+
+    /// Whether any key of the JWKS names an events URL right now.
+    pub fn wants_events(&self) -> bool {
+        self.keys.current().has_events()
     }
 
     /// Looks at the JWKS file every few seconds for as long as the relay runs.

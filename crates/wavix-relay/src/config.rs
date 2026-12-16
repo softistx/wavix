@@ -23,6 +23,7 @@ const USAGE: &str = "usage: wavix-relay --dev [--bind <addr:port>]
                    [--bind <addr:port>] [--web-bind <addr:port>] [--ops-bind <addr:port>]
                    [--max-kbps <n>] [--max-sessions-per-sub <n>] [--max-session-secs <n>]
                    [--connections-per-minute <n>] [--max-sessions <n>] [--trusted-proxy <ip|cidr>]...
+                   [--events-key <file>]
        wavix-relay health [--config <file>] [--ops-bind <addr:port>]
 every option also reads WAVIX_RELAY_<NAME> (WAVIX_RELAY_MAX_KBPS, ...) and a [tls] / [limits] table of the config file";
 
@@ -53,6 +54,10 @@ pub struct Production {
     /// not counted against one per-address rate: their address is the
     /// proxy's, shared by every client behind it.
     pub trusted_proxies: Vec<Cidr>,
+    /// The relay's Ed25519 key (a private JWK file) that signs the session
+    /// events it posts to an application. Without it nothing is posted, even
+    /// for an application whose key names an `events_url`.
+    pub events_key: Option<PathBuf>,
 }
 
 /// What the command line asked for.
@@ -76,6 +81,7 @@ struct Layer {
     ops_bind: Option<SocketAddr>,
     jwks: Option<PathBuf>,
     audience: Option<String>,
+    events_key: Option<PathBuf>,
     tls: TlsLayer,
     limits: LimitsLayer,
     /// IPs or CIDR ranges; the highest layer that sets any wins as a whole.
@@ -110,6 +116,7 @@ impl Layer {
             ops_bind: self.ops_bind.or(lower.ops_bind),
             jwks: self.jwks.or(lower.jwks),
             audience: self.audience.or(lower.audience),
+            events_key: self.events_key.or(lower.events_key),
             tls: TlsLayer {
                 cert: self.tls.cert.or(lower.tls.cert),
                 key: self.tls.key.or(lower.tls.key),
@@ -161,6 +168,7 @@ fn env_layer(get: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<Layer> {
         ops_bind: parse("OPS_BIND", text("OPS_BIND"))?,
         jwks: text("JWKS").map(PathBuf::from),
         audience: text("AUDIENCE"),
+        events_key: text("EVENTS_KEY").map(PathBuf::from),
         tls: TlsLayer {
             cert: text("TLS_CERT").map(PathBuf::from),
             key: text("TLS_KEY").map(PathBuf::from),
@@ -227,6 +235,7 @@ fn cli_layer(args: impl Iterator<Item = String>) -> anyhow::Result<Cli> {
             "--ops-bind" => l.ops_bind = Some(value("--ops-bind")?.parse()?),
             "--jwks" => l.jwks = Some(PathBuf::from(value("--jwks")?)),
             "--audience" => l.audience = Some(value("--audience")?),
+            "--events-key" => l.events_key = Some(PathBuf::from(value("--events-key")?)),
             "--tls-cert" => l.tls.cert = Some(PathBuf::from(value("--tls-cert")?)),
             "--tls-key" => l.tls.key = Some(PathBuf::from(value("--tls-key")?)),
             "--max-kbps" => l.limits.max_kbps = Some(value("--max-kbps")?.parse()?),
@@ -289,6 +298,7 @@ fn parse_layered(
         anyhow::ensure!(
             layer.jwks.is_none()
                 && layer.audience.is_none()
+                && layer.events_key.is_none()
                 && layer.tls.cert.is_none()
                 && layer.tls.key.is_none()
                 && layer.tls.self_signed != Some(true)
@@ -354,6 +364,7 @@ fn parse_layered(
         ops_bind,
         limits,
         trusted_proxies,
+        events_key: layer.events_key,
     })))
 }
 
@@ -505,6 +516,35 @@ mod tests {
         assert_eq!(p.tls, Tls::SelfSigned);
         assert_eq!(p.ops_bind, DEFAULT_OPS_BIND.parse().unwrap());
         assert_eq!(p.limits, Limits::default());
+    }
+
+    #[test]
+    fn the_events_key_comes_from_a_flag_the_environment_or_the_file() {
+        let base = [
+            "--jwks",
+            "k.json",
+            "--audience",
+            "https://r",
+            "--tls-self-signed",
+        ];
+        assert_eq!(production(&base, &[], None).events_key, None);
+        let file = "events_key = \"/f.json\"";
+        assert_eq!(
+            production(&base, &[], Some(file)).events_key,
+            Some(PathBuf::from("/f.json"))
+        );
+        let env = [("WAVIX_RELAY_EVENTS_KEY", "/e.json")];
+        assert_eq!(
+            production(&base, &env, Some(file)).events_key,
+            Some(PathBuf::from("/e.json"))
+        );
+        let mut flagged = base.to_vec();
+        flagged.extend(["--events-key", "/c.json"]);
+        assert_eq!(
+            production(&flagged, &env, Some(file)).events_key,
+            Some(PathBuf::from("/c.json"))
+        );
+        assert!(parse_with(&["--dev", "--events-key", "/c.json"], &[], None).is_err());
     }
 
     #[test]

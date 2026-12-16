@@ -34,4 +34,19 @@ export {
   type TransportTokens,
 } from "./minter";
 export { anyMatches, isValidPath, isValidPattern, pathMatches } from "./paths";
+export {
+  DEFAULT_TOLERANCE_SECONDS,
+  RELAY_KEY_ID_HEADER,
+  RELAY_SIGNATURE_HEADER,
+  RELAY_TIMESTAMP_HEADER,
+  type RelayEvent,
+  RelayEventError,
+  type RelayEventErrorReason,
+  type RelayPublicKey,
+  type SessionClosed,
+  type SessionEndReason,
+  type SessionOpened,
+  type VerifyRelayEventOptions,
+  verifyRelayEvent,
+} from "./relay-event";
 export { DEFAULT_SKEW_SECONDS, type VerifyOptions, verifyToken } from "./verify";
