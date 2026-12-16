@@ -16,7 +16,7 @@ use moq_net::stats::{Registry, Role};
 use moq_relay::auth::{Admission, Admissions, Error as AdmitError};
 use tokio::sync::oneshot;
 
-use crate::auth::{TokenAuth, unix_now};
+use crate::auth::{TokenAuth, Who, unix_now};
 use crate::events::{Emitter, EndReason, EventTarget, end_reason};
 use crate::limits::{AddrLimiter, Cidr, Limits, Meter, Slot, Slots, SubCounter, SubGuard};
 use crate::metrics::{Metrics, transport_label};
@@ -49,6 +49,7 @@ struct Admitted {
     transport: &'static str,
     cap_kbps: Option<u32>,
     events: Option<EventTarget>,
+    who: Who,
 }
 
 /// What a live session holds until it ends.
@@ -61,6 +62,12 @@ struct Held {
 struct Watched {
     meter: Meter,
     kill: Option<oneshot::Sender<()>>,
+}
+
+/// A live session the application can ask to close.
+struct Closable {
+    who: Who,
+    close: oneshot::Sender<()>,
 }
 
 /// Every limit and counter an admission uses.
@@ -76,6 +83,8 @@ pub struct Admitter {
     metrics: Arc<Metrics>,
     stats: Registry,
     watched: Mutex<HashMap<String, Watched>>,
+    /// Every live session, by tier, for [`Self::close_participant`].
+    live: Mutex<HashMap<String, Closable>>,
     /// Posts session open and close to the application; unset posts nothing.
     events: OnceLock<Arc<Emitter>>,
 }
@@ -110,6 +119,7 @@ impl Admitter {
             metrics,
             stats,
             watched: Mutex::default(),
+            live: Mutex::default(),
             events: OnceLock::new(),
         })
     }
@@ -152,6 +162,7 @@ impl Admitter {
             transport: transport_label(request.transport),
             cap_kbps: self.limits.kbps_cap(decision.token_kbps),
             events: decision.events,
+            who: decision.who,
         })
     }
 
@@ -201,6 +212,7 @@ impl Admitter {
             transport,
             cap_kbps,
             events,
+            who,
         } = admitted;
         let tier = held.slot.tier();
         let (kill, killed) = oneshot::channel();
@@ -213,6 +225,11 @@ impl Admitter {
                 },
             );
         }
+        let (close, closed_by_app) = oneshot::channel();
+        self.live
+            .lock()
+            .expect("live lock")
+            .insert(tier.clone(), Closable { who, close });
         self.metrics.session_started(transport);
         let report = self.events.get().cloned().zip(events);
         if let Some((emitter, target)) = &report {
@@ -226,17 +243,66 @@ impl Admitter {
                     producer.revoke(Reason::Session("bitrate".into()));
                     ("bitrate", EndReason::Closed)
                 }
+                Ok(()) = closed_by_app => {
+                    producer.revoke(Reason::Session("admin".into()));
+                    ("admin", EndReason::Closed)
+                }
             };
             if let Some((emitter, target)) = &report {
                 emitter.emit(target, &target.closed(ended));
             }
             me.watched.lock().expect("watched lock").remove(&tier);
+            me.live.lock().expect("live lock").remove(&tier);
             me.metrics.ended.count(why);
             me.metrics.session_ended(transport);
             // The sub's place and the slot go back only now.
             drop(held);
         });
         consumer
+    }
+
+    /// Ends every live session of `who`; returns how many it asked to end.
+    /// Each emits `session.closed` with reason `CLOSED` as it ends.
+    pub fn close_participant(&self, who: &Who) -> usize {
+        let mut live = self.live.lock().expect("live lock");
+        let tiers: Vec<String> = live
+            .iter()
+            .filter(|(_, s)| s.who == *who)
+            .map(|(tier, _)| tier.clone())
+            .collect();
+        tiers
+            .into_iter()
+            .filter_map(|tier| live.remove(&tier))
+            .map(|s| s.close.send(()).is_ok())
+            .filter(|sent| *sent)
+            .count()
+    }
+
+    /// The admin endpoint's decision: verifies the application's token, then
+    /// closes the sessions it names. `Ok` is the number of sessions closed
+    /// (0 when there are none); `Err` is the refusal label.
+    pub fn admin_close(&self, token: &str, now_unix: u64) -> Result<usize, &'static str> {
+        match self.auth.decide_admin(token, now_unix) {
+            Ok(claims) => {
+                self.metrics.admin.count("closed");
+                let who = Who {
+                    iss: claims.iss,
+                    room: claims.room,
+                    sub: claims.sub,
+                };
+                let closed = self.close_participant(&who);
+                eprintln!(
+                    "wavix-relay: closed {closed} session(s) of {:?} in room {:?} at the application's request",
+                    who.sub, who.room
+                );
+                Ok(closed)
+            }
+            Err(reason) => {
+                self.metrics.admin.count(reason);
+                eprintln!("wavix-relay: refused an admin request ({reason})");
+                Err(reason)
+            }
+        }
     }
 
     /// Samples the bytes each watched session published and ends the ones
@@ -296,6 +362,7 @@ fn end_label(reason: &Reason) -> &'static str {
         Reason::Refused | Reason::Invalid => "other",
         Reason::Session(s) if s == "bitrate" => "bitrate",
         Reason::Session(s) if s == "shutdown" => "shutdown",
+        Reason::Session(s) if s == "admin" => "admin",
         _ => "closed",
     }
 }
@@ -373,6 +440,107 @@ mod tests {
         Limits {
             connections_per_minute: 0,
             ..Limits::default()
+        }
+    }
+
+    /// A stub application that keeps the bodies of the events posted to it.
+    async fn stub_application() -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+        use axum::extract::State;
+        let seen: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+        async fn hook(State(seen): State<Arc<Mutex<Vec<serde_json::Value>>>>, body: String) {
+            seen.lock()
+                .unwrap()
+                .push(serde_json::from_str(&body).unwrap());
+        }
+        let app = axum::Router::new()
+            .route("/hook", axum::routing::post(hook))
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}/hook"), seen)
+    }
+
+    fn admin(fx: &Fx, room: &str, sub: &str, jti: &str) -> String {
+        fx.key.sign_admin(
+            "k1",
+            &serde_json::json!({
+                "iss": "pilot", "aud": AUD, "iat": NOW, "exp": NOW + 60,
+                "jti": jti, "room": room, "sub": sub
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn closing_a_participant_ends_its_sessions_and_posts_closed() {
+        use aws_lc_rs::encoding::AsBigEndian;
+        use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+        let fx = Fx::new();
+        let (url, seen) = stub_application().await;
+        let jwks = Jwks::parse(&fx.key.jwks_json_with_events("k1", "pilot", &url)).unwrap();
+        let limits = open();
+        let a = Admitter::behind(
+            Arc::new(TokenAuth::with_jwks(jwks, AUD).limited(limits)),
+            limits,
+            Vec::new(),
+            Arc::new(Metrics::default()),
+            Registry::default(),
+        );
+        let pair = Ed25519KeyPair::generate().unwrap();
+        let seed = pair.seed().unwrap();
+        let signer = crate::events::Signer::from_parts(
+            seed.as_be_bytes().unwrap().as_ref(),
+            pair.public_key().as_ref(),
+            "relay-1",
+        )
+        .unwrap();
+        a.send_events(Emitter::start(signer, Default::default(), a.metrics().clone()).unwrap());
+        let now = Instant::now();
+        let mut leases = Vec::new();
+        for (sub, jti) in [("u-1", "j-1"), ("u-1", "j-2"), ("u-2", "j-3")] {
+            let admitted = a
+                .check(&request(&fx.token(sub, jti)), NOW, now)
+                .unwrap_or_else(|r| panic!("{r:?}"));
+            leases.push((sub, a.start(admitted)));
+        }
+
+        // Another room's `u-1` is not touched.
+        assert_eq!(a.admin_close(&admin(&fx, "r-9", "u-1", "a-0"), NOW), Ok(0));
+        // A bad token closes nothing and says why.
+        assert_eq!(a.admin_close("x.y.z", NOW), Err("malformed"));
+        assert_eq!(a.admin_close("", NOW), Err("no-token"));
+
+        let token = admin(&fx, "r-1", "u-1", "a-1");
+        assert_eq!(a.admin_close(&token, NOW), Ok(2));
+        // The same token again is a replay, not a second close.
+        assert_eq!(a.admin_close(&token, NOW), Err("replayed"));
+        // Nothing is left to close, and that is a success.
+        assert_eq!(a.admin_close(&admin(&fx, "r-1", "u-1", "a-2"), NOW), Ok(0));
+
+        for (sub, lease) in &leases {
+            let ended = tokio::time::timeout(Duration::from_millis(300), lease.closed()).await;
+            assert_eq!(ended.is_ok(), *sub == "u-1", "{sub}");
+        }
+        assert_eq!(a.metrics().ended.get("admin"), 2);
+
+        // Two opened for each of u-1's sessions and u-2's, two closed with CLOSED.
+        for _ in 0..400 {
+            if seen.lock().unwrap().len() >= 5 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let events = seen.lock().unwrap().clone();
+        let closed: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] == "session.closed")
+            .collect();
+        assert_eq!(closed.len(), 2, "{events:?}");
+        for e in closed {
+            assert_eq!(
+                (e["participant"].as_str(), e["reason"].as_str()),
+                (Some("u-1"), Some("CLOSED"))
+            );
         }
     }
 

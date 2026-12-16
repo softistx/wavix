@@ -109,16 +109,21 @@ per-address connection rate is the guard against floods meanwhile.
 
 ### Operations: `/metrics`, `/health`, `health`
 
-The ops listener serves Prometheus text on `/metrics` and `ok` on `/health`.
-Bind it to the loopback or an internal network, never a public address.
+The ops listener serves Prometheus text on `/metrics`, `ok` on `/health` and
+`POST /admin/close-participant`, with which the application closes a
+participant's sessions (a signed `wavix-admin+jwt` bearer token verified against
+the JWKS, [ADR 0008](../../docs/adr/0008-close-a-participants-sessions.md)).
+Bind it to the loopback or an internal network, never a public address; route
+it to the application over a private network.
 
 | Metric | Labels |
 | ------ | ------ |
 | `wavix_relay_sessions` | `transport` (`webtransport`, `websocket`, `other`) |
 | `wavix_relay_auth_refused_total` | `reason` (`no-token`, `malformed`, `bad-header`, `unknown-kid`, `bad-signature`, `wrong-audience`, `wrong-issuer`, `expired`, `not-yet-valid`, `lifetime-too-long`, `bad-claims`, `wrong-room`, `replayed`) |
 | `wavix_relay_limit_refused_total` | `reason` (`rate-limited`, `too-many-sessions`, `relay-full`) |
-| `wavix_relay_sessions_ended_total` | `reason` (`closed`, `duration`, `bitrate`, `shutdown`, `other`) |
+| `wavix_relay_sessions_ended_total` | `reason` (`closed`, `duration`, `bitrate`, `shutdown`, `admin`, `other`) |
 | `wavix_relay_bytes_total` | `direction` (`in` from publishers, `out` to subscribers) |
+| `wavix_relay_admin_requests_total` | `outcome` (`closed`, and the token refusals plus `replayed`) |
 | `wavix_relay_events_total` | `outcome` (`delivered`, `retried`, `failed`, `dropped`) |
 | `wavix_relay_objects_dropped_total` | none (frames skipped past a subscriber's latency budget) |
 

@@ -12,7 +12,11 @@ An application running a class gets, in steps:
 - **Presence** (shipped on the integration branch): the relay posts a signed
   `session.opened` and `session.closed` to the application, which verifies them
   with `verifyRelayEvent` ([guide](guide/session-events.md)).
-- Closing a person's session from the application.
+- **Closing a person's sessions from the application** (in progress on the
+  integration branch): `closeParticipant` in `@softistx/wavix-server` ends every
+  live session of a participant in a room, and the relay reports each as
+  `CLOSED` ([guide](guide/session-events.md#closing-a-participants-sessions),
+  [ADR 0008](adr/0008-close-a-participants-sessions.md)).
 - One-to-many rooms: one teacher publishes, many students only listen.
 - Screen sharing in a room.
 

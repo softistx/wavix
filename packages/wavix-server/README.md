@@ -218,6 +218,28 @@ export async function POST(request: Request): Promise<Response> {
 
 See [Know who is in a room](../../docs/guide/session-events.md).
 
+## Closing a participant's sessions
+
+`closeParticipant` ends every live session of a participant in a room, through
+the relay's ops listener, with a 60-second admin token your minter signs with
+the key it already holds. It returns the number closed (`0` when there is none)
+and throws a `CloseParticipantError` otherwise:
+
+```ts
+import { closeParticipant } from "@softistx/wavix-server";
+
+const closed = await closeParticipant({
+  minter,
+  relayUrl: "http://relay.internal:9100",
+  room: "class-12",
+  participant: "u-42",
+});
+```
+
+Each ended session posts `session.closed` with reason `CLOSED`. Stop minting
+tokens for the person first: closing does not block a new join. See
+[Closing a participant's sessions](../../docs/guide/session-events.md#closing-a-participants-sessions).
+
 ## Exports
 
 | Export | What it is |
@@ -227,6 +249,7 @@ See [Know who is in a room](../../docs/guide/session-events.md).
 | `generateKeyFile` | write a new private key file (mode 0600, never overwrites) |
 | `verifyToken`, `VerifyOptions`, `DEFAULT_SKEW_SECONDS`, `TokenError`, `RefusalReason` | check a token as the relay does |
 | `verifyRelayEvent`, `RelayEvent`, `SessionOpened`, `SessionClosed`, `SessionEndReason`, `RelayEventError`, `DEFAULT_TOLERANCE_SECONDS` | check a session event the relay posted |
+| `closeParticipant`, `CloseParticipantError`, `CloseParticipantOptions`, `CloseParticipantErrorReason`, `CLOSE_PARTICIPANT_PATH`, `DEFAULT_CLOSE_TIMEOUT_MS`, `AdminClaims`, `AdminInput`, `ADMIN_TOKEN_TYPE`, `Minter.mintAdmin` | close a participant's sessions from your API |
 | `Claims`, `Limits`, `MAX_LIFETIME_SECONDS`, `TOKEN_TYPE`, `rootPath` | the token's shape and the path a client dials |
 | `pathMatches`, `anyMatches`, `isValidPath`, `isValidPattern` | the `pubs` / `subs` pattern rules |
 | `BrainRequest`, `BrainEvent`, `BrainHandler`, `BrainInterruption`, `sseFrame`, `brainRequestProblem` | the brain port |

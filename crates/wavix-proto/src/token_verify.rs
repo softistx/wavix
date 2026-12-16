@@ -6,7 +6,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
 
 use crate::token::{Claims, MAX_LIFETIME_SECS, TOKEN_TYPE, TokenError};
-use crate::token_jwks::Jwks;
+use crate::token_jwks::{Jwks, PublicKey};
 
 /// Longest token the verifier looks at.
 const MAX_TOKEN_LEN: usize = 4096;
@@ -48,6 +48,28 @@ pub fn verify(
     options: &VerifyOptions,
     now: u64,
 ) -> Result<Claims, TokenError> {
+    let (payload, key) = open(token, jwks, TOKEN_TYPE)?;
+    let claims: Claims =
+        serde_json::from_slice(&payload).map_err(|e| TokenError::BadClaims(e.to_string()))?;
+    if claims.aud != options.audience {
+        return Err(TokenError::WrongAudience);
+    }
+    if claims.iss != key.app {
+        return Err(TokenError::WrongIssuer);
+    }
+    check_times(claims.iat, claims.exp, options.skew_secs, now)?;
+    claims.check_shape()?;
+    Ok(claims)
+}
+
+/// Shape, header (`alg` EdDSA and the expected `typ`), key and signature of a
+/// compact JWS; returns the payload bytes and the key that signed. Nothing in
+/// the payload is read before the signature holds.
+pub(crate) fn open<'a>(
+    token: &str,
+    jwks: &'a Jwks,
+    typ: &str,
+) -> Result<(Vec<u8>, &'a PublicKey), TokenError> {
     if token.len() > MAX_TOKEN_LEN {
         return Err(TokenError::Malformed);
     }
@@ -63,7 +85,7 @@ pub fn verify(
             .map_err(|_| TokenError::Malformed)
     };
     let header: Header = serde_json::from_slice(&decode(h)?).map_err(|_| TokenError::BadHeader)?;
-    if header.alg != "EdDSA" || header.typ != TOKEN_TYPE {
+    if header.alg != "EdDSA" || header.typ != typ {
         return Err(TokenError::BadHeader);
     }
     let key = jwks.get(&header.kid).ok_or(TokenError::UnknownKid)?;
@@ -71,29 +93,24 @@ pub fn verify(
     UnparsedPublicKey::new(&ED25519, key.x)
         .verify(&token.as_bytes()[..h.len() + 1 + p.len()], &signature)
         .map_err(|_| TokenError::BadSignature)?;
+    Ok((decode(p)?, key))
+}
 
-    let claims: Claims =
-        serde_json::from_slice(&decode(p)?).map_err(|e| TokenError::BadClaims(e.to_string()))?;
-    if claims.aud != options.audience {
-        return Err(TokenError::WrongAudience);
-    }
-    if claims.iss != key.app {
-        return Err(TokenError::WrongIssuer);
-    }
-    if claims.exp <= claims.iat {
+/// The lifetime and clock checks every Wavix JWS shares.
+pub(crate) fn check_times(iat: u64, exp: u64, skew: u64, now: u64) -> Result<(), TokenError> {
+    if exp <= iat {
         return Err(TokenError::BadClaims("exp before iat".into()));
     }
-    if claims.exp - claims.iat > MAX_LIFETIME_SECS {
+    if exp - iat > MAX_LIFETIME_SECS {
         return Err(TokenError::LifetimeTooLong);
     }
-    if claims.iat > now.saturating_add(options.skew_secs) {
+    if iat > now.saturating_add(skew) {
         return Err(TokenError::NotYetValid);
     }
-    if now > claims.exp.saturating_add(options.skew_secs) {
+    if now > exp.saturating_add(skew) {
         return Err(TokenError::Expired);
     }
-    claims.check_shape()?;
-    Ok(claims)
+    Ok(())
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -138,6 +155,14 @@ pub mod testkit {
 
         pub fn sign(&self, kid: &str, claims: &serde_json::Value) -> String {
             let header = serde_json::json!({ "alg": "EdDSA", "typ": TOKEN_TYPE, "kid": kid });
+            self.sign_with_header(&header, claims)
+        }
+
+        /// An admin token (typ `wavix-admin+jwt`) with these claims.
+        pub fn sign_admin(&self, kid: &str, claims: &serde_json::Value) -> String {
+            let header = serde_json::json!({
+                "alg": "EdDSA", "typ": crate::ADMIN_TOKEN_TYPE, "kid": kid
+            });
             self.sign_with_header(&header, claims)
         }
 

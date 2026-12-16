@@ -46,6 +46,11 @@ pub struct Claims {
     pub lim: Option<Limits>,
 }
 
+/// An identifier claim: 1 to 128 printable ASCII characters.
+pub(crate) fn id_ok(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128 && s.chars().all(|c| c.is_ascii_graphic())
+}
+
 impl Claims {
     /// The path a client dials and the root of `pubs` and `subs`:
     /// `wavix/<iss>/<room>` (architecture 3).
@@ -65,8 +70,6 @@ impl Claims {
     /// Structural checks on the claim values (not on time or signature).
     pub(crate) fn check_shape(&self) -> Result<(), TokenError> {
         let bad = |what: &str| Err(TokenError::BadClaims(what.to_string()));
-        let id_ok =
-            |s: &str| !s.is_empty() && s.len() <= 128 && s.chars().all(|c| c.is_ascii_graphic());
         if !id_ok(&self.iss) || self.iss.contains('/') {
             return bad("iss");
         }

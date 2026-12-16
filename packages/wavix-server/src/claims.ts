@@ -27,6 +27,20 @@ export const MAX_LIFETIME_SECONDS = 60;
 /** The JWS `typ` header of every token. */
 export const TOKEN_TYPE = "wavix+jwt";
 
+/** The JWS `typ` header of an admin token (ADR 0008). */
+export const ADMIN_TOKEN_TYPE = "wavix-admin+jwt";
+
+/** The claims of an admin token: close `sub`'s sessions in `room`. */
+export interface AdminClaims {
+  iss: string;
+  aud: string;
+  iat: number;
+  exp: number;
+  jti: string;
+  room: string;
+  sub: string;
+}
+
 /** The labels the relay counts; the shared fixtures name them. */
 export type RefusalReason =
   | "malformed"

@@ -49,7 +49,24 @@ export function anyMatches(patterns: readonly string[], path: string): boolean {
   return patterns.some((pattern) => pathMatches(pattern, path));
 }
 
-/** Throws a message naming the first claim value that is not acceptable. */
+const idOk = (s: unknown): boolean =>
+  typeof s === "string" && s.length > 0 && s.length <= 128 && /^[\x21-\x7e]+$/.test(s);
+
+/** The first admin claim value that is not acceptable, if any. */
+export function checkAdminShape(claims: {
+  iss: string;
+  sub: string;
+  jti: string;
+  room: string;
+}): string | undefined {
+  if (!idOk(claims.iss) || claims.iss.includes("/")) return "iss";
+  if (!idOk(claims.sub)) return "participant";
+  if (!idOk(claims.jti) || claims.jti.length > 64) return "jti";
+  if (typeof claims.room !== "string" || !isValidPath(claims.room)) return "room";
+  return undefined;
+}
+
+/** The first claim value that is not acceptable, if any. */
 export function checkShape(claims: {
   iss: string;
   sub: string;
@@ -58,8 +75,6 @@ export function checkShape(claims: {
   pubs: readonly string[];
   subs: readonly string[];
 }): string | undefined {
-  const idOk = (s: unknown): boolean =>
-    typeof s === "string" && s.length > 0 && s.length <= 128 && /^[\x21-\x7e]+$/.test(s);
   if (!idOk(claims.iss) || claims.iss.includes("/")) return "iss";
   if (!idOk(claims.sub)) return "sub";
   if (!idOk(claims.jti) || claims.jti.length > 64) return "jti";
