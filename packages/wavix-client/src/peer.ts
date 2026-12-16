@@ -1,11 +1,11 @@
 import type { CameraPublisher } from "./camera";
-import type { VideoCatalogEntry } from "./catalog";
 import type { LocalBroadcast } from "./local";
 import type { MicPublisher } from "./mic";
-import type { PlayoutStats, RemoteAudio, RemoteAudioOptions } from "./playback";
-import type { RemoteBroadcast } from "./remote";
+import { RemoteParticipant } from "./participant";
+import type { PlayoutStats, RemoteAudioOptions } from "./playback";
 import type { Session } from "./session";
-import type { RemoteVideo, VideoStats } from "./video-playback";
+import { attempt, rms, under } from "./util";
+import type { VideoStats } from "./video-playback";
 
 /** What a `PeerCall` needs of a `Session`; a seam for tests. */
 export type PeerSession = Pick<Session, "publish" | "subscribe" | "close">;
@@ -37,33 +37,6 @@ export interface PeerCallOptions {
   onVideoError?: (error: Error) => void;
 }
 
-/** A frame older than this no longer counts as the peer's voice (frames are 20 ms). */
-const PEER_SILENCE_MS = 120;
-
-/** A broadcast name under an optional root: `""` gives the bare name. */
-function under(root: string, name: string): string {
-  return root === "" ? name : `${root}/${name}`;
-}
-
-function rms(analyser: AnalyserNode, block: Float32Array<ArrayBuffer>): number {
-  analyser.getFloatTimeDomainData(block);
-  let sum = 0;
-  for (const x of block) sum += x * x;
-  return Math.sqrt(sum / block.length);
-}
-
-/** Runs each step on its own, so one that throws never skips the ones after it. */
-function attempt(steps: readonly (() => unknown)[]): void {
-  for (const step of steps) {
-    try {
-      const result = step();
-      if (result instanceof Promise) result.catch(() => {});
-    } catch {
-      // already closed, or never opened
-    }
-  }
-}
-
 /**
  * One side of a one-to-one call over a connected `Session`: it publishes this
  * person's microphone as `<root>/<me>`, waits for `<root>/<peer>` to be
@@ -90,12 +63,8 @@ export class PeerCall {
   readonly #block: Float32Array<ArrayBuffer>;
   readonly #local: Pick<LocalBroadcast, "publishCamera">;
   #camera: CameraPublisher | undefined;
-  #remote: RemoteBroadcast | undefined;
-  #audio: RemoteAudio | undefined;
-  #video: RemoteVideo | undefined;
+  #participant: RemoteParticipant | undefined;
   #canvas: HTMLCanvasElement | undefined;
-  #remoteEntry: VideoCatalogEntry | undefined;
-  #lastFrameAt = Number.NEGATIVE_INFINITY;
   #closed = false;
   #leftListeners = new Set<() => void>();
   #stopWaiting: (() => void) | undefined;
@@ -155,35 +124,23 @@ export class PeerCall {
       signal?.throwIfAborted();
       return;
     }
-    this.#remote = remote;
     let present!: () => void;
     const arrived = new Promise<void>((resolve) => {
       present = resolve;
     });
     this.#stopWaiting = present;
-    this.#audio = remote.playAudio({
-      context: this.#options.playoutContext,
-      onFrame: (frame) => {
-        this.#lastFrameAt = frame.receivedAt;
-        present();
-        this.#options.onFrame?.(frame);
+    this.#participant = new RemoteParticipant(remote, {
+      playoutContext: this.#options.playoutContext,
+      ...(this.#canvas ? { canvas: this.#canvas } : {}),
+      onArrived: present,
+      ...(this.#options.onFrame ? { onFrame: this.#options.onFrame } : {}),
+      ...(this.#options.onPlayoutError ? { onPlayoutError: this.#options.onPlayoutError } : {}),
+      ...(this.#options.onRemoteCamera ? { onCamera: this.#options.onRemoteCamera } : {}),
+      ...(this.#options.onVideoError ? { onVideoError: this.#options.onVideoError } : {}),
+      onEnded: () => {
+        for (const listener of this.#leftListeners) listener();
+        this.#leftListeners.clear();
       },
-      ...(this.#options.onPlayoutError ? { onError: this.#options.onPlayoutError } : {}),
-    });
-    remote.onCatalog((catalog) => {
-      if (this.#closed) return;
-      present();
-      const was = this.#remoteEntry !== undefined;
-      this.#remoteEntry = catalog.video;
-      this.#syncRemoteVideo();
-      if (was !== (catalog.video !== undefined)) {
-        this.#options.onRemoteCamera?.(catalog.video !== undefined);
-      }
-    });
-    remote.onEnded(() => {
-      if (this.#closed) return;
-      for (const listener of this.#leftListeners) listener();
-      this.#leftListeners.clear();
     });
     let onAbort: (() => void) | undefined;
     const aborted = new Promise<never>((_, reject) => {
@@ -194,9 +151,8 @@ export class PeerCall {
     try {
       await Promise.race([arrived, aborted]);
     } catch (cause) {
-      attempt([() => this.#audio?.close(), () => this.#remote?.close()]);
-      this.#audio = undefined;
-      this.#remote = undefined;
+      attempt([() => this.#participant?.close()]);
+      this.#participant = undefined;
       throw cause;
     } finally {
       if (onAbort) signal?.removeEventListener("abort", onAbort);
@@ -206,7 +162,7 @@ export class PeerCall {
 
   /** Whether the peer's catalog lists a camera right now. */
   get remoteCamera(): boolean {
-    return this.#remoteEntry !== undefined;
+    return this.#participant?.camera ?? false;
   }
 
   /**
@@ -215,42 +171,13 @@ export class PeerCall {
    */
   setRemoteCanvas(canvas: HTMLCanvasElement | null): void {
     if (canvas === (this.#canvas ?? null)) return;
-    this.#video?.close();
-    this.#video = undefined;
     this.#canvas = canvas ?? undefined;
-    this.#syncRemoteVideo();
+    this.#participant?.setCanvas(canvas);
   }
 
   /** What the peer's video did on this side, once it plays. */
   videoStats(): VideoStats | undefined {
-    return this.#video?.stats();
-  }
-
-  #syncRemoteVideo(): void {
-    const entry = this.#remoteEntry;
-    const canvas = this.#canvas;
-    const remote = this.#remote;
-    if (!entry || !canvas || !remote || this.#closed) {
-      if (this.#video && !entry) {
-        this.#video.clear();
-        this.#video.close();
-        this.#video = undefined;
-      }
-      return;
-    }
-    if (this.#video) return;
-    try {
-      this.#video = remote.playVideo({
-        canvas,
-        config: entry,
-        onError: (error) => {
-          this.#video = undefined;
-          if (!this.#closed) this.#options.onVideoError?.(error);
-        },
-      });
-    } catch (error) {
-      this.#options.onVideoError?.(error instanceof Error ? error : new Error(String(error)));
-    }
+    return this.#participant?.videoStats();
   }
 
   /**
@@ -304,14 +231,12 @@ export class PeerCall {
 
   /** The peer's voice level now: an RMS, 0 to 1 (0 when it is silent or absent). */
   remoteLevel(): number {
-    const audio = this.#audio;
-    if (!audio || this.#closed) return 0;
-    return performance.now() - this.#lastFrameAt < PEER_SILENCE_MS ? audio.stats().level : 0;
+    return this.#closed ? 0 : (this.#participant?.level() ?? 0);
   }
 
   /** What the peer's audio did on this side. */
   playoutStats(): PlayoutStats | undefined {
-    return this.#audio?.stats();
+    return this.#participant?.stats();
   }
 
   /** Stops publishing and playing and closes the session. Safe to call twice. */
@@ -322,9 +247,7 @@ export class PeerCall {
     this.#leftListeners.clear();
     attempt([
       () => this.#camera?.stop(),
-      () => this.#video?.close(),
-      () => this.#audio?.close(),
-      () => this.#remote?.close(),
+      () => this.#participant?.close(),
       () => this.#mic.stop(),
       () => this.#meter.disconnect(),
       () => this.#session.close(),

@@ -60,4 +60,10 @@ export {
   type VerifyRelayEventOptions,
   verifyRelayEvent,
 } from "./relay-event";
+export {
+  mintRoomTokens,
+  type RoomTokenInput,
+  type RoomTokens,
+  roomName,
+} from "./room";
 export { DEFAULT_SKEW_SECONDS, type VerifyOptions, verifyToken } from "./verify";

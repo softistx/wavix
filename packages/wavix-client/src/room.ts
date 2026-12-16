@@ -1,0 +1,298 @@
+import { ActiveSpeaker, type ActiveSpeakerOptions } from "./active-speaker";
+import type { LocalBroadcast } from "./local";
+import type { MicPublisher } from "./mic";
+import { RemoteParticipant } from "./participant";
+import type { PlayoutStats } from "./playback";
+import type { Session } from "./session";
+import { attempt, rms, under } from "./util";
+import type { VideoStats } from "./video-playback";
+
+/** What a `RoomCall` needs of a `Session`; a seam for tests. */
+export type RoomSession = Pick<Session, "publish" | "subscribe" | "close">;
+
+/** The room refused or lost something; `code` says what, for a localised message. */
+export type RoomErrorCode = "room-full" | "not-publishing" | "closed";
+
+export class RoomError extends Error {
+  readonly code: RoomErrorCode;
+  constructor(code: RoomErrorCode, message: string) {
+    super(message);
+    this.name = "RoomError";
+    this.code = code;
+  }
+}
+
+/** Default cap on broadcasts played at once: each one costs a decoder and an audio node. */
+export const DEFAULT_MAX_SUBSCRIPTIONS = 64;
+
+export interface RoomCallOptions {
+  /** A prefix under the dialled room, `""` for none. */
+  root: string;
+  /** The broadcast name this side publishes under the root. Only needed to publish. */
+  me?: string;
+  /** 48 kHz output context for every voice, created inside the user gesture. The caller closes it. */
+  playoutContext: AudioContext;
+  /** Most broadcasts played at once. Default {@link DEFAULT_MAX_SUBSCRIPTIONS}. */
+  maxSubscriptions?: number;
+  /** How the active speaker is picked. */
+  speaker?: ActiveSpeakerOptions;
+  /** A broadcast of the room arrived (its first catalog or voice frame came in). */
+  onPeerJoined?: (name: string) => void;
+  /** A broadcast of the room went away (not when this side unsubscribes). */
+  onPeerLeft?: (name: string) => void;
+  /** A subscription from `setSubscriptions` failed; the others go on. */
+  onSubscribeError?: (name: string, error: Error) => void;
+  /** A participant's camera went on or off. */
+  onPeerCamera?: (name: string, on: boolean) => void;
+  /** A participant's decoder or playout failed. */
+  onPeerError?: (name: string, error: Error) => void;
+  /** This side's microphone capture or encoder failed: it no longer publishes. */
+  onPublishError?: (error: Error) => void;
+}
+
+export interface PublishOptions {
+  /** The microphone, from `getUserMedia`. The caller owns it and stops its tracks. */
+  stream: MediaStream;
+  /** Context for the level meter and the AudioWorklet capture fallback. The caller closes it. */
+  captureContext: AudioContext;
+}
+
+interface Publishing {
+  local: LocalBroadcast;
+  mic: MicPublisher;
+  analyser: AnalyserNode;
+  meter: MediaStreamAudioSourceNode;
+  block: Float32Array<ArrayBuffer>;
+  stream: MediaStream;
+}
+
+/**
+ * One side of a room with many listeners: a dynamic set of broadcasts played
+ * at once (added and removed at run time), and an optional publisher of this
+ * side's own microphone. A listen-only session simply never publishes.
+ *
+ * It builds on the same `RemoteParticipant` as the one-to-one `PeerCall`. It
+ * owns the session (`close()` closes it) but not the audio contexts or the
+ * microphone stream.
+ *
+ * It does not discover broadcasts: the application gives the names, from its
+ * own roster (`subscribe`, `unsubscribe`, `setSubscriptions`). A name not yet
+ * published is waited for until it is, or until it is unsubscribed.
+ */
+export class RoomCall {
+  readonly #session: RoomSession;
+  readonly #options: RoomCallOptions;
+  readonly #max: number;
+  readonly #participants = new Map<string, RemoteParticipant>();
+  readonly #pending = new Map<string, AbortController>();
+  readonly #canvases = new Map<string, HTMLCanvasElement>();
+  readonly #speaker: ActiveSpeaker;
+  #publishing: Publishing | undefined;
+  #closed = false;
+
+  private constructor(session: RoomSession, options: RoomCallOptions) {
+    this.#session = session;
+    this.#options = options;
+    this.#max = options.maxSubscriptions ?? DEFAULT_MAX_SUBSCRIPTIONS;
+    this.#speaker = new ActiveSpeaker(options.speaker);
+  }
+
+  /** Starts a room session. Nothing is published or played until `startPublishing` and `subscribe`. */
+  static join(session: RoomSession, options: RoomCallOptions): RoomCall {
+    return new RoomCall(session, options);
+  }
+
+  /** Names currently played (arrived or not) or waited for. */
+  get subscriptions(): readonly string[] {
+    return [...new Set([...this.#participants.keys(), ...this.#pending.keys()])];
+  }
+
+  /** Whether this side publishes its microphone right now. */
+  get publishing(): boolean {
+    return this.#publishing !== undefined;
+  }
+
+  /**
+   * Plays the broadcast `name` under the root. Resolves once it is announced
+   * and wired (not once it has spoken); a name already subscribed is a no-op.
+   * Rejects with a `room-full` `RoomError` past the cap, or with the signal's
+   * reason when `signal` aborts first.
+   */
+  async subscribe(name: string, signal?: AbortSignal): Promise<void> {
+    if (this.#closed) throw new RoomError("closed", "The room is closed");
+    if (this.#participants.has(name) || this.#pending.has(name)) return;
+    if (this.#participants.size + this.#pending.size >= this.#max) {
+      throw new RoomError("room-full", `Already playing ${this.#max} broadcasts`);
+    }
+    const abort = new AbortController();
+    this.#pending.set(name, abort);
+    const onOuterAbort = () => abort.abort(signal?.reason);
+    signal?.addEventListener("abort", onOuterAbort, { once: true });
+    try {
+      const remote = await this.#session.subscribe(under(this.#options.root, name), abort.signal);
+      if (this.#closed || abort.signal.aborted) {
+        remote.close();
+        abort.signal.throwIfAborted();
+        return;
+      }
+      const canvas = this.#canvases.get(name);
+      const o = this.#options;
+      this.#participants.set(
+        name,
+        new RemoteParticipant(remote, {
+          playoutContext: o.playoutContext,
+          ...(canvas ? { canvas } : {}),
+          onArrived: () => o.onPeerJoined?.(name),
+          onCamera: (on) => o.onPeerCamera?.(name, on),
+          onPlayoutError: (error) => o.onPeerError?.(name, error),
+          onVideoError: (error) => o.onPeerError?.(name, error),
+          onEnded: () => {
+            this.#drop(name);
+            o.onPeerLeft?.(name);
+          },
+        }),
+      );
+    } finally {
+      signal?.removeEventListener("abort", onOuterAbort);
+      if (this.#pending.get(name) === abort) this.#pending.delete(name);
+    }
+  }
+
+  /** Stops playing `name`, or stops waiting for it. No `onPeerLeft` call. */
+  unsubscribe(name: string): void {
+    this.#pending.get(name)?.abort(new RoomError("closed", "Unsubscribed"));
+    this.#pending.delete(name);
+    this.#drop(name);
+  }
+
+  #drop(name: string): void {
+    const participant = this.#participants.get(name);
+    this.#participants.delete(name);
+    if (participant) attempt([() => participant.close()]);
+  }
+
+  /**
+   * Makes the played set exactly `names`: subscribes the new ones (in
+   * parallel, failures to `onSubscribeError`) and drops the others. Resolves
+   * when every new subscription has settled.
+   */
+  async setSubscriptions(names: readonly string[]): Promise<void> {
+    const wanted = new Set(names);
+    for (const name of this.subscriptions) if (!wanted.has(name)) this.unsubscribe(name);
+    await Promise.all(
+      [...wanted].map((name) =>
+        this.subscribe(name).catch((cause: unknown) => {
+          if (this.#closed || (cause instanceof RoomError && cause.code === "closed")) return;
+          this.#options.onSubscribeError?.(
+            name,
+            cause instanceof Error ? cause : new Error(String(cause)),
+          );
+        }),
+      ),
+    );
+  }
+
+  /** Draws `name`'s camera on `canvas` while it is on (`null` stops drawing). */
+  setCanvas(name: string, canvas: HTMLCanvasElement | null): void {
+    if (canvas) this.#canvases.set(name, canvas);
+    else this.#canvases.delete(name);
+    this.#participants.get(name)?.setCanvas(canvas);
+  }
+
+  /** Whether `name`'s catalog lists a camera right now. */
+  hasCamera(name: string): boolean {
+    return this.#participants.get(name)?.camera ?? false;
+  }
+
+  /** Every played voice's level now (an RMS, 0 to 1, 0 when silent). */
+  levels(): Map<string, number> {
+    const levels = new Map<string, number>();
+    if (this.#closed) return levels;
+    for (const [name, participant] of this.#participants) levels.set(name, participant.level());
+    return levels;
+  }
+
+  /** Who holds the floor now, with hysteresis; call it on every meter tick. */
+  activeSpeaker(now: number = performance.now()): string | undefined {
+    return this.#speaker.update(this.levels(), now);
+  }
+
+  /** What `name`'s voice did on this side. */
+  playoutStats(name: string): PlayoutStats | undefined {
+    return this.#participants.get(name)?.stats();
+  }
+
+  /** What `name`'s video did on this side, once it plays. */
+  videoStats(name: string): VideoStats | undefined {
+    return this.#participants.get(name)?.videoStats();
+  }
+
+  /**
+   * Publishes the microphone as `<root>/<me>`. A second call replaces the
+   * first. Rejects with `not-publishing` when the room was joined without `me`.
+   */
+  async startPublishing(publish: PublishOptions): Promise<void> {
+    if (this.#closed) throw new RoomError("closed", "The room is closed");
+    const me = this.#options.me;
+    if (me === undefined)
+      throw new RoomError("not-publishing", "This room was joined without a `me` name");
+    this.stopPublishing();
+    const local = this.#session.publish(under(this.#options.root, me));
+    let mic: MicPublisher;
+    try {
+      mic = await local.publishMic(publish.stream, {
+        context: publish.captureContext,
+        ...(this.#options.onPublishError ? { onError: this.#options.onPublishError } : {}),
+      });
+    } catch (cause) {
+      local.close();
+      throw cause;
+    }
+    if (this.#closed) {
+      attempt([() => mic.stop(), () => local.close()]);
+      return;
+    }
+    const analyser = publish.captureContext.createAnalyser();
+    analyser.fftSize = 1024;
+    const meter = publish.captureContext.createMediaStreamSource(publish.stream);
+    meter.connect(analyser);
+    this.#publishing = {
+      local,
+      mic,
+      analyser,
+      meter,
+      block: new Float32Array(analyser.fftSize),
+      stream: publish.stream,
+    };
+  }
+
+  /** Stops publishing; the room stays joined and the played set is untouched. */
+  stopPublishing(): void {
+    const p = this.#publishing;
+    this.#publishing = undefined;
+    if (p) attempt([() => p.mic.stop(), () => p.meter.disconnect(), () => p.local.close()]);
+  }
+
+  /** Stops sending (true) or resumes (false) this side's microphone while publishing. */
+  setMuted(muted: boolean): void {
+    for (const track of this.#publishing?.stream.getAudioTracks() ?? []) track.enabled = !muted;
+  }
+
+  /** This side's microphone level now (0 when not publishing). */
+  localLevel(): number {
+    const p = this.#publishing;
+    return p && !this.#closed ? rms(p.analyser, p.block) : 0;
+  }
+
+  /** Stops publishing and playing and closes the session. Safe to call twice. */
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    for (const abort of this.#pending.values())
+      abort.abort(new RoomError("closed", "The room is closed"));
+    this.#pending.clear();
+    for (const name of [...this.#participants.keys()]) this.#drop(name);
+    this.stopPublishing();
+    attempt([() => this.#session.close()]);
+  }
+}

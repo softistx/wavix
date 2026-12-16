@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/wavix-proto", "crates/wavix-relay", "crates/wavix-agent"]
+members = ["crates/wavix-proto", "crates/wavix-relay", "crates/wavix-agent", "crates/wavix-loadtest"]
 
 [workspace.package]
 edition = "2024"

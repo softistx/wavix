@@ -24,6 +24,8 @@ crates/                     Rust (one cargo workspace at the root)
                             WebSocket fallback), verifies tokens offline
   wavix-agent/              the voice agent: VAD, streaming STT, brain port,
                             sentence TTS, Opus; a MoQ client of the relay
+  wavix-loadtest/           headless load generator for the one-to-many load test
+                            (not published; run by scripts/loadtest-room.ts)
 packages/                   Bun / TypeScript (bun workspaces)
   wavix-client/             @softistx/wavix-client: browser session (connect,
                             publish the mic, play remote audio, events)
@@ -85,6 +87,8 @@ Every PR runs, on its head commit:
 Browser runs are local scripts, never run in CI; each one's header says what it
 needs (a built relay, `PLAYWRIGHT_CORE` and `CHROMIUM`) and what it checks:
 
+- `scripts/loadtest-room.ts`: the one-to-many load test (a local relay and
+  `crates/wavix-loadtest`, N subscribers, CPU and memory sampled); no browser.
 - `scripts/e2e-agent-browser.ts`: a voice session with the agent.
 - `scripts/e2e-peer-call-browser.ts`: a one-to-one call between two browser
   contexts through a local relay (throwaway key and JWKS), on WebTransport,

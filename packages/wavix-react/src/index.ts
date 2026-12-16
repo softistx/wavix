@@ -25,6 +25,28 @@ export { createVoiceController, type VoiceController } from "./controller";
 export { normaliseLevel } from "./levels";
 export { VoiceSessionProvider, type VoiceSessionProviderProps } from "./provider";
 export {
+  createRoomBrowserClient,
+  type RoomBrowserClientOptions,
+} from "./room-browser-client";
+export { createRoomController, type RoomController } from "./room-controller";
+export {
+  type RoomClient,
+  type RoomConnection,
+  type RoomConnectRequest,
+  type RoomCredentials,
+  type RoomEndReason,
+  type RoomError,
+  type RoomErrorCode,
+  type RoomHandlers,
+  type RoomMedia,
+  type RoomOptions,
+  type RoomReconnectOptions,
+  type RoomRequest,
+  RoomSessionError,
+  type RoomSnapshot,
+  type RoomState,
+} from "./room-types";
+export {
   type LevelSource,
   type ReconnectOptions,
   type SessionRequest,
@@ -43,4 +65,5 @@ export {
 } from "./types";
 export { type AudioLevelOptions, useAudioLevel } from "./use-audio-level";
 export { type Call, useCall } from "./use-call";
+export { type Room, useRoom } from "./use-room";
 export { useVoiceSession, type VoiceSession } from "./use-voice-session";

@@ -9,6 +9,7 @@ Every code below is emitted by the code in this repository.
 | Where you see it | Codes |
 | --- | --- |
 | `VoiceSession.error.code` (React) | `get-session-failed`, `mic-denied`, `mic-unavailable`, `unsupported-browser`, `connect-failed`, `agent-timeout`, `connection-lost` |
+| `RoomError.code`, `Room.error.code` (React) | `room-full`, `not-publishing`, `closed`; `publish-refused` ([large rooms](#large-rooms)) |
 | `wavix_relay_auth_refused_total{reason}` | `no-token`, `malformed`, `bad-header`, `unknown-kid`, `bad-signature`, `wrong-audience`, `wrong-issuer`, `expired`, `not-yet-valid`, `lifetime-too-long`, `bad-claims`, `wrong-room`, `replayed` |
 | `wavix_relay_events_total{outcome}`, `verifyRelayEvent` | `delivered`, `retried`, `failed`, `dropped`; `missing-header`, `unknown-key`, `bad-signature`, `stale-timestamp`, `malformed` ([session events](#session-events)) |
 | `wavix_relay_admin_requests_total{outcome}`, `CloseParticipantError.reason` | `closed`, the token refusals above and `replayed`; `unreachable`, `unexpected-response` ([closing](#closing-a-participants-sessions)) |
@@ -415,3 +416,35 @@ current utterance with what the model has (a forced final transcript), and the
 rest of that speech is not transcribed. A turn the VAD cancelled has its queued
 audio skipped, not decoded. Fix the load: fewer sessions per agent, or a faster
 machine; `wavix_agent_stt_backlog_max_ms` shows how close to the limit it runs.
+
+## Large rooms
+
+### `room-full`
+
+`setSubscriptions` or `subscribe` was asked for more broadcasts than
+`maxSubscriptions` (64 by default). Every subscription is a stream of media in
+the browser. Subscribe only to the speakers and a page of tiles; raise
+`maxSubscriptions` only after measuring the device.
+
+### `not-publishing`
+
+`startPublishing` was called on a `RoomCall` joined without `me`. Pass `me`
+(your own `u-<id>` name, `tokens.self`) when you join.
+
+### `publish-refused`
+
+The client tried to publish and could not: the credentials carry no `self`
+(your API minted a listen-only token, `publish` was false), or a connection that
+was listen-only was asked to publish. In `useRoom`, `getCredentials` receives
+`publish: true` for that attempt: mint with `publish: true` there, after your
+own check that the person may speak. The room keeps listening and `publishError`
+holds the reason.
+
+### A listener hears nothing from a speaker
+
+The speaker's `u-<id>` is missing from the listener's `subs` (a token minted with
+`listen` ids that leave them out) or from `setSubscriptions`. A subscription to a
+broadcast that has not started waits silently until it does. Against a
+production relay a big class can also hit `rate-limited` (60 connections a
+minute per address) or `relay-full` (256 sessions): see
+[large rooms](guide/large-rooms.md#raise-the-relays-limits-first).

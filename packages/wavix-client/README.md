@@ -183,6 +183,39 @@ to follow it. Needs WebCodecs `VideoEncoder` and `VideoDecoder`
 (`assertVideoSupport()` checks). The relay's per-session bitrate cap must allow
 about 1.5 Mbit/s: see its README.
 
+## A large room: `RoomCall`
+
+`RoomCall` is for one or a few publishers and many listeners (see
+[large rooms](../../docs/guide/large-rooms.md)). It reuses the one-to-one
+internals, with a dynamic set of subscribed broadcasts and optional publishing.
+
+```ts
+import { RoomCall, Session } from "@softistx/wavix-client";
+
+declare const url: string;
+declare const tokens: { webtransport: string; websocket: string };
+declare const playoutContext: AudioContext;
+
+const session = await Session.connect(url, { token: tokens });
+const room = RoomCall.join(session, {
+  root: "wavix/my-app/r-42", // the room's path, as in the token
+  me: "u-alice", // only needed to publish
+  playoutContext,
+  onSubscribeError: (name, error) => console.warn(name, error),
+});
+
+room.setSubscriptions(["u-bob", "u-carol"]); // diffs: adds, removes
+room.levels(); // { "u-bob": 0.12, ... }
+room.activeSpeaker(); // "u-bob" | undefined, with hysteresis
+
+await room.startPublishing({ stream, captureContext }); // needs `me`; else RoomError "not-publishing"
+room.stopPublishing();
+room.close();
+```
+
+At most 64 subscriptions at once (`maxSubscriptions`, else `RoomError`
+`room-full`). `ActiveSpeaker` is exported on its own for custom meters.
+
 ## Events and exports
 
 The agent publishes JSON messages on the `events` track (`state`, `transcript`,
@@ -213,6 +246,7 @@ parseEvent({ type: "nope" }); // undefined
 | `RemoteBroadcast`, `RemoteAudio`, `RemoteAudioOptions`, `PlayoutStats`, `ReceivedFrame` | what `subscribe` returns and the playback of its `audio` track |
 | `Playout`, `PlayoutOptions`, `PlayoutSlot` | the pure jitter-buffer scheduler |
 | `PeerCall`, `PeerCallOptions`, `PeerSession` | a one-to-one call over a session |
+| `RoomCall`, `RoomCallOptions`, `PublishOptions`, `RoomSession`, `RoomError`, `RoomErrorCode`, `DEFAULT_MAX_SUBSCRIPTIONS`, `RemoteParticipant`, `ActiveSpeaker` | a large room: dynamic subscriptions, optional publishing, levels, active speaker |
 | `parseEvent`, `WavixEvent`, `AgentState` | the `events` track messages |
 | `WEBSOCKET_DELAY_MS`, `TransportInfo`, `TransportName`, `TransportTokens`, `FallbackReason` | the transport race |
 | `assertBrowserSupport`, `UnsupportedBrowserError` | the browser check |

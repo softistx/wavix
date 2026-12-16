@@ -1,0 +1,23 @@
+[package]
+name = "wavix-loadtest"
+version = "0.0.0"
+description = "Headless MoQ clients that load a Wavix relay: one publisher with video, many subscribers"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+moq-net.workspace = true
+moq-tokio = { workspace = true, features = ["noq", "websocket", "aws-lc-rs"] }
+rustls.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+url.workspace = true
+wavix-proto = { path = "../wavix-proto" }
+
+[lints]
+workspace = true
