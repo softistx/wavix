@@ -1,8 +1,10 @@
 import { ActiveSpeaker, type ActiveSpeakerOptions } from "./active-speaker";
+import type { CameraPublisher } from "./camera";
 import type { LocalBroadcast } from "./local";
 import type { MicPublisher } from "./mic";
 import { RemoteParticipant } from "./participant";
 import type { PlayoutStats } from "./playback";
+import { type ScreenOptions, screenName, screenOwner } from "./screen";
 import type { Session } from "./session";
 import { attempt, rms, under } from "./util";
 import type { VideoStats } from "./video-playback";
@@ -44,10 +46,19 @@ export interface RoomCallOptions {
   onSubscribeError?: (name: string, error: Error) => void;
   /** A participant's camera went on or off. */
   onPeerCamera?: (name: string, on: boolean) => void;
+  /**
+   * A participant's screen went on or off. `name` is the participant (`u-bob`),
+   * not the screen broadcast (`u-bob-screen`), which never reaches `onPeerCamera`.
+   */
+  onPeerScreen?: (name: string, on: boolean) => void;
   /** A participant's decoder or playout failed. */
   onPeerError?: (name: string, error: Error) => void;
   /** This side's microphone capture or encoder failed: it no longer publishes. */
   onPublishError?: (error: Error) => void;
+  /** The browser's own "stop sharing" ended this side's screen share (it is already stopped). */
+  onScreenEnded?: () => void;
+  /** This side's screen capture or encoder failed: it no longer shares (it is already stopped). */
+  onScreenError?: (error: Error) => void;
 }
 
 export interface PublishOptions {
@@ -55,6 +66,23 @@ export interface PublishOptions {
   stream: MediaStream;
   /** Context for the level meter and the AudioWorklet capture fallback. The caller closes it. */
   captureContext: AudioContext;
+}
+
+export interface ScreenShareOptions extends ScreenOptions {
+  /** The capture, from `captureScreen()` or `getDisplayMedia`. The caller owns it and stops its tracks. */
+  stream: MediaStream;
+  /**
+   * Also publish the capture's audio (tab or system sound) when it has some.
+   * Default false. Needs `captureContext`.
+   */
+  audio?: boolean;
+  /** Context for the audio capture fallback; only used with `audio`. The caller closes it. */
+  captureContext?: AudioContext;
+}
+
+interface Sharing {
+  video: CameraPublisher;
+  audio: MicPublisher | undefined;
 }
 
 interface Publishing {
@@ -88,6 +116,9 @@ export class RoomCall {
   readonly #canvases = new Map<string, HTMLCanvasElement>();
   readonly #speaker: ActiveSpeaker;
   #publishing: Publishing | undefined;
+  /** The screen broadcast, kept announced between shares so subscribers keep their subscription. */
+  #screenLocal: LocalBroadcast | undefined;
+  #sharing: Sharing | undefined;
   #closed = false;
 
   private constructor(session: RoomSession, options: RoomCallOptions) {
@@ -110,6 +141,11 @@ export class RoomCall {
   /** Whether this side publishes its microphone right now. */
   get publishing(): boolean {
     return this.#publishing !== undefined;
+  }
+
+  /** Whether this side shares its screen right now. */
+  get sharing(): boolean {
+    return this.#sharing !== undefined;
   }
 
   /**
@@ -143,7 +179,11 @@ export class RoomCall {
           playoutContext: o.playoutContext,
           ...(canvas ? { canvas } : {}),
           onArrived: () => o.onPeerJoined?.(name),
-          onCamera: (on) => o.onPeerCamera?.(name, on),
+          onCamera: (on) => {
+            const owner = screenOwner(name);
+            if (owner === undefined) o.onPeerCamera?.(name, on);
+            else o.onPeerScreen?.(owner, on);
+          },
           onPlayoutError: (error) => o.onPeerError?.(name, error),
           onVideoError: (error) => o.onPeerError?.(name, error),
           onEnded: () => {
@@ -199,16 +239,29 @@ export class RoomCall {
     this.#participants.get(name)?.setCanvas(canvas);
   }
 
+  /** Draws `name`'s screen (the broadcast `<name>-screen`) on `canvas` while it is shared. */
+  setScreenCanvas(name: string, canvas: HTMLCanvasElement | null): void {
+    this.setCanvas(screenName(name), canvas);
+  }
+
   /** Whether `name`'s catalog lists a camera right now. */
   hasCamera(name: string): boolean {
     return this.#participants.get(name)?.camera ?? false;
+  }
+
+  /** Whether `name` shares a screen right now (and this side plays `<name>-screen`). */
+  hasScreen(name: string): boolean {
+    return this.#participants.get(screenName(name))?.camera ?? false;
   }
 
   /** Every played voice's level now (an RMS, 0 to 1, 0 when silent). */
   levels(): Map<string, number> {
     const levels = new Map<string, number>();
     if (this.#closed) return levels;
-    for (const [name, participant] of this.#participants) levels.set(name, participant.level());
+    for (const [name, participant] of this.#participants) {
+      // A screen's sound is not a voice: it never takes the floor.
+      if (screenOwner(name) === undefined) levels.set(name, participant.level());
+    }
     return levels;
   }
 
@@ -273,6 +326,75 @@ export class RoomCall {
     if (p) attempt([() => p.mic.stop(), () => p.meter.disconnect(), () => p.local.close()]);
   }
 
+  /**
+   * Shares a screen as its own broadcast `<root>/<me>-screen`, beside the
+   * camera and microphone (which keep going). A second call replaces the first.
+   * Rejects with `not-publishing` when the room was joined without `me`, and
+   * with whatever the encoder throws (`UnsupportedBrowserError`).
+   *
+   * The share stops by itself, and `onScreenEnded` is called, when the browser's
+   * own "stop sharing" ends the track.
+   */
+  async startScreenShare(share: ScreenShareOptions): Promise<void> {
+    if (this.#closed) throw new RoomError("closed", "The room is closed");
+    const me = this.#options.me;
+    if (me === undefined)
+      throw new RoomError("not-publishing", "This room was joined without a `me` name");
+    this.stopScreenShare();
+    const { stream, audio: wantAudio, captureContext, ...encoding } = share;
+    this.#screenLocal ??= this.#session.publish(under(this.#options.root, screenName(me)));
+    const local = this.#screenLocal;
+    const stop = (after: (() => void) | undefined) => (error?: Error) => {
+      this.stopScreenShare();
+      if (error) this.#options.onScreenError?.(error);
+      else after?.();
+    };
+    let video: CameraPublisher;
+    try {
+      video = await local.publishScreen(stream, {
+        ...encoding,
+        onEnded: () => stop(this.#options.onScreenEnded)(),
+        onError: (error) => stop(undefined)(error),
+      });
+    } catch (cause) {
+      this.#screenLocal = undefined;
+      attempt([() => local.close()]);
+      throw cause;
+    }
+    let audio: MicPublisher | undefined;
+    if (wantAudio && stream.getAudioTracks().length > 0) {
+      try {
+        audio = await local.publishMic(stream, {
+          ...(captureContext ? { context: captureContext } : {}),
+          onError: (error) => stop(undefined)(error),
+        });
+      } catch {
+        // A screen with no sound is still a screen share.
+      }
+    }
+    if (this.#closed) {
+      attempt([() => audio?.stop(), () => video.stop(), () => local.close()]);
+      return;
+    }
+    this.#sharing = { video, audio };
+    // The browser's "stop sharing" may have come while the audio started.
+    if (stream.getVideoTracks()[0]?.readyState === "ended") {
+      this.stopScreenShare();
+      this.#options.onScreenEnded?.();
+    }
+  }
+
+  /**
+   * Stops sharing the screen. The broadcast stays announced with no picture,
+   * so listeners keep their subscription for the next share. It does not stop
+   * the capture's tracks: the caller owns the stream.
+   */
+  stopScreenShare(): void {
+    const s = this.#sharing;
+    this.#sharing = undefined;
+    if (s) attempt([() => s.audio?.stop(), () => s.video.stop()]);
+  }
+
   /** Stops sending (true) or resumes (false) this side's microphone while publishing. */
   setMuted(muted: boolean): void {
     for (const track of this.#publishing?.stream.getAudioTracks() ?? []) track.enabled = !muted;
@@ -293,6 +415,9 @@ export class RoomCall {
     this.#pending.clear();
     for (const name of [...this.#participants.keys()]) this.#drop(name);
     this.stopPublishing();
-    attempt([() => this.#session.close()]);
+    this.stopScreenShare();
+    const screen = this.#screenLocal;
+    this.#screenLocal = undefined;
+    attempt([() => screen?.close(), () => this.#session.close()]);
   }
 }

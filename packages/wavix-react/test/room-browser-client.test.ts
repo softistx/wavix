@@ -73,6 +73,8 @@ function handlers() {
     onPeerJoined: (name) => calls.push(`joined ${name}`),
     onPeerLeft: (name) => calls.push(`left ${name}`),
     onPeerCamera: (name, on) => calls.push(`camera ${name} ${on}`),
+    onPeerScreen: (name, on) => calls.push(`screen ${name} ${on}`),
+    onScreenEnded: (error) => calls.push(`screen-ended ${error?.code ?? "clean"}`),
     onSubscribeError: (name, error) => calls.push(`error ${name} ${error.code}`),
     onClosed: (reason) => calls.push(`closed:${reason?.message ?? "clean"}`),
   };
@@ -106,6 +108,8 @@ describe("createRoomClient", () => {
     const h = handlers();
     const connection = await client.connect(async () => roomCredentials(1), h.value, {
       publish: false,
+      screen: false,
+      screenAudio: false,
     });
     expect(log).not.toContain("getUserMedia");
     expect(connection.publishing).toBe(false);
@@ -127,7 +131,7 @@ describe("createRoomClient", () => {
         return roomCredentials(1, "u-me");
       },
       handlers().value,
-      { publish: true },
+      { publish: true, screen: false, screenAudio: false },
     );
     expect(log.indexOf("getUserMedia")).toBeLessThan(log.indexOf("credentials"));
     expect(paths).toContain("publish u-me");
@@ -140,7 +144,11 @@ describe("createRoomClient", () => {
     const { session } = fakeSession();
     const client = createRoomClient({ connect: async () => session });
     await expect(
-      client.connect(async () => roomCredentials(1), handlers().value, { publish: true }),
+      client.connect(async () => roomCredentials(1), handlers().value, {
+        publish: true,
+        screen: false,
+        screenAudio: false,
+      }),
     ).rejects.toMatchObject({ code: "publish-refused" });
     expect(log).toContain("track stopped");
   });
@@ -151,8 +159,59 @@ describe("createRoomClient", () => {
     const { session } = fakeSession();
     const client = createRoomClient({ connect: async () => session });
     await expect(
-      client.connect(async () => roomCredentials(1, "u-me"), handlers().value, { publish: true }),
+      client.connect(async () => roomCredentials(1, "u-me"), handlers().value, {
+        publish: true,
+        screen: false,
+        screenAudio: false,
+      }),
     ).rejects.toMatchObject({ code: "mic-denied" });
+  });
+
+  test("a refused screen picker is screen-denied, before any credentials", async () => {
+    Object.defineProperty(globalThis.navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getDisplayMedia: () => {
+          log.push("getDisplayMedia");
+          return Promise.reject(new DOMException("no", "NotAllowedError"));
+        },
+      },
+    });
+    const { session } = fakeSession();
+    const client = createRoomClient({ connect: async () => session });
+    await expect(
+      client.connect(
+        async () => {
+          log.push("credentials");
+          return roomCredentials(1, undefined, "u-me-screen");
+        },
+        handlers().value,
+        { publish: false, screen: true, screenAudio: false },
+      ),
+    ).rejects.toMatchObject({ code: "screen-denied" });
+    expect(log).toContain("getDisplayMedia");
+    expect(log).not.toContain("credentials");
+  });
+
+  test("credentials without a screen grant refuse to share and free the capture", async () => {
+    const stream = fakeStream();
+    Object.defineProperty(globalThis.navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getDisplayMedia: () =>
+          Promise.resolve({ ...stream, getVideoTracks: () => stream.getTracks() }),
+      },
+    });
+    const { session } = fakeSession();
+    const client = createRoomClient({ connect: async () => session });
+    await expect(
+      client.connect(async () => roomCredentials(1), handlers().value, {
+        publish: false,
+        screen: true,
+        screenAudio: false,
+      }),
+    ).rejects.toMatchObject({ code: "publish-refused" });
+    expect(log).toContain("track stopped");
   });
 
   test("an unreachable relay is connect-failed", async () => {
@@ -162,7 +221,11 @@ describe("createRoomClient", () => {
       },
     });
     await expect(
-      client.connect(async () => roomCredentials(1), handlers().value, { publish: false }),
+      client.connect(async () => roomCredentials(1), handlers().value, {
+        publish: false,
+        screen: false,
+        screenAudio: false,
+      }),
     ).rejects.toMatchObject({ code: "connect-failed" });
   });
 
@@ -171,6 +234,8 @@ describe("createRoomClient", () => {
     const client = createRoomClient({ connect: async () => session });
     const connection = await client.connect(async () => roomCredentials(1), handlers().value, {
       publish: false,
+      screen: false,
+      screenAudio: false,
     });
     await expect(connection.setPublishing(true)).rejects.toMatchObject({ code: "publish-refused" });
     connection.close();

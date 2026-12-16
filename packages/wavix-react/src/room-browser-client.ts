@@ -1,8 +1,10 @@
 import {
   assertBrowserSupport,
   type ConnectOptions,
+  captureScreen,
   RoomCall,
   type RoomSession,
+  ScreenShareError,
   Session,
   UnsupportedBrowserError,
 } from "@softistx/wavix-client";
@@ -10,6 +12,7 @@ import { asVoiceError, type Contexts, createContexts, microphone, runAll } from 
 import {
   type RoomClient,
   type RoomConnection,
+  type RoomConnectRequest,
   type RoomCredentials,
   type RoomErrorCode,
   type RoomHandlers,
@@ -36,11 +39,23 @@ export interface RoomBrowserClientDeps {
 class BrowserMedia implements RoomMedia {
   #released = false;
   stream: MediaStream | undefined;
+  /** The screen capture, kept across reconnects like the microphone. */
+  screenStream: MediaStream | undefined;
   constructor(readonly contexts: Contexts) {}
+  stopScreen(): void {
+    const stream = this.screenStream;
+    this.screenStream = undefined;
+    runAll([
+      () => {
+        for (const track of stream?.getTracks() ?? []) track.stop();
+      },
+    ]);
+  }
   release(): void {
     if (this.#released) return;
     this.#released = true;
     runAll([
+      () => this.stopScreen(),
       () => {
         for (const track of this.stream?.getTracks() ?? []) track.stop();
       },
@@ -55,7 +70,17 @@ const SHARED_CODES: ReadonlySet<string> = new Set<RoomErrorCode>([
   "mic-unavailable",
   "unsupported-browser",
   "connect-failed",
+  "screen-denied",
+  "screen-unavailable",
 ]);
+
+/** Maps a capture failure onto the room's codes (`screen-denied`, `screen-unavailable`). */
+function asScreenError(cause: unknown): unknown {
+  if (cause instanceof ScreenShareError) {
+    return new RoomSessionError(cause.code, cause.message, { cause });
+  }
+  return asRoomError(cause);
+}
 
 function asRoomError(cause: unknown): unknown {
   const mapped = asVoiceError(cause);
@@ -97,16 +122,29 @@ export function createRoomClient(
       const ownsMedia = !request.reuse;
       try {
         if (request.publish && !media.stream) media.stream = await microphone(options.audio);
+        if (request.screen && !media.screenStream) {
+          try {
+            media.screenStream = await captureScreen({ audio: request.screenAudio });
+          } catch (cause) {
+            throw asScreenError(cause);
+          }
+        }
         signal.throwIfAborted();
         const credentials = await getCredentials();
         signal.throwIfAborted();
+        if (request.screen && !credentials.screen) {
+          throw new RoomSessionError(
+            "publish-refused",
+            "the credentials carry no `screen` to share a screen as",
+          );
+        }
         if (request.publish && !credentials.me) {
           throw new RoomSessionError(
             "publish-refused",
             "the credentials carry no `me` to publish as",
           );
         }
-        const connection = await open(deps, credentials, media, handlers, request.publish, options);
+        const connection = await open(deps, credentials, media, handlers, request, options);
         if (signal.aborted) {
           connection.close(true);
           throw signal.reason;
@@ -114,7 +152,8 @@ export function createRoomClient(
         return connection;
       } catch (cause) {
         if (ownsMedia) media.release();
-        else if (request.publish && media.stream && cause instanceof Error) {
+        else if (request.screen) media.stopScreen();
+        if (!ownsMedia && request.publish && media.stream && cause instanceof Error) {
           // Keep the contexts; a refused publish must not keep the microphone lit.
           for (const track of media.stream.getTracks()) track.stop();
           media.stream = undefined;
@@ -130,9 +169,10 @@ async function open(
   credentials: RoomCredentials,
   media: BrowserMedia,
   handlers: RoomHandlers,
-  publish: boolean,
+  request: RoomConnectRequest,
   options: RoomBrowserClientOptions,
 ): Promise<RoomConnection> {
+  const { publish, screen } = request;
   const connectOptions: ConnectOptions = {
     url: credentials.url,
     ...(credentials.token ? { token: credentials.token } : {}),
@@ -175,6 +215,22 @@ async function open(
         (cause as { code?: unknown }).code === "room-full" ? "room-full" : "connect-failed";
       handlers.onSubscribeError(name, { code, message: cause.message });
     },
+    onPeerScreen: (name, on) => {
+      if (!closing) handlers.onPeerScreen(name, on);
+    },
+    onScreenEnded: () => {
+      if (closing) return;
+      media.stopScreen();
+      handlers.onScreenEnded();
+    },
+    onScreenError: (cause) => {
+      if (closing) return;
+      media.stopScreen();
+      handlers.onScreenEnded({
+        code: "screen-unavailable",
+        message: `the screen share failed: ${message(cause)}`,
+      });
+    },
     onPeerError: () => {
       // One participant's decoder failing silences that participant only.
     },
@@ -200,11 +256,69 @@ async function open(
     }
   }
 
+  const startScreen = async (stream: MediaStream) => {
+    try {
+      await room.startScreenShare({
+        stream,
+        audio: request.screenAudio,
+        captureContext: media.contexts.capture,
+      });
+    } catch (cause) {
+      closing = true;
+      runAll([() => room.close()]);
+      throw cause instanceof UnsupportedBrowserError
+        ? asRoomError(cause)
+        : new RoomSessionError(
+            "screen-unavailable",
+            `cannot encode the screen: ${message(cause)}`,
+            { cause },
+          );
+    }
+  };
+  if (screen && media.screenStream) await startScreen(media.screenStream);
+
   return {
     transport: session.info,
     media,
     get publishing() {
       return room.publishing;
+    },
+    get sharing() {
+      return room.sharing;
+    },
+    screenAllowed: Boolean(credentials.screen),
+    setScreen: async (on) => {
+      if (!on) {
+        room.stopScreenShare();
+        media.stopScreen();
+        return;
+      }
+      if (!credentials.screen) {
+        throw new RoomSessionError("publish-refused", "reconnect with a screen grant to share");
+      }
+      let stream: MediaStream;
+      try {
+        stream = media.screenStream ?? (await captureScreen({ audio: request.screenAudio }));
+      } catch (cause) {
+        throw asScreenError(cause);
+      }
+      media.screenStream = stream;
+      try {
+        await room.startScreenShare({
+          stream,
+          audio: request.screenAudio,
+          captureContext: media.contexts.capture,
+        });
+      } catch (cause) {
+        media.stopScreen();
+        throw cause instanceof UnsupportedBrowserError
+          ? asRoomError(cause)
+          : new RoomSessionError(
+              "screen-unavailable",
+              `cannot encode the screen: ${message(cause)}`,
+              { cause },
+            );
+      }
     },
     setSubscriptions: (names) => {
       void room.setSubscriptions(names);

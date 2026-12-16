@@ -47,7 +47,24 @@ export {
   RoomError,
   type RoomErrorCode,
   type RoomSession,
+  type ScreenShareOptions,
 } from "./room";
+export {
+  captureScreen,
+  publishScreen,
+  SCREEN_BITRATE,
+  SCREEN_FPS,
+  SCREEN_KEY_FRAME_INTERVAL_MS,
+  SCREEN_MAX_HEIGHT,
+  SCREEN_MAX_WIDTH,
+  SCREEN_SUFFIX,
+  type ScreenCaptureOptions,
+  type ScreenOptions,
+  ScreenShareError,
+  type ScreenShareErrorCode,
+  screenName,
+  screenOwner,
+} from "./screen";
 export { type ConnectOptions, Session } from "./session";
 export { assertBrowserSupport, assertVideoSupport, UnsupportedBrowserError } from "./support";
 export {

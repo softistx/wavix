@@ -10,6 +10,7 @@ import {
   type VideoHeader,
 } from "./header";
 import { type MicOptions, MicPublisher } from "./mic";
+import { publishScreen, type ScreenOptions } from "./screen";
 import { audioTimescale, audioTimestamp, videoTimescale, videoTimestamp } from "./time";
 
 /** Delivery priorities, higher first: the voice outranks the events, which outrank the picture. */
@@ -102,6 +103,14 @@ export class LocalBroadcast {
   /** Captures the camera, encodes it and publishes it as the `video` track. */
   publishCamera(stream: MediaStream, options?: CameraOptions): Promise<CameraPublisher> {
     return CameraPublisher.start(this, stream, options);
+  }
+
+  /**
+   * Encodes a screen capture (`getDisplayMedia`) for text: up to 1920 x 1080,
+   * a low adaptive frame rate and a long group. See `ScreenOptions`.
+   */
+  publishScreen(stream: MediaStream, options?: ScreenOptions): Promise<CameraPublisher> {
+    return publishScreen(this, stream, options);
   }
 
   close(): void {

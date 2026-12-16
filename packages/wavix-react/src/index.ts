@@ -1,3 +1,4 @@
+export { screenName, screenOwner } from "@softistx/wavix-client";
 export { type BrowserClientOptions, createBrowserClient } from "./browser-client";
 export {
   type CallBrowserClientOptions,

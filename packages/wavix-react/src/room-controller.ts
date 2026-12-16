@@ -1,3 +1,4 @@
+import { screenName, screenOwner } from "@softistx/wavix-client";
 import { normaliseLevel } from "./levels";
 import {
   type RoomClient,
@@ -24,6 +25,9 @@ const INITIAL: RoomSnapshot = {
   subscriptions: [],
   peers: [],
   cameras: [],
+  screens: [],
+  sharing: false,
+  screenError: undefined,
   publishError: undefined,
   subscribeErrors: {},
 };
@@ -34,6 +38,7 @@ const FINAL: ReadonlySet<RoomErrorCode> = new Set([
   "mic-unavailable",
   "unsupported-browser",
   "publish-refused",
+  "screen-denied",
 ]);
 
 const KNOWN: ReadonlySet<string> = new Set<RoomErrorCode>([
@@ -45,6 +50,8 @@ const KNOWN: ReadonlySet<string> = new Set<RoomErrorCode>([
   "connection-lost",
   "room-full",
   "publish-refused",
+  "screen-denied",
+  "screen-unavailable",
 ]);
 
 export interface RoomController {
@@ -63,8 +70,17 @@ export interface RoomController {
    * A failure sets `publishError` and the room goes on listening.
    */
   setPublishing(on: boolean): Promise<void>;
+  /**
+   * Starts (true) or stops (false) sharing the screen. Starting shows the
+   * browser's picker (call it from a click) and, when the current token has no
+   * screen grant, reconnects with `getCredentials({ screen: true })`. A failure
+   * sets `screenError` and the room goes on.
+   */
+  setScreenShare(on: boolean): Promise<void>;
   setMuted(muted: boolean): void;
   toggleMute(): void;
+  /** Draws `name`'s shared screen on `canvas` (`null` detaches). Survives reconnects. */
+  attachScreenCanvas(name: string, canvas: HTMLCanvasElement | null): void;
   /** Draws `name`'s camera on `canvas` (`null` detaches). Survives reconnects. */
   attachCanvas(name: string, canvas: HTMLCanvasElement | null): void;
   /** This side's microphone level, normalised 0..1 (0 when not publishing). */
@@ -122,6 +138,7 @@ export function createRoomController(
   let run: AbortController | undefined;
   let muted = false;
   let wantPublish = false;
+  let wantScreen = false;
   let wanted: readonly string[] = [];
   let previous: RoomCredentials | undefined;
   const canvases = new Map<string, HTMLCanvasElement>();
@@ -146,24 +163,38 @@ export function createRoomController(
     }
   }
 
+  /** What a closed or lost connection leaves behind. */
+  const gone = {
+    publishing: false,
+    sharing: false,
+    peers: [],
+    cameras: [],
+    screens: [],
+  } as const;
+
   function fail(error: RoomError): void {
     teardown();
-    set({ state: "error", error, publishing: false, peers: [], cameras: [] });
+    set({ ...gone, state: "error", error });
     options.onError?.(error);
   }
 
   function finish(endReason: RoomSnapshot["endReason"]): void {
     teardown();
-    set({ state: "ended", endReason, publishing: false, peers: [], cameras: [] });
+    set({ ...gone, state: "ended", endReason });
     if (endReason) options.onEnded?.(endReason);
   }
 
   /** One connection attempt; resolves once the connection is open, or throws the failure. */
-  async function open(signal: AbortSignal, reconnect: boolean, publish: boolean): Promise<void> {
+  async function open(
+    signal: AbortSignal,
+    reconnect: boolean,
+    publish: boolean,
+    screen: boolean,
+  ): Promise<void> {
     const client = options.client ?? defaultClient();
     const getCredentials = async (): Promise<RoomCredentials> => {
       try {
-        const next = await options.getCredentials({ publish, reconnect, previous });
+        const next = await options.getCredentials({ publish, screen, reconnect, previous });
         previous = next;
         return next;
       } catch (cause) {
@@ -180,11 +211,26 @@ export function createRoomController(
       {
         signal,
         onPeerJoined: (name) => {
-          if (!signal.aborted) set({ peers: withName(snapshot.peers, name) });
+          // A screen broadcast is not a participant: it shows in `screens`.
+          if (!signal.aborted && screenOwner(name) === undefined)
+            set({ peers: withName(snapshot.peers, name) });
         },
         onPeerLeft: (name) => {
           if (signal.aborted) return;
-          set({ peers: without(snapshot.peers, name), cameras: without(snapshot.cameras, name) });
+          const owner = screenOwner(name);
+          if (owner !== undefined) set({ screens: without(snapshot.screens, owner) });
+          else
+            set({ peers: without(snapshot.peers, name), cameras: without(snapshot.cameras, name) });
+        },
+        onPeerScreen: (name, on) => {
+          if (signal.aborted) return;
+          set({ screens: on ? withName(snapshot.screens, name) : without(snapshot.screens, name) });
+        },
+        onScreenEnded: (error) => {
+          if (signal.aborted) return;
+          wantScreen = false;
+          set(error ? { sharing: false, screenError: error } : { sharing: false });
+          if (error) options.onScreenError?.(error);
         },
         onPeerCamera: (name, on) => {
           if (signal.aborted) return;
@@ -200,7 +246,12 @@ export function createRoomController(
           else early = { reason };
         },
       },
-      { publish, ...(media ? { reuse: media } : {}) },
+      {
+        publish,
+        screen,
+        screenAudio: options.screenAudio ?? false,
+        ...(media ? { reuse: media } : {}),
+      },
     );
     media = next.media;
     if (signal.aborted) {
@@ -224,8 +275,10 @@ export function createRoomController(
       transport: next.transport,
       error: undefined,
       publishing: next.publishing,
+      sharing: next.sharing,
       peers: [],
       cameras: [],
+      screens: [],
     });
   }
 
@@ -251,11 +304,17 @@ export function createRoomController(
     let last = cause;
     for (let attempt = 1; attempt <= attempts && !FINAL.has(last.code); attempt++) {
       if (signal.aborted) return;
-      set({ state: "reconnecting", reconnects: snapshot.reconnects + 1, peers: [], cameras: [] });
+      set({
+        state: "reconnecting",
+        reconnects: snapshot.reconnects + 1,
+        peers: [],
+        cameras: [],
+        screens: [],
+      });
       await sleep(delayMs * attempt, signal);
       if (signal.aborted) return;
       try {
-        await open(signal, true, wantPublish);
+        await open(signal, true, wantPublish, wantScreen);
         return;
       } catch (error) {
         if (signal.aborted) return;
@@ -292,16 +351,68 @@ export function createRoomController(
       const old = connection;
       connection = undefined;
       old.close(true);
-      set({ peers: [], cameras: [], publishError: undefined });
+      set({ peers: [], cameras: [], screens: [], publishError: undefined });
       try {
-        await open(signal, false, true);
+        await open(signal, false, true, wantScreen);
       } catch (cause) {
         if (signal.aborted) return;
         const error = toError(cause, "connect-failed");
         publishFailed(error);
         // Back to listening: a failure to publish never costs the room.
         try {
-          await open(signal, false, false);
+          await open(signal, false, false, wantScreen);
+        } catch (again) {
+          if (!signal.aborted) fail(toError(again, "connect-failed"));
+        }
+      }
+    });
+    return publishQueue;
+  }
+
+  function screenFailed(error: RoomError): void {
+    wantScreen = false;
+    set({ sharing: false, screenError: error });
+    options.onScreenError?.(error);
+  }
+
+  /** Brings the screen share to `wantScreen`; a failure is reported, never thrown. */
+  function applyScreen(): Promise<void> {
+    publishQueue = publishQueue.then(async () => {
+      const signal = run?.signal;
+      const current = connection;
+      if (!signal || !current) return;
+      const want = wantScreen;
+      if (want === snapshot.sharing) return;
+      if (!want) {
+        try {
+          await current.setScreen(false);
+        } catch {
+          // already stopped
+        }
+        if (connection === current) set({ sharing: false });
+        return;
+      }
+      set({ screenError: undefined });
+      if (current.screenAllowed) {
+        try {
+          await current.setScreen(true);
+          if (connection === current) set({ sharing: true });
+        } catch (cause) {
+          screenFailed(toError(cause, "screen-unavailable"));
+        }
+        return;
+      }
+      // The token has no screen grant: reconnect with one (the picker comes first).
+      connection = undefined;
+      current.close(true);
+      set({ ...gone });
+      try {
+        await open(signal, false, wantPublish, true);
+      } catch (cause) {
+        if (signal.aborted) return;
+        screenFailed(toError(cause, "screen-unavailable"));
+        try {
+          await open(signal, false, wantPublish, false);
         } catch (again) {
           if (!signal.aborted) fail(toError(again, "connect-failed"));
         }
@@ -314,6 +425,12 @@ export function createRoomController(
     muted = value;
     connection?.setMuted(value);
     if (snapshot.muted !== value) set({ muted: value });
+  }
+
+  function attachCanvas(name: string, canvas: HTMLCanvasElement | null): void {
+    if (canvas) canvases.set(name, canvas);
+    else canvases.delete(name);
+    connection?.setCanvas(name, canvas);
   }
 
   return {
@@ -330,9 +447,10 @@ export function createRoomController(
       snapshot = { ...INITIAL, muted, subscriptions: wanted };
       previous = undefined;
       wantPublish = false;
+      wantScreen = false;
       set({ state: "connecting" });
       try {
-        await open(controller.signal, false, false);
+        await open(controller.signal, false, false, false);
       } catch (error) {
         if (controller.signal.aborted) return;
         fail(toError(error, "connect-failed"));
@@ -352,13 +470,15 @@ export function createRoomController(
       wantPublish = on;
       await applyPublishing();
     },
+    async setScreenShare(on) {
+      if (!active()) return;
+      wantScreen = on;
+      await applyScreen();
+    },
+    attachScreenCanvas: (name, canvas) => attachCanvas(screenName(name), canvas),
     setMuted,
     toggleMute: () => setMuted(!muted),
-    attachCanvas(name, canvas) {
-      if (canvas) canvases.set(name, canvas);
-      else canvases.delete(name);
-      connection?.setCanvas(name, canvas);
-    },
+    attachCanvas,
     localLevel() {
       return connection ? normaliseLevel(connection.localLevel()) : 0;
     },

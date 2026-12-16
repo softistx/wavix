@@ -29,7 +29,20 @@ export class FakeRoomConnection implements RoomConnection {
     readonly handlers: RoomHandlers,
     readonly media: FakeRoomMedia,
     readonly publishing: boolean,
+    public sharing = false,
   ) {}
+  /** Calls to `setScreen`, in order. */
+  screenCalls: boolean[] = [];
+  /** Makes the next `setScreen(true)` throw this. */
+  screenFailure: Error | undefined;
+  get screenAllowed() {
+    return Boolean(this.credentials.screen);
+  }
+  async setScreen(on: boolean) {
+    this.screenCalls.push(on);
+    if (on && this.screenFailure) throw this.screenFailure;
+    this.sharing = on;
+  }
   setSubscriptions(names: readonly string[]) {
     this.subscriptions = names;
   }
@@ -87,14 +100,21 @@ export class FakeRoomClient implements RoomClient {
       media = new FakeRoomMedia();
       this.medias.push(media);
     }
-    const connection = new FakeRoomConnection(credentials, handlers, media, request.publish);
+    const connection = new FakeRoomConnection(
+      credentials,
+      handlers,
+      media,
+      request.publish,
+      request.screen,
+    );
     this.connections.push(connection);
     return connection;
   }
 }
 
-export const roomCredentials = (n: number, me?: string): RoomCredentials => ({
+export const roomCredentials = (n: number, me?: string, screen?: string): RoomCredentials => ({
   url: "https://relay.example/wavix/pilot/r-1",
   token: { webtransport: `wt-${n}`, websocket: `ws-${n}` },
   ...(me ? { me } : {}),
+  ...(screen ? { screen } : {}),
 });

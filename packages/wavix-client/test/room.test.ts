@@ -7,7 +7,10 @@ const tick = (ms = 0) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 function world() {
   const log: string[] = [];
   const track = { enabled: true };
-  const stream = { getAudioTracks: () => [track] } as unknown as MediaStream;
+  const stream = {
+    getAudioTracks: () => [track],
+    getVideoTracks: () => [{ readyState: "live" }],
+  } as unknown as MediaStream;
   const analyser = { fftSize: 0, getFloatTimeDomainData: (b: Float32Array) => b.fill(0.25) };
   const captureContext = {
     createAnalyser: () => analyser,
@@ -18,6 +21,8 @@ function world() {
   } as unknown as AudioContext;
   const playoutContext = {} as AudioContext;
 
+  type ScreenHooks = { onEnded?: () => void; onError?: (e: Error) => void };
+  const screenHooks: ScreenHooks[] = [];
   const waiting = new Map<string, () => void>();
   const peers = new Map<
     string,
@@ -32,7 +37,15 @@ function world() {
     publish: (path: string) => {
       log.push(`publish ${path}`);
       return {
-        publishMic: async () => ({ stop: () => log.push("mic-stop") }),
+        publishMic: async (_s: unknown, o: { context?: unknown }) => {
+          log.push(`mic ${o.context ? "with-context" : "no-context"}`);
+          return { stop: () => log.push("mic-stop") };
+        },
+        publishScreen: async (_s: unknown, o: ScreenHooks) => {
+          log.push(`screen ${path}`);
+          screenHooks.push(o);
+          return { stop: () => log.push("screen-stop") };
+        },
         close: () => log.push("local-close"),
       };
     },
@@ -69,6 +82,7 @@ function world() {
   } as unknown as RoomSession;
   return {
     log,
+    screenHooks,
     track,
     stream,
     captureContext,
@@ -260,5 +274,133 @@ describe("RoomCall", () => {
     expect(w.log).toContain("mic-stop");
     expect(w.log).toContain("remote-close u-a");
     await expect(room.subscribe("u-b")).rejects.toMatchObject({ code: "closed" });
+  });
+
+  test("a screen share is its own broadcast <me>-screen, beside the microphone", async () => {
+    const w = world();
+    const room = RoomCall.join(w.session, {
+      root: "r",
+      me: "u-me",
+      playoutContext: w.playoutContext,
+    });
+    await room.startPublishing({ stream: w.stream, captureContext: w.captureContext });
+    await room.startScreenShare({ stream: w.stream });
+    expect(w.log).toContain("publish r/u-me");
+    expect(w.log).toContain("publish r/u-me-screen");
+    expect(w.log).toContain("screen r/u-me-screen");
+    expect(room.sharing).toBe(true);
+    expect(room.publishing).toBe(true);
+    // No audio unless asked for.
+    expect(w.log.filter((l) => l.startsWith("mic "))).toEqual(["mic with-context"]);
+    room.stopScreenShare();
+    expect(room.sharing).toBe(false);
+    expect(room.publishing).toBe(true);
+    expect(w.log).toContain("screen-stop");
+    // The broadcast stays announced for the next share.
+    expect(w.log).not.toContain("local-close");
+    await room.startScreenShare({ stream: w.stream });
+    expect(w.log.filter((l) => l === "publish r/u-me-screen")).toHaveLength(1);
+    room.close();
+    expect(w.log).toContain("local-close");
+  });
+
+  test("system audio is published only when asked for and the capture has some", async () => {
+    const w = world();
+    const room = RoomCall.join(w.session, {
+      root: "",
+      me: "u-me",
+      playoutContext: w.playoutContext,
+    });
+    await room.startScreenShare({
+      stream: w.stream,
+      audio: true,
+      captureContext: w.captureContext,
+    });
+    expect(w.log).toContain("mic with-context");
+    room.stopScreenShare();
+    expect(w.log).toContain("mic-stop");
+    const silent = {
+      getAudioTracks: () => [],
+      getVideoTracks: () => [],
+    } as unknown as MediaStream;
+    w.log.length = 0;
+    await room.startScreenShare({ stream: silent, audio: true });
+    expect(w.log.some((l) => l.startsWith("mic "))).toBe(false);
+    room.close();
+  });
+
+  test("the browser's own stop sharing stops the share and is reported", async () => {
+    const w = world();
+    let ended = 0;
+    const room = RoomCall.join(w.session, {
+      root: "",
+      me: "u-me",
+      playoutContext: w.playoutContext,
+      onScreenEnded: () => ended++,
+    });
+    await room.startScreenShare({ stream: w.stream });
+    w.screenHooks[0]?.onEnded?.();
+    expect(ended).toBe(1);
+    expect(room.sharing).toBe(false);
+    expect(w.log).toContain("screen-stop");
+    room.close();
+  });
+
+  test("an encoder failure stops the share and goes to onScreenError", async () => {
+    const w = world();
+    const errors: string[] = [];
+    const room = RoomCall.join(w.session, {
+      root: "",
+      me: "u-me",
+      playoutContext: w.playoutContext,
+      onScreenError: (e) => errors.push(e.message),
+    });
+    await room.startScreenShare({ stream: w.stream });
+    w.screenHooks[0]?.onError?.(new Error("encoder died"));
+    expect(errors).toEqual(["encoder died"]);
+    expect(room.sharing).toBe(false);
+    room.close();
+  });
+
+  test("sharing needs a me name and an open room", async () => {
+    const w = world();
+    const room = RoomCall.join(w.session, { root: "", playoutContext: w.playoutContext });
+    await expect(room.startScreenShare({ stream: w.stream })).rejects.toMatchObject({
+      code: "not-publishing",
+    });
+    room.close();
+    await expect(room.startScreenShare({ stream: w.stream })).rejects.toMatchObject({
+      code: "closed",
+    });
+  });
+
+  test("a remote screen is reported as a screen, never as a camera, and has no voice level", async () => {
+    const w = world();
+    const cameras: string[] = [];
+    const screens: string[] = [];
+    const room = RoomCall.join(w.session, {
+      root: "",
+      playoutContext: w.playoutContext,
+      onPeerCamera: (name, on) => cameras.push(`${name}:${on}`),
+      onPeerScreen: (name, on) => screens.push(`${name}:${on}`),
+    });
+    const a = room.subscribe("u-a");
+    const s = room.subscribe("u-a-screen");
+    await tick();
+    w.announce("u-a");
+    w.announce("u-a-screen");
+    await Promise.all([a, s]);
+    w.peer("u-a-screen")?.catalog?.({
+      video: { codec: "vp8", width: 1920, height: 1080, fps: 15 },
+    });
+    w.peer("u-a")?.catalog?.({ video: { codec: "vp8", width: 640, height: 360, fps: 24 } });
+    expect(screens).toEqual(["u-a:true"]);
+    expect(cameras).toEqual(["u-a:true"]);
+    expect(room.hasScreen("u-a")).toBe(true);
+    w.peer("u-a-screen")?.catalog?.({});
+    expect(screens).toEqual(["u-a:true", "u-a:false"]);
+    expect(room.hasScreen("u-a")).toBe(false);
+    expect([...room.levels().keys()]).toEqual(["u-a"]);
+    room.close();
   });
 });

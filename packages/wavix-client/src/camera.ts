@@ -18,11 +18,17 @@ export const VIDEO_BITRATE = 1_200_000;
 /** One key frame, and so one MoQ group, every 2 seconds. */
 export const KEY_FRAME_INTERVAL_MS = 2000;
 
-/** The encoders tried in order: VP8 first, then H.264 (baseline, level 3.1, Annex B). */
-const CANDIDATES: readonly { codec: string; extra?: Partial<VideoEncoderConfig> }[] = [
-  { codec: "vp8" },
-  { codec: "avc1.42001f", extra: { avc: { format: "annexb" } } },
-];
+/** The encoders tried in order: VP8 first, then H.264 (baseline, Annex B; level 3.1, or 4.0 past 720p). */
+function candidates(size: {
+  width: number;
+  height: number;
+}): readonly { codec: string; extra?: Partial<VideoEncoderConfig> }[] {
+  const level = size.width * size.height > MAX_WIDTH * MAX_HEIGHT ? "avc1.420028" : "avc1.42001f";
+  return [{ codec: "vp8" }, { codec: level, extra: { avc: { format: "annexb" } } }];
+}
+
+/** A delta frame above this share of the average frame size says the picture is moving. */
+const BUSY_SHARE = 0.1;
 
 export interface CameraOptions {
   /** The capture or the encoder failed (or the camera was unplugged): the camera no longer publishes. */
@@ -36,6 +42,19 @@ export interface CameraOptions {
   bitrate?: number;
   /** Time between key frames, and so between groups (default 2000 ms). */
   keyFrameIntervalMs?: number;
+  /**
+   * Adaptive rate: the lowest frames per second sent while the picture holds
+   * still. The rate rises to `fps` while delta frames come out large (the
+   * picture moves) and falls back to `minFps` once they are small again.
+   * Default: no adaptation, `fps` always.
+   */
+  minFps?: number;
+  /**
+   * The track ended on its own (the camera was unplugged, or the browser's own
+   * "stop sharing" was used). The publisher stops itself first. Without it an
+   * ended track is reported through `onError`.
+   */
+  onEnded?: () => void;
 }
 
 /** The size to encode: the camera's, shrunk to fit the ceiling, with even sides. */
@@ -54,7 +73,7 @@ async function encoderConfig(
   size: { width: number; height: number },
   options: Required<Pick<CameraOptions, "fps" | "bitrate">>,
 ): Promise<VideoEncoderConfig> {
-  for (const { codec, extra } of CANDIDATES) {
+  for (const { codec, extra } of candidates(size)) {
     const config: VideoEncoderConfig = {
       codec,
       ...size,
@@ -79,7 +98,7 @@ function attempt(step: () => unknown): void {
 }
 
 /**
- * Encodes a camera stream (WebCodecs, VP8 or H.264) and writes it to a local
+ * Encodes a camera (or screen) stream (WebCodecs, VP8 or H.264) and writes it to a local
  * broadcast: at most 1280 x 720 at 24 fps and about 1.2 Mbit/s, a key frame
  * every 2 seconds, and one MoQ group per key frame. Capture uses
  * `MediaStreamTrackProcessor` where it exists (Chromium) and
@@ -94,6 +113,10 @@ export class CameraPublisher {
   readonly #onError: ((error: Error) => void) | undefined;
   readonly #track: MediaStreamTrack;
   readonly #intervalUs: number;
+  readonly #slowIntervalUs: number;
+  readonly #busyBytes: number;
+  readonly #onTrackEnded: (() => void) | undefined;
+  #busy = true;
   readonly #keyEveryUs: number;
   #entry: VideoCatalogEntry | undefined;
   #reader: ReadableStreamDefaultReader<VideoFrame> | undefined;
@@ -103,7 +126,12 @@ export class CameraPublisher {
   #firstUs: number | undefined;
   #lastFedUs: number | undefined;
   #lastKeyUs: number | undefined;
-  readonly #onEnded = () => this.#fail(new Error("the camera stopped"));
+  readonly #onEnded = () => {
+    if (this.#onTrackEnded && !this.#stopped) {
+      this.stop();
+      this.#onTrackEnded();
+    } else this.#fail(new Error("the camera stopped"));
+  };
 
   private constructor(
     local: LocalBroadcast,
@@ -116,6 +144,9 @@ export class CameraPublisher {
     this.#onError = options.onError;
     const fps = options.fps ?? VIDEO_FPS;
     this.#intervalUs = 1_000_000 / fps;
+    this.#slowIntervalUs = 1_000_000 / Math.min(fps, options.minFps ?? fps);
+    this.#busyBytes = ((options.bitrate ?? VIDEO_BITRATE) / 8 / fps) * BUSY_SHARE;
+    this.#onTrackEnded = options.onEnded;
     this.#keyEveryUs = (options.keyFrameIntervalMs ?? KEY_FRAME_INTERVAL_MS) * 1000;
     this.#entry = {
       codec: config.codec,
@@ -220,7 +251,8 @@ export class CameraPublisher {
       const at = frame.timestamp;
       this.#firstUs ??= at;
       // The camera may run faster than the send rate, or the encoder behind: drop, never queue.
-      if (this.#lastFedUs !== undefined && at - this.#lastFedUs < this.#intervalUs * 0.9) return;
+      const interval = this.#busy ? this.#intervalUs : this.#slowIntervalUs;
+      if (this.#lastFedUs !== undefined && at - this.#lastFedUs < interval * 0.9) return;
       if (this.#encoder.encodeQueueSize > 3) return;
       const key = this.#lastKeyUs === undefined || at - this.#lastKeyUs >= this.#keyEveryUs;
       if (key) this.#lastKeyUs = at;
@@ -242,6 +274,7 @@ export class CameraPublisher {
 
   #onChunk(chunk: EncodedVideoChunk): void {
     if (this.#stopped) return;
+    if (chunk.type === "delta") this.#busy = chunk.byteLength > this.#busyBytes;
     const data = new Uint8Array(chunk.byteLength);
     chunk.copyTo(data);
     const elapsedUs = chunk.timestamp - (this.#firstUs ?? chunk.timestamp);

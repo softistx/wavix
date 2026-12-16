@@ -143,6 +143,9 @@ person's tokens. The room is `r-<roomId>`. A listener (the default) gets a
 listen-only grant with no publish right; a speaker (`publish: true`) may publish
 only their own broadcast `u-<me>`. `listen` is `"all"` (default) or up to 32 user
 ids.
+`screen: true` also grants publishing `u-<me>-screen` (`tokens.screenSelf`);
+`listenScreens` (default true) makes an explicit `listen` list cover each person's
+screen too, which caps it at 16 ids. A user id may not end in `-screen`.
 
 ```ts
 import { mintRoomTokens, roomName } from "@softistx/wavix-server";
