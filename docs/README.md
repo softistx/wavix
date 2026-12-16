@@ -4,6 +4,7 @@
 | --- | --- |
 | [Add a voice agent to your app](guide/add-a-voice-agent.md) | you start: mint tokens and start the agent on your API, answer its turns, build the React UI |
 | [Calls between people](guide/calls-between-people.md) | you build a one-to-one call: mint a pair of tokens, ring in your app, join with `useCall` |
+| [Large rooms](guide/large-rooms.md) | you build one-to-many: a teacher or a few speakers, up to hundreds of listeners; what it costs per listener |
 | [Know who is in a room](guide/session-events.md) | you want presence: the relay posts signed open and close events to your API |
 | [Troubleshooting](troubleshooting.md) | you have an error message, a refused token or a call with no sound |
 | [Roadmap](roadmap.md) | you want to know what shipped and what comes next |

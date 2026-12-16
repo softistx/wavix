@@ -17,7 +17,12 @@ An application running a class gets, in steps:
   live session of a participant in a room, and the relay reports each as
   `CLOSED` ([guide](guide/session-events.md#closing-a-participants-sessions),
   [ADR 0008](adr/0008-close-a-participants-sessions.md)).
-- One-to-many rooms: one teacher publishes, many students only listen.
+- **One-to-many rooms** (in progress on the integration branch): `mintRoomTokens`
+  gives listen-only and publishing grants, `RoomCall` and `useRoom` subscribe to
+  a dynamic set of broadcasts, publish on demand and report levels and the
+  active speaker; a load test records what 250 listeners cost
+  ([guide](guide/large-rooms.md)). Later: a relay-side listing of a room's
+  broadcasts, so a client does not need the application's roster.
 - Screen sharing in a room.
 
 ## Next

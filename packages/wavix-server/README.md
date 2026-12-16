@@ -136,6 +136,30 @@ const tokens = await mintCallTokens(minter, {
 Ids are 1 to 60 characters from `A-Z a-z 0-9 . _ : @ -`; `me` and `peer` must differ.
 Ringing, accepting and declining stay in your application.
 
+## Mint a room's tokens
+
+For one or a few speakers and many listeners, `mintRoomTokens` mints one
+person's tokens. The room is `r-<roomId>`. A listener (the default) gets a
+listen-only grant with no publish right; a speaker (`publish: true`) may publish
+only their own broadcast `u-<me>`. `listen` is `"all"` (default) or up to 32 user
+ids.
+
+```ts
+import { mintRoomTokens, roomName } from "@softistx/wavix-server";
+
+const tokens = await mintRoomTokens(minter, {
+  roomId: "42",
+  me: "alice",
+  publish: false, // listen-only
+  listen: "all",
+  lim: { maxKbps: 1500 }, // optional
+});
+// tokens.room -> "r-42" (roomName("42")), tokens.self -> undefined, tokens.listen -> ["*"]
+```
+
+To let a listener speak, mint a fresh token with `publish: true`. See
+[large rooms](../../docs/guide/large-rooms.md).
+
 ## Key file
 
 A JSON JWK `{ "kty": "OKP", "crv": "Ed25519", "d": "...", "x": "..." }` with
@@ -246,6 +270,7 @@ tokens for the person first: closing does not block a new join. See
 | --- | --- |
 | `createMinter`, `Minter`, `MinterOptions`, `MintInput`, `PublicJwk`, `TransportTokens` | mint tokens and publish the public key |
 | `mintCallTokens`, `callRoom`, `CallTokenInput`, `CallTokens` | the tokens for one side of a one-to-one call |
+| `mintRoomTokens`, `roomName`, `RoomTokenInput`, `RoomTokens` | the tokens for one person of a large room |
 | `generateKeyFile` | write a new private key file (mode 0600, never overwrites) |
 | `verifyToken`, `VerifyOptions`, `DEFAULT_SKEW_SECONDS`, `TokenError`, `RefusalReason` | check a token as the relay does |
 | `verifyRelayEvent`, `RelayEvent`, `SessionOpened`, `SessionClosed`, `SessionEndReason`, `RelayEventError`, `DEFAULT_TOLERANCE_SECONDS` | check a session event the relay posted |

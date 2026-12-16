@@ -4399,6 +4399,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "wavix-loadtest"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "moq-net",
+ "moq-tokio",
+ "rustls",
+ "serde_json",
+ "tokio",
+ "url",
+ "wavix-proto",
+]
+
+[[package]]
 name = "wavix-proto"
 version = "0.0.0"
 dependencies = [
