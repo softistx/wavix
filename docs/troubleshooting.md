@@ -440,6 +440,26 @@ was listen-only was asked to publish. In `useRoom`, `getCredentials` receives
 own check that the person may speak. The room keeps listening and `publishError`
 holds the reason.
 
+### `screen-denied`
+
+The browser's screen picker was cancelled or refused (permission denied, or the
+person closed the dialog). Nothing was published; the room goes on, and
+`screenError` holds the code. The picker must open inside a click: call
+`startScreenShare` from the button's handler, not after an `await`.
+
+### `screen-unavailable`, or "does not support screen capture"
+
+`getDisplayMedia` failed for another reason, or the browser lacks it or WebCodecs
+(`VideoEncoder`, `MediaStreamTrackProcessor`): use a recent Chromium-based
+browser. Mobile browsers mostly cannot share a screen.
+
+### `publish-refused` on a screen share
+
+The credentials carry no `screen` id: your API did not mint with `screen: true`.
+In `useRoom`, `getCredentials` receives `screen: true` for that attempt; pass
+`screen: canShare` to `mintRoomTokens` after your own check. A user id ending in
+`-screen` is refused by `mintRoomTokens`.
+
 ### A listener hears nothing from a speaker
 
 The speaker's `u-<id>` is missing from the listener's `subs` (a token minted with

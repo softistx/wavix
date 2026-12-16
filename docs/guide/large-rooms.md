@@ -104,6 +104,75 @@ passes the names it wants, from the roster it already holds (or from the
 presence events, see [session events](session-events.md)). A subscription to a
 person who has not started publishing yet waits until they do.
 
+## Sharing a screen
+
+A publisher shares a screen as its own broadcast, `u-<me>-screen`, next to their
+camera: a different MoQ broadcast, so a listener can subscribe to it, or not,
+independently.
+
+**Light by default.** The screen is encoded for slides and documents, not for
+motion: **5 frames a second, 800 kbit/s, up to 1920x1080, a key frame (one group)
+every 4 seconds**, `contentHint = "detail"` on the captured track so the browser
+keeps text sharp. A higher frame rate is an explicit option (`fps`, optionally
+with `minFps` to drop back to a low rate while the picture is still), never the
+default. System audio is off unless asked for (`audio: true`).
+
+Your API opts in per token:
+
+```ts
+const tokens = await mintRoomTokens(minter, {
+  roomId,
+  me,
+  publish: canSpeak,
+  screen: canShare, // also grants publishing u-<me>-screen; default false
+  // listenScreens: true (default): an explicit `listen` list covers each
+  // person's screen too. "all" always covers them.
+});
+// tokens.screenSelf -> "u-<me>-screen", or undefined
+```
+
+A user id may not end in `-screen` (it would collide with another person's
+screen broadcast), and with `listenScreens` an explicit `listen` list holds up to
+16 ids (each takes two patterns, the relay's cap is 32); pass
+`listenScreens: false` to list 32 and subscribe to screens by another token.
+
+In the browser:
+
+```tsx
+const room = useRoom({ getCredentials /* receives { publish, screen } */ });
+// the picker opens first, inside the click, like the microphone
+<button onClick={() => void room.startScreenShare()}>Share</button>
+// room.sharing, room.screens (who is sharing), room.screenError
+// <canvas ref={room.screenRef("u-bob")} />  // a remote screen
+```
+
+Subscribe to a screen by name, for instance `screenName("u-bob")`, from
+`setSubscriptions`. If the connection has no screen grant, `startScreenShare`
+reconnects once with `screen: true`, then publishes. When the person ends the
+share with the browser's own control, `sharing` goes back to `false` and nothing
+is reported as an error. On the client, `RoomCall.startScreenShare` and
+`stopScreenShare` do the same without React. `screen-denied` (the picker was
+cancelled or refused) and `screen-unavailable` are `screenError` codes.
+
+### What a screen costs
+
+Computed, not load-tested: no new run was made. Assumptions: a 1080p slide key
+frame of about 120 KB every 4 s (about 240 kbit/s on its own), small deltas for
+a still slide, the 800 kbit/s encoder target as the ceiling, 5% of UDP and QUIC
+headers, and the relay's measured scaling of about 3% of one core for each
+1.23 Mbit/s subscriber (so about 2% of a core for 0.8 Mbit/s).
+
+| Profile | Per viewer | 100 viewers | 250 viewers | Relay CPU at 250 |
+| --- | --- | --- | --- | --- |
+| Default, a still slide (about 300 kbit/s) | 0.32 Mbit/s | 32 Mbit/s | 79 Mbit/s | about 2 cores |
+| Default, ceiling (800 kbit/s) | 0.84 Mbit/s | 84 Mbit/s | 210 Mbit/s | about 5 cores |
+| Explicit 15 fps at 1.5 Mbit/s, ceiling | 1.58 Mbit/s | 158 Mbit/s | 394 Mbit/s | about 9.5 cores |
+
+A screen adds to the camera and audio of the same publisher (about 1.23 Mbit/s
+per viewer in the measured run above): the default screen adds between a quarter
+and two thirds of that, the 15 fps option more than the camera itself. That is
+why the default stays at 5 fps in a large room.
+
 ## How far it goes
 
 `scripts/loadtest-room.ts` runs one video and audio publisher and N subscribers,

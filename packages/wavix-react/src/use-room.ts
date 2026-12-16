@@ -15,10 +15,24 @@ export interface Room extends RoomSnapshot {
    * for a fresh token and the microphone, then reconnects; call it from a click.
    */
   setPublishing(on: boolean): Promise<void>;
+  /**
+   * Starts sharing this person's screen as its own broadcast (`<me>-screen`),
+   * beside the camera and microphone. Shows the browser's picker, so call it
+   * from a click. When the current token has no screen grant it reconnects with
+   * `getCredentials({ screen: true })`. A failure sets `screenError`.
+   */
+  startScreenShare(): Promise<void>;
+  /** Stops sharing the screen. The microphone and the room go on. */
+  stopScreenShare(): Promise<void>;
   setMuted(muted: boolean): void;
   toggleMute(): void;
   /** A ref callback for the `<canvas>` that shows `name`'s camera. Stable per name. */
   videoRef(name: string): (canvas: HTMLCanvasElement | null) => void;
+  /**
+   * A ref callback for the `<canvas>` that shows `name`'s shared screen
+   * (subscribe to `screenName(name)` first). Stable per name.
+   */
+  screenRef(name: string): (canvas: HTMLCanvasElement | null) => void;
   /** This side's microphone level, 0 to 1, refreshed every animation frame while publishing. */
   localLevel: number;
   /** Each played voice's level, 0 to 1, refreshed every animation frame while in the room. */
@@ -71,6 +85,19 @@ export function useRoom(options: RoomOptions): Room {
     [controller],
   );
 
+  const screenRefs = useRef(new Map<string, (canvas: HTMLCanvasElement | null) => void>());
+  const screenRef = useCallback(
+    (name: string) => {
+      let ref = screenRefs.current.get(name);
+      if (!ref) {
+        ref = (canvas) => controller.attachScreenCanvas(name, canvas);
+        screenRefs.current.set(name, ref);
+      }
+      return ref;
+    },
+    [controller],
+  );
+
   const enabled = snapshot.state === "live";
   const [meters, setMeters] = useState<{
     local: number;
@@ -104,14 +131,17 @@ export function useRoom(options: RoomOptions): Room {
       leave: controller.leave,
       setSubscriptions: controller.setSubscriptions,
       setPublishing: controller.setPublishing,
+      startScreenShare: () => controller.setScreenShare(true),
+      stopScreenShare: () => controller.setScreenShare(false),
       setMuted: controller.setMuted,
       toggleMute: controller.toggleMute,
       videoRef,
+      screenRef,
       localLevel: meters.local,
       levels: meters.levels,
       activeSpeaker: meters.speaker,
     }),
-    [snapshot, controller, videoRef, meters],
+    [snapshot, controller, videoRef, screenRef, meters],
   );
 }
 

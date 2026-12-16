@@ -11,7 +11,11 @@ function setup(extra: Partial<RoomOptions> = {}) {
   const options: RoomOptions = {
     getCredentials: async (request) => {
       requests.push(request);
-      return roomCredentials(requests.length, request.publish ? "u-me" : undefined);
+      return roomCredentials(
+        requests.length,
+        request.publish ? "u-me" : undefined,
+        request.screen ? "u-me-screen" : undefined,
+      );
     },
     client,
     reconnect: { attempts: 2, delayMs: 1 },
@@ -198,5 +202,66 @@ describe("mute and release", () => {
     controller.release();
     expect(controller.getSnapshot().state).toBe("idle");
     expect(client.medias[0]?.released).toBe(true);
+  });
+});
+
+describe("screen sharing", () => {
+  test("starting reconnects with a screen grant, keeping the subscriptions", async () => {
+    const { client, controller, requests } = setup();
+    controller.setSubscriptions(["u-a"]);
+    await controller.join();
+    const first = client.last;
+    await controller.setScreenShare(true);
+    expect(requests.map((r) => r.screen)).toEqual([false, true]);
+    expect(first.closed).toBe(true);
+    expect(client.last.subscriptions).toEqual(["u-a"]);
+    expect(client.last.sharing).toBe(true);
+    expect(controller.getSnapshot()).toMatchObject({ state: "live", sharing: true });
+  });
+
+  test("a second share on a connection with a grant needs no new token", async () => {
+    const { client, controller, requests } = setup();
+    await controller.join();
+    await controller.setScreenShare(true);
+    await controller.setScreenShare(false);
+    expect(requests.length).toBe(2);
+    expect(client.last.screenCalls).toEqual([false]);
+    expect(controller.getSnapshot().sharing).toBe(false);
+  });
+
+  test("a refused picker is a screen error and the room goes back to listening", async () => {
+    const reported: string[] = [];
+    const { client, controller } = setup({ onScreenError: (e) => reported.push(e.code) });
+    await controller.join();
+    client.failures = [new RoomSessionError("screen-denied", "refused")];
+    await controller.setScreenShare(true);
+    expect(controller.getSnapshot()).toMatchObject({
+      state: "live",
+      sharing: false,
+      screenError: { code: "screen-denied" },
+    });
+    expect(reported).toEqual(["screen-denied"]);
+  });
+
+  test("a browser end of share clears the state", async () => {
+    const { client, controller } = setup();
+    await controller.join();
+    await controller.setScreenShare(true);
+    client.last.handlers.onScreenEnded();
+    expect(controller.getSnapshot()).toMatchObject({ sharing: false, screenError: undefined });
+  });
+
+  test("remote screens are listed apart from peers and cameras", async () => {
+    const { client, controller } = setup();
+    await controller.join();
+    client.last.handlers.onPeerJoined("u-a");
+    client.last.handlers.onPeerScreen("u-a", true);
+    expect(controller.getSnapshot()).toMatchObject({
+      peers: ["u-a"],
+      cameras: [],
+      screens: ["u-a"],
+    });
+    client.last.handlers.onPeerScreen("u-a", false);
+    expect(controller.getSnapshot().screens).toEqual([]);
   });
 });

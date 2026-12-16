@@ -21,6 +21,12 @@ export interface RoomCredentials {
    * `u-alice`). Required when the request asked to publish.
    */
   me?: string;
+  /**
+   * The screen broadcast this person may share (`screenSelf` of
+   * `mintRoomTokens`, e.g. `u-alice-screen`). Required when the request asked
+   * to share a screen.
+   */
+  screen?: string;
 }
 
 /** Why a room session failed. `code` is stable; `message` is for logs, not for users. */
@@ -44,8 +50,12 @@ export type RoomErrorCode =
   | "connection-lost"
   /** More broadcasts asked than the room plays at once. Reported per name, never ends the session. */
   | "room-full"
-  /** The credentials do not let this person publish (a listen-only token, or no `me`). */
-  | "publish-refused";
+  /** The credentials do not let this person publish (a listen-only token, or no `me`) or share a screen (no `screen`). */
+  | "publish-refused"
+  /** The user dismissed or refused the screen picker. */
+  | "screen-denied"
+  /** No screen could be captured or encoded, or the share failed while running. */
+  | "screen-unavailable";
 
 /** An error a `RoomClient` throws with a code the controller keeps. */
 export class RoomSessionError extends Error {
@@ -80,6 +90,15 @@ export interface RoomSnapshot {
   peers: readonly string[];
   /** The ones whose catalog lists a camera. */
   cameras: readonly string[];
+  /**
+   * The participants (`u-bob`) whose screen is shared and plays, from the
+   * `<name>-screen` broadcasts in `subscriptions`. Never in `peers` or `cameras`.
+   */
+  screens: readonly string[];
+  /** True while this side shares its screen. */
+  sharing: boolean;
+  /** Why the last screen share failed or stopped on its own; the room itself goes on. Clears when sharing next starts. */
+  screenError: RoomError | undefined;
   /** Why the last publish attempt failed; the room itself goes on listening. Clears when publishing next starts. */
   publishError: RoomError | undefined;
   /** Subscriptions that failed, by name; the others play on. */
@@ -93,6 +112,13 @@ export interface RoomHandlers {
   onPeerJoined(name: string): void;
   onPeerLeft(name: string): void;
   onPeerCamera(name: string, on: boolean): void;
+  /** A participant's screen (`name` is the participant, not `<name>-screen`) went on or off. */
+  onPeerScreen(name: string, on: boolean): void;
+  /**
+   * This side's screen share stopped on its own: the browser's own "stop
+   * sharing" (no error) or a capture or encoder failure (an error).
+   */
+  onScreenEnded(error?: RoomError): void;
   onSubscribeError(name: string, error: RoomError): void;
   /** The connection ended without `close()`: `null` is a clean close, an `Error` a failure. */
   onClosed(reason: Error | null): void;
@@ -109,10 +135,20 @@ export interface RoomConnection {
   readonly media: RoomMedia;
   /** True while this connection publishes. */
   readonly publishing: boolean;
+  /** True while this connection shares a screen. */
+  readonly sharing: boolean;
+  /** Whether its credentials carry a screen grant; without one `setScreen(true)` is refused. */
+  readonly screenAllowed: boolean;
   /** Makes the played set exactly `names`. */
   setSubscriptions(names: readonly string[]): void;
   /** Starts or stops publishing the microphone; starting needs `me` in the credentials it connected with. */
   setPublishing(on: boolean): Promise<void>;
+  /**
+   * Starts or stops sharing the screen on this connection. Starting asks the
+   * browser for a screen (call it from a click) and needs `screenAllowed`;
+   * refuses with `publish-refused` otherwise.
+   */
+  setScreen(on: boolean): Promise<void>;
   setMuted(muted: boolean): void;
   /** This side's microphone level now: an RMS, 0 to 1 (not normalised). */
   localLevel(): number;
@@ -129,6 +165,10 @@ export interface RoomConnection {
 export interface RoomConnectRequest {
   /** True when this connection must publish (the microphone is acquired first). */
   publish: boolean;
+  /** True when this connection must share a screen (the picker is shown first, like the microphone). */
+  screen: boolean;
+  /** Whether the shared screen also carries sound (`screenAudio` of the options). */
+  screenAudio: boolean;
   /** The media of the previous connection of this session, to reuse. */
   reuse?: RoomMedia;
 }
@@ -158,6 +198,8 @@ export interface RoomReconnectOptions {
 export interface RoomRequest {
   /** True when the credentials must carry a publish grant (`publish: true` of `mintRoomTokens`). */
   publish: boolean;
+  /** True when the credentials must carry a screen grant (`screen: true` of `mintRoomTokens`). */
+  screen: boolean;
   /** False for the first attempt of a `join()` or a publish change, true for each automatic reconnect. */
   reconnect: boolean;
   /** The credentials the previous attempt used. Undefined on the first. */
@@ -180,4 +222,8 @@ export interface RoomOptions {
   onEnded?: (reason: RoomEndReason) => void;
   /** Called when publishing cannot start or stops on its own. The room goes on listening. */
   onPublishError?: (error: RoomError) => void;
+  /** Called when a screen share cannot start or stops on its own (not for the user's own stop). The room goes on. */
+  onScreenError?: (error: RoomError) => void;
+  /** Also share the tab's or system's sound with the screen (default false). */
+  screenAudio?: boolean;
 }

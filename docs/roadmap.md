@@ -23,7 +23,11 @@ An application running a class gets, in steps:
   active speaker; a load test records what 250 listeners cost
   ([guide](guide/large-rooms.md)). Later: a relay-side listing of a room's
   broadcasts, so a client does not need the application's roster.
-- Screen sharing in a room.
+- **Screen share** (in progress on the integration branch): a publisher shares a
+  screen as its own broadcast `u-<me>-screen`, light by default (5 fps,
+  800 kbit/s, up to 1080p); `RoomCall.startScreenShare`, `useRoom` with
+  `startScreenShare`, `stopScreenShare`, `sharing`, `screens` and `screenRef`,
+  and `screen: true` in `mintRoomTokens` ([guide](guide/large-rooms.md#sharing-a-screen)).
 
 ## Next
 

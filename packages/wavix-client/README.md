@@ -216,6 +216,26 @@ room.close();
 At most 64 subscriptions at once (`maxSubscriptions`, else `RoomError`
 `room-full`). `ActiveSpeaker` is exported on its own for custom meters.
 
+### Share a screen
+
+A screen is its own broadcast, `u-<me>-screen` (`screenName("u-alice")`), light
+by default: 5 fps, 800 kbit/s, up to 1080p, a key frame every 4 s,
+`contentHint = "detail"`. A higher frame rate is an explicit option (`fps`,
+`minFps`). System audio is off unless `audio: true`.
+
+```ts
+import { captureScreen, screenName } from "@softistx/wavix-client";
+
+const stream = await captureScreen(); // ScreenShareError "screen-denied" | "screen-unavailable"
+await room.startScreenShare({ stream, onEnded: () => console.log("stopped in the browser") });
+room.setSubscriptions([screenName("u-bob")]); // a remote screen, apart from cameras
+room.stopScreenShare();
+```
+
+`onPeerScreen(owner, on)`, `onScreenEnded` and `onScreenError` report the screens;
+`levels()` and the cameras never include them. Needs `me` and a token minted with
+`screen: true`.
+
 ## Events and exports
 
 The agent publishes JSON messages on the `events` track (`state`, `transcript`,
