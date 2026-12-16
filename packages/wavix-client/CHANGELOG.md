@@ -1,5 +1,12 @@
 # @softistx/wavix-client
 
+## 0.4.0
+
+### Minor Changes
+
+- 76970e8: Add `RoomCall` and `ActiveSpeaker` for one-to-many rooms: a dynamic set of subscribed broadcasts, optional publishing, audio levels and an active speaker, reusing the one-to-one internals. `PeerCall`'s API is unchanged.
+- 4c875d2: Share a screen as its own broadcast `u-<me>-screen`: `captureScreen`, `publishScreen`, `RoomCall.startScreenShare` / `stopScreenShare`, `onPeerScreen`, `screenName` / `screenOwner`. Light by default (5 fps, 800 kbit/s, up to 1080p, a key frame every 4 s, contentHint detail); a higher frame rate is an explicit option.
+
 ## 0.3.3
 
 ### Patch Changes
