@@ -45,13 +45,12 @@ export async function loadKeyFile(path: string): Promise<LoadedKey> {
     throw new Error(`wavix key file ${path} is not an Ed25519 JWK with 32-byte d and x`);
   }
   const { d, x } = jwk as PrivateJwk;
-  const privateKey = await crypto.subtle.importKey(
-    "jwk",
-    { kty: "OKP", crv: "Ed25519", d, x },
-    { name: "Ed25519" },
-    false,
-    ["sign"],
-  );
+  // Newer runtimes reject a mismatched pair at import; older ones only at the probe below.
+  const privateKey = await crypto.subtle
+    .importKey("jwk", { kty: "OKP", crv: "Ed25519", d, x }, { name: "Ed25519" }, false, ["sign"])
+    .catch(() => {
+      throw new Error(`wavix key file ${path}: x does not match d`);
+    });
   // A mismatched x would publish a JWKS that rejects every token: catch it now.
   const probe = new TextEncoder().encode("wavix");
   const signature = await crypto.subtle.sign("Ed25519", privateKey, probe);
