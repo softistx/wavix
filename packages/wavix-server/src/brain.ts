@@ -24,9 +24,7 @@ export interface BrainRequest {
 
 /** One event of the answer: text, the end, or a failure (a code only). */
 export type BrainEvent =
-  | { type: "delta"; text: string }
-  | { type: "done" }
-  | { type: "error"; code: string };
+  { type: "delta"; text: string } | { type: "done" } | { type: "error"; code: string };
 
 /** An application's brain: the events of one turn, aborted with the signal. */
 export type BrainHandler = (

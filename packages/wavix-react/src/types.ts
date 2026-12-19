@@ -10,13 +10,7 @@ import type {
  * `listening`, `thinking` and `speaking` follow the agent's `state` events.
  */
 export type VoiceState =
-  | "idle"
-  | "connecting"
-  | "listening"
-  | "thinking"
-  | "speaking"
-  | "ended"
-  | "error";
+  "idle" | "connecting" | "listening" | "thinking" | "speaking" | "ended" | "error";
 
 /** What your API returns to the browser to start a session. */
 export interface VoiceCredentials {

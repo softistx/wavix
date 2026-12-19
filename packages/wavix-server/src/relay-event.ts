@@ -35,11 +35,7 @@ export const RELAY_SIGNATURE_HEADER = "wavix-signature";
 export const DEFAULT_TOLERANCE_SECONDS = 300;
 
 export type RelayEventErrorReason =
-  | "missing-header"
-  | "unknown-key"
-  | "bad-signature"
-  | "stale-timestamp"
-  | "malformed";
+  "missing-header" | "unknown-key" | "bad-signature" | "stale-timestamp" | "malformed";
 
 export class RelayEventError extends Error {
   readonly reason: RelayEventErrorReason;

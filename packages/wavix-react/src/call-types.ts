@@ -6,13 +6,7 @@ import type { PlayoutStats, TransportInfo, TransportTokens } from "@softistx/wav
  * `reconnecting` while the link is re-established after a drop.
  */
 export type CallState =
-  | "idle"
-  | "connecting"
-  | "waiting-peer"
-  | "live"
-  | "reconnecting"
-  | "ended"
-  | "error";
+  "idle" | "connecting" | "waiting-peer" | "live" | "reconnecting" | "ended" | "error";
 
 /** What your API returns to the browser to join a call (from `mintCallTokens`). */
 export interface CallCredentials {
