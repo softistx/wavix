@@ -216,6 +216,27 @@ room.close();
 At most 64 subscriptions at once (`maxSubscriptions`, else `RoomError`
 `room-full`). `ActiveSpeaker` is exported on its own for custom meters.
 
+### Publish the camera
+
+The camera goes on the same broadcast as the microphone, `<root>/<me>`, with or
+without a microphone published, in any order, and beside a screen share. You
+open the stream (the browser asks for the camera when *you* call
+`getUserMedia`, never on join) and you stop its tracks; the encoder options are
+those of `PeerCall` (`width`, `height`, `fps`, `bitrate`, `keyFrameIntervalMs`).
+A key frame opens each group (every 2 s by default), so a subscriber who joins
+late starts at the next one.
+
+```ts
+const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+await room.startCamera({ stream, fps: 24 }); // rejects with `not-publishing` without `me`
+room.cameraOn; // true
+room.stopCamera(); // the microphone and a screen share go on; the tracks are yours to stop
+```
+
+`onCameraError(error)` reports a capture or encoder failure, or a track the
+browser ended (the camera is already stopped). `close()` stops the camera.
+Others keep reading the camera with `onPeerCamera` and `videoRef` as before.
+
 ### Share a screen
 
 A screen is its own broadcast, `u-<me>-screen` (`screenName("u-alice")`), light

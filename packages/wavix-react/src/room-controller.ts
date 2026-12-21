@@ -27,6 +27,9 @@ const INITIAL: RoomSnapshot = {
   cameras: [],
   screens: [],
   sharing: false,
+  cameraOn: false,
+  localPreview: undefined,
+  cameraError: undefined,
   screenError: undefined,
   publishError: undefined,
   subscribeErrors: {},
@@ -39,6 +42,7 @@ const FINAL: ReadonlySet<RoomErrorCode> = new Set([
   "unsupported-browser",
   "publish-refused",
   "screen-denied",
+  "camera-denied",
 ]);
 
 const KNOWN: ReadonlySet<string> = new Set<RoomErrorCode>([
@@ -52,6 +56,8 @@ const KNOWN: ReadonlySet<string> = new Set<RoomErrorCode>([
   "publish-refused",
   "screen-denied",
   "screen-unavailable",
+  "camera-denied",
+  "camera-unavailable",
 ]);
 
 export interface RoomController {
@@ -77,6 +83,17 @@ export interface RoomController {
    * sets `screenError` and the room goes on.
    */
   setScreenShare(on: boolean): Promise<void>;
+  /**
+   * Starts (true) or stops (false) publishing this side's camera, on the
+   * broadcast of the microphone, with or without a microphone published.
+   * Starting opens the camera (the browser's prompt, never at `join()`: call
+   * it from a click) and, when the current token has no publish grant,
+   * reconnects with `getCredentials({ publish: true, camera: true })`. The
+   * camera survives reconnects and stops when the credentials no longer
+   * carry `me`. A failure sets `cameraError` and the room goes on.
+   */
+  setCamera(on: boolean): Promise<void>;
+  toggleCamera(): Promise<void>;
   setMuted(muted: boolean): void;
   toggleMute(): void;
   /** Draws `name`'s shared screen on `canvas` (`null` detaches). Survives reconnects. */
@@ -139,6 +156,7 @@ export function createRoomController(
   let muted = false;
   let wantPublish = false;
   let wantScreen = false;
+  let wantCamera = false;
   let wanted: readonly string[] = [];
   let previous: RoomCredentials | undefined;
   const canvases = new Map<string, HTMLCanvasElement>();
@@ -167,6 +185,8 @@ export function createRoomController(
   const gone = {
     publishing: false,
     sharing: false,
+    cameraOn: false,
+    localPreview: undefined,
     peers: [],
     cameras: [],
     screens: [],
@@ -190,11 +210,18 @@ export function createRoomController(
     reconnect: boolean,
     publish: boolean,
     screen: boolean,
+    camera: boolean,
   ): Promise<void> {
     const client = options.client ?? defaultClient();
     const getCredentials = async (): Promise<RoomCredentials> => {
       try {
-        const next = await options.getCredentials({ publish, screen, reconnect, previous });
+        const next = await options.getCredentials({
+          publish: publish || camera,
+          camera,
+          screen,
+          reconnect,
+          previous,
+        });
         previous = next;
         return next;
       } catch (cause) {
@@ -236,6 +263,11 @@ export function createRoomController(
           if (signal.aborted) return;
           set({ cameras: on ? withName(snapshot.cameras, name) : without(snapshot.cameras, name) });
         },
+        onCameraEnded: (error) => {
+          if (signal.aborted) return;
+          wantCamera = false;
+          cameraFailed(error);
+        },
         onSubscribeError: (name, error) => {
           if (signal.aborted) return;
           set({ subscribeErrors: { ...snapshot.subscribeErrors, [name]: error } });
@@ -247,7 +279,9 @@ export function createRoomController(
         },
       },
       {
-        publish,
+        publish: publish || camera,
+        microphone: publish,
+        camera,
         screen,
         screenAudio: options.screenAudio ?? false,
         ...(media ? { reuse: media } : {}),
@@ -276,6 +310,8 @@ export function createRoomController(
       error: undefined,
       publishing: next.publishing,
       sharing: next.sharing,
+      cameraOn: next.cameraOn ?? false,
+      localPreview: next.cameraOn ? next.localPreview?.() : undefined,
       peers: [],
       cameras: [],
       screens: [],
@@ -314,14 +350,37 @@ export function createRoomController(
       await sleep(delayMs * attempt, signal);
       if (signal.aborted) return;
       try {
-        await open(signal, true, wantPublish, wantScreen);
+        await open(signal, true, wantPublish, wantScreen, wantCamera);
         return;
       } catch (error) {
         if (signal.aborted) return;
         last = toError(error, "connect-failed");
+        // New credentials with no `me` no longer allow publishing: the microphone and
+        // the camera stop (and are reported), and the room goes on listening.
+        if (last.code === "publish-refused" && !previous?.me && (wantPublish || wantCamera)) {
+          const refusal = last;
+          if (wantPublish) publishFailed(refusal);
+          if (wantCamera) {
+            wantCamera = false;
+            cameraFailed(refusal);
+          }
+          try {
+            await open(signal, true, false, wantScreen, false);
+            return;
+          } catch (again) {
+            if (signal.aborted) return;
+            last = toError(again, "connect-failed");
+          }
+        }
       }
     }
     if (!signal.aborted) fail(last);
+  }
+
+  function cameraFailed(error: RoomError): void {
+    wantCamera = false;
+    set({ cameraOn: false, localPreview: undefined, cameraError: error });
+    options.onCameraError?.(error);
   }
 
   function publishFailed(error: RoomError): void {
@@ -353,14 +412,14 @@ export function createRoomController(
       old.close(true);
       set({ peers: [], cameras: [], screens: [], publishError: undefined });
       try {
-        await open(signal, false, true, wantScreen);
+        await open(signal, false, true, wantScreen, wantCamera);
       } catch (cause) {
         if (signal.aborted) return;
         const error = toError(cause, "connect-failed");
         publishFailed(error);
         // Back to listening: a failure to publish never costs the room.
         try {
-          await open(signal, false, false, wantScreen);
+          await open(signal, false, false, wantScreen, wantCamera);
         } catch (again) {
           if (!signal.aborted) fail(toError(again, "connect-failed"));
         }
@@ -407,18 +466,72 @@ export function createRoomController(
       current.close(true);
       set({ ...gone });
       try {
-        await open(signal, false, wantPublish, true);
+        await open(signal, false, wantPublish, true, wantCamera);
       } catch (cause) {
         if (signal.aborted) return;
         screenFailed(toError(cause, "screen-unavailable"));
         try {
-          await open(signal, false, wantPublish, false);
+          await open(signal, false, wantPublish, false, wantCamera);
         } catch (again) {
           if (!signal.aborted) fail(toError(again, "connect-failed"));
         }
       }
     });
     return publishQueue;
+  }
+
+  /** Brings the camera to `wantCamera`; a failure is reported, never thrown. */
+  function applyCamera(): Promise<void> {
+    publishQueue = publishQueue.then(async () => {
+      const signal = run?.signal;
+      const current = connection;
+      if (!signal || !current) return;
+      const want = wantCamera;
+      if (want === snapshot.cameraOn) return;
+      if (!want) {
+        try {
+          await current.setCamera?.(false);
+        } catch {
+          // already stopped
+        }
+        if (connection === current) set({ cameraOn: false, localPreview: undefined });
+        return;
+      }
+      set({ cameraError: undefined });
+      if (current.cameraAllowed && current.setCamera) {
+        try {
+          await current.setCamera(true);
+          if (connection === current) {
+            set({ cameraOn: true, localPreview: current.localPreview?.() });
+          }
+        } catch (cause) {
+          if (connection === current) cameraFailed(toError(cause, "camera-unavailable"));
+        }
+        return;
+      }
+      // The token has no publish grant: reconnect with one (the camera prompt comes first).
+      connection = undefined;
+      current.close(true);
+      set({ ...gone });
+      try {
+        await open(signal, false, wantPublish, wantScreen, true);
+      } catch (cause) {
+        if (signal.aborted) return;
+        cameraFailed(toError(cause, "camera-unavailable"));
+        try {
+          await open(signal, false, wantPublish, wantScreen, false);
+        } catch (again) {
+          if (!signal.aborted) fail(toError(again, "connect-failed"));
+        }
+      }
+    });
+    return publishQueue;
+  }
+
+  async function setCamera(on: boolean): Promise<void> {
+    if (!active()) return;
+    wantCamera = on;
+    await applyCamera();
   }
 
   function setMuted(value: boolean): void {
@@ -448,9 +561,10 @@ export function createRoomController(
       previous = undefined;
       wantPublish = false;
       wantScreen = false;
+      wantCamera = false;
       set({ state: "connecting" });
       try {
-        await open(controller.signal, false, false, false);
+        await open(controller.signal, false, false, false, false);
       } catch (error) {
         if (controller.signal.aborted) return;
         fail(toError(error, "connect-failed"));
@@ -475,6 +589,8 @@ export function createRoomController(
       wantScreen = on;
       await applyScreen();
     },
+    setCamera,
+    toggleCamera: () => setCamera(!wantCamera),
     attachScreenCanvas: (name, canvas) => attachCanvas(screenName(name), canvas),
     setMuted,
     toggleMute: () => setMuted(!muted),

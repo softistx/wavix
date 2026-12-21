@@ -6,6 +6,7 @@ import type {
   RoomHandlers,
   RoomMedia,
 } from "../src/room-types";
+import { RoomSessionError } from "../src/room-types";
 
 export class FakeRoomMedia implements RoomMedia {
   released = false;
@@ -30,7 +31,24 @@ export class FakeRoomConnection implements RoomConnection {
     readonly media: FakeRoomMedia,
     readonly publishing: boolean,
     public sharing = false,
+    public cameraOn = false,
   ) {}
+  /** Calls to `setCamera`, in order. */
+  cameraCalls: boolean[] = [];
+  /** Makes the next `setCamera(true)` throw this. */
+  cameraFailure: Error | undefined;
+  readonly preview = {} as MediaStream;
+  get cameraAllowed() {
+    return Boolean(this.credentials.me);
+  }
+  async setCamera(on: boolean) {
+    this.cameraCalls.push(on);
+    if (on && this.cameraFailure) throw this.cameraFailure;
+    this.cameraOn = on;
+  }
+  localPreview() {
+    return this.cameraOn ? this.preview : undefined;
+  }
   /** Calls to `setScreen`, in order. */
   screenCalls: boolean[] = [];
   /** Makes the next `setScreen(true)` throw this. */
@@ -95,6 +113,9 @@ export class FakeRoomClient implements RoomClient {
     const failure = this.failures.shift();
     if (failure) throw failure;
     const credentials = await getCredentials();
+    if (request.publish && !credentials.me) {
+      throw new RoomSessionError("publish-refused", "the token has no publish grant");
+    }
     let media = request.reuse as FakeRoomMedia | undefined;
     if (!media) {
       media = new FakeRoomMedia();
@@ -104,8 +125,9 @@ export class FakeRoomClient implements RoomClient {
       credentials,
       handlers,
       media,
-      request.publish,
+      request.microphone,
       request.screen,
+      request.camera,
     );
     this.connections.push(connection);
     return connection;

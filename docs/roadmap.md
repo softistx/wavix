@@ -60,6 +60,13 @@ participants; the agent joins only as an explicit participant.
 
 ## Shipped
 
+- **Camera in a room** — a member of a room publishes their camera with
+  `useRoom` (`startCamera`, `stopCamera`, `toggleCamera`, `cameraOn`,
+  `localPreview`, `cameraError`) or `RoomCall.startCamera` / `stopCamera`, on the
+  microphone's broadcast, with or without a microphone, beside a screen share. It
+  survives reconnects, stops on leave, unmount and a lost publish grant, and
+  listeners read it through `cameras` / `videoRef` unchanged
+  ([guide](guide/large-rooms.md#publishing-a-camera)).
 - **v1 (0.2.0, 0.3.0): one-to-one calls between people** — an application lets
   two signed-in users talk, with or without video, all media through the relay:
   - `mintCallTokens` and `callRoom` in `@softistx/wavix-server`: one call to

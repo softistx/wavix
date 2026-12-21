@@ -23,6 +23,10 @@ function world() {
 
   type ScreenHooks = { onEnded?: () => void; onError?: (e: Error) => void };
   const screenHooks: ScreenHooks[] = [];
+  const cameraHooks: { onError?: (e: Error) => void; fps?: number; keyFrameIntervalMs?: number }[] =
+    [];
+  let cameraFailure: Error | undefined;
+  let cameraGate: Promise<void> | undefined;
   const waiting = new Map<string, () => void>();
   const peers = new Map<
     string,
@@ -40,6 +44,16 @@ function world() {
         publishMic: async (_s: unknown, o: { context?: unknown }) => {
           log.push(`mic ${o.context ? "with-context" : "no-context"}`);
           return { stop: () => log.push("mic-stop") };
+        },
+        publishCamera: async (
+          _s: unknown,
+          o: { onError?: (e: Error) => void; fps?: number; keyFrameIntervalMs?: number },
+        ) => {
+          log.push(`camera-start ${path}`);
+          await cameraGate;
+          if (cameraFailure) throw cameraFailure;
+          cameraHooks.push(o);
+          return { stop: () => log.push(`camera-stop ${path}`) };
         },
         publishScreen: async (_s: unknown, o: ScreenHooks) => {
           log.push(`screen ${path}`);
@@ -83,6 +97,17 @@ function world() {
   return {
     log,
     screenHooks,
+    cameraHooks,
+    failCamera: (e: Error | undefined) => {
+      cameraFailure = e;
+    },
+    gateCamera: () => {
+      let open!: () => void;
+      cameraGate = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      return open;
+    },
     track,
     stream,
     captureContext,
@@ -401,6 +426,172 @@ describe("RoomCall", () => {
     expect(screens).toEqual(["u-a:true", "u-a:false"]);
     expect(room.hasScreen("u-a")).toBe(false);
     expect([...room.levels().keys()]).toEqual(["u-a"]);
+    room.close();
+  });
+});
+
+describe("RoomCall camera", () => {
+  const join = (w: ReturnType<typeof world>, extra: object = {}) =>
+    RoomCall.join(w.session, {
+      root: "r",
+      me: "u-me",
+      playoutContext: w.playoutContext,
+      ...extra,
+    });
+  const locals = (w: ReturnType<typeof world>) => w.log.filter((l) => l === "publish r/u-me");
+
+  test("a camera with no microphone publishes on <me>, with the caller's encoder options", async () => {
+    const w = world();
+    const room = join(w);
+    await room.startCamera({ stream: w.stream, fps: 15 });
+    expect(room.cameraOn).toBe(true);
+    expect(room.publishing).toBe(false);
+    expect(w.log).toContain("camera-start r/u-me");
+    expect(w.cameraHooks[0]?.fps).toBe(15);
+    expect(w.log.some((l) => l.startsWith("mic "))).toBe(false);
+    room.stopCamera();
+    expect(room.cameraOn).toBe(false);
+    expect(w.log).toContain("camera-stop r/u-me");
+    // Nothing left: the broadcast is closed.
+    expect(w.log).toContain("local-close");
+    room.close();
+  });
+
+  test("the keyframe interval reaches the encoder, so a late subscriber joins at the next group", async () => {
+    const w = world();
+    const room = join(w);
+    await room.startCamera({ stream: w.stream, keyFrameIntervalMs: 500 });
+    expect(w.cameraHooks[0]?.keyFrameIntervalMs).toBe(500);
+    room.close();
+  });
+
+  test("camera then microphone, and microphone then camera, share one broadcast", async () => {
+    for (const cameraFirst of [true, false]) {
+      const w = world();
+      const room = join(w);
+      const mic = () =>
+        room.startPublishing({ stream: w.stream, captureContext: w.captureContext });
+      const cam = () => room.startCamera({ stream: w.stream });
+      if (cameraFirst) {
+        await cam();
+        await mic();
+      } else {
+        await mic();
+        await cam();
+      }
+      expect(locals(w)).toHaveLength(1);
+      expect(room.cameraOn && room.publishing).toBe(true);
+      // Stopping the microphone leaves the camera on a live broadcast.
+      room.stopPublishing();
+      expect(room.cameraOn).toBe(true);
+      expect(w.log).not.toContain("local-close");
+      // Stopping the camera last closes it.
+      room.stopCamera();
+      expect(w.log.filter((l) => l === "local-close")).toHaveLength(1);
+      room.close();
+    }
+  });
+
+  test("stopping the camera leaves the microphone and the screen share running", async () => {
+    const w = world();
+    const room = join(w);
+    await room.startPublishing({ stream: w.stream, captureContext: w.captureContext });
+    await room.startCamera({ stream: w.stream });
+    await room.startScreenShare({ stream: w.stream });
+    room.stopCamera();
+    expect(room.publishing).toBe(true);
+    expect(room.sharing).toBe(true);
+    expect(w.log).not.toContain("mic-stop");
+    expect(w.log).not.toContain("screen-stop");
+    expect(w.log).not.toContain("local-close");
+    // And the other way round.
+    await room.startCamera({ stream: w.stream });
+    room.stopScreenShare();
+    expect(room.cameraOn).toBe(true);
+    room.close();
+  });
+
+  test("a second startCamera replaces the first", async () => {
+    const w = world();
+    const room = join(w);
+    await room.startCamera({ stream: w.stream });
+    await room.startCamera({ stream: w.stream });
+    expect(w.log.filter((l) => l === "camera-stop r/u-me")).toHaveLength(1);
+    expect(locals(w)).toHaveLength(1);
+    expect(room.cameraOn).toBe(true);
+    room.close();
+  });
+
+  test("an encoder failure or an unplugged camera stops it and goes to onCameraError", async () => {
+    const w = world();
+    const errors: string[] = [];
+    const room = join(w, { onCameraError: (e: Error) => errors.push(e.message) });
+    await room.startPublishing({ stream: w.stream, captureContext: w.captureContext });
+    await room.startCamera({ stream: w.stream });
+    w.cameraHooks[0]?.onError?.(new Error("camera stopped"));
+    expect(errors).toEqual(["camera stopped"]);
+    expect(room.cameraOn).toBe(false);
+    // The microphone and its broadcast are untouched.
+    expect(room.publishing).toBe(true);
+    expect(w.log).not.toContain("local-close");
+    room.close();
+  });
+
+  test("a refused start rejects and leaves nothing open", async () => {
+    const w = world();
+    w.failCamera(new Error("no encoder"));
+    const room = join(w);
+    await expect(room.startCamera({ stream: w.stream })).rejects.toThrow("no encoder");
+    expect(room.cameraOn).toBe(false);
+    expect(w.log).toContain("local-close");
+    room.close();
+  });
+
+  test("a camera needs a me name and an open room", async () => {
+    const w = world();
+    const room = RoomCall.join(w.session, { root: "", playoutContext: w.playoutContext });
+    await expect(room.startCamera({ stream: w.stream })).rejects.toMatchObject({
+      code: "not-publishing",
+    });
+    room.close();
+    await expect(room.startCamera({ stream: w.stream })).rejects.toMatchObject({ code: "closed" });
+  });
+
+  test("close stops the camera and closes its broadcast", async () => {
+    const w = world();
+    const room = join(w);
+    await room.startCamera({ stream: w.stream });
+    room.close();
+    expect(w.log).toContain("camera-stop r/u-me");
+    expect(w.log).toContain("local-close");
+    expect(w.log).toContain("session-close");
+  });
+
+  test("a start that finishes after close leaves nothing running", async () => {
+    const w = world();
+    const open = w.gateCamera();
+    const room = join(w);
+    const starting = room.startCamera({ stream: w.stream });
+    await tick();
+    room.close();
+    open();
+    await starting;
+    expect(w.log).toContain("camera-stop r/u-me");
+    expect(w.log).toContain("local-close");
+    expect(room.cameraOn).toBe(false);
+  });
+
+  test("stopCamera during a slow start wins", async () => {
+    const w = world();
+    const open = w.gateCamera();
+    const room = join(w);
+    const starting = room.startCamera({ stream: w.stream });
+    await tick();
+    room.stopCamera();
+    open();
+    await starting;
+    expect(room.cameraOn).toBe(false);
+    expect(w.log).toContain("camera-stop r/u-me");
     room.close();
   });
 });

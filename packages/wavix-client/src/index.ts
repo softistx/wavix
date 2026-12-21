@@ -40,6 +40,7 @@ export {
 } from "./race";
 export { RemoteBroadcast } from "./remote";
 export {
+  type CameraShareOptions,
   DEFAULT_MAX_SUBSCRIPTIONS,
   type PublishOptions,
   RoomCall,

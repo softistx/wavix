@@ -1,5 +1,6 @@
 import { ActiveSpeaker, type ActiveSpeakerOptions } from "./active-speaker";
-import type { CameraPublisher } from "./camera";
+import type { CameraOptions, CameraPublisher } from "./camera";
+import { CameraSlot } from "./camera-slot";
 import type { LocalBroadcast } from "./local";
 import type { MicPublisher } from "./mic";
 import { RemoteParticipant } from "./participant";
@@ -55,6 +56,12 @@ export interface RoomCallOptions {
   onPeerError?: (name: string, error: Error) => void;
   /** This side's microphone capture or encoder failed: it no longer publishes. */
   onPublishError?: (error: Error) => void;
+  /**
+   * This side's camera capture or encoder failed, or the browser ended its
+   * track (the device was unplugged): it no longer publishes (it is already
+   * stopped). The microphone, a screen share and the room go on.
+   */
+  onCameraError?: (error: Error) => void;
   /** The browser's own "stop sharing" ended this side's screen share (it is already stopped). */
   onScreenEnded?: () => void;
   /** This side's screen capture or encoder failed: it no longer shares (it is already stopped). */
@@ -78,6 +85,12 @@ export interface ScreenShareOptions extends ScreenOptions {
   audio?: boolean;
   /** Context for the audio capture fallback; only used with `audio`. The caller closes it. */
   captureContext?: AudioContext;
+}
+
+/** What `startCamera` takes: the stream and the encoder's options (size, frame rate, bitrate). */
+export interface CameraShareOptions extends Omit<CameraOptions, "onError" | "onEnded"> {
+  /** The camera, from `getUserMedia`. The caller owns it and stops its tracks. */
+  stream: MediaStream;
 }
 
 interface Sharing {
@@ -116,6 +129,10 @@ export class RoomCall {
   readonly #canvases = new Map<string, HTMLCanvasElement>();
   readonly #speaker: ActiveSpeaker;
   #publishing: Publishing | undefined;
+  /** The broadcast `<root>/<me>`, shared by the microphone and the camera; open while either holds it. */
+  #local: LocalBroadcast | undefined;
+  #claims = 0;
+  readonly #camera = new CameraSlot();
   /** The screen broadcast, kept announced between shares so subscribers keep their subscription. */
   #screenLocal: LocalBroadcast | undefined;
   #sharing: Sharing | undefined;
@@ -141,6 +158,11 @@ export class RoomCall {
   /** Whether this side publishes its microphone right now. */
   get publishing(): boolean {
     return this.#publishing !== undefined;
+  }
+
+  /** Whether this side publishes its camera right now. */
+  get cameraOn(): boolean {
+    return this.#camera.on;
   }
 
   /** Whether this side shares its screen right now. */
@@ -290,7 +312,7 @@ export class RoomCall {
     if (me === undefined)
       throw new RoomError("not-publishing", "This room was joined without a `me` name");
     this.stopPublishing();
-    const local = this.#session.publish(under(this.#options.root, me));
+    const local = this.#claim(me);
     let mic: MicPublisher;
     try {
       mic = await local.publishMic(publish.stream, {
@@ -298,11 +320,11 @@ export class RoomCall {
         ...(this.#options.onPublishError ? { onError: this.#options.onPublishError } : {}),
       });
     } catch (cause) {
-      local.close();
+      this.#unclaim();
       throw cause;
     }
     if (this.#closed) {
-      attempt([() => mic.stop(), () => local.close()]);
+      attempt([() => mic.stop(), () => this.#unclaim()]);
       return;
     }
     const analyser = publish.captureContext.createAnalyser();
@@ -319,11 +341,91 @@ export class RoomCall {
     };
   }
 
-  /** Stops publishing; the room stays joined and the played set is untouched. */
+  /**
+   * Stops publishing the microphone; the room stays joined and the played set
+   * is untouched. A camera on keeps going on the same broadcast.
+   */
   stopPublishing(): void {
     const p = this.#publishing;
     this.#publishing = undefined;
-    if (p) attempt([() => p.mic.stop(), () => p.meter.disconnect(), () => p.local.close()]);
+    if (p) attempt([() => p.mic.stop(), () => p.meter.disconnect(), () => this.#unclaim()]);
+  }
+
+  /**
+   * Publishes the camera as the `video` track of `<root>/<me>`, the broadcast
+   * of the microphone, with or without a microphone published, beside a screen
+   * share (its own broadcast). A second call replaces the first. Rejects with
+   * `not-publishing` when the room was joined without `me`, and with whatever
+   * the encoder throws (`UnsupportedBrowserError`); the room is left as it was.
+   *
+   * The browser is never asked for the camera here: the caller opens the
+   * stream, owns it and stops its tracks. A failure or a track ended by the
+   * browser stops the camera and calls `onCameraError`.
+   */
+  async startCamera(camera: CameraShareOptions): Promise<void> {
+    if (this.#closed) throw new RoomError("closed", "The room is closed");
+    const me = this.#options.me;
+    if (me === undefined)
+      throw new RoomError("not-publishing", "This room was joined without a `me` name");
+    const { stream, ...encoding } = camera;
+    // Hold the broadcast before dropping the old camera, so a replacement never closes it.
+    const local = this.#claim(me);
+    this.stopCamera();
+    let started = false;
+    try {
+      started = await this.#camera.start(
+        local,
+        stream,
+        {
+          ...encoding,
+          onError: (error) => {
+            this.#cameraStopped();
+            if (!this.#closed) this.#options.onCameraError?.(error);
+          },
+        },
+        () => this.#closed,
+      );
+    } catch (cause) {
+      this.#unclaim();
+      throw cause;
+    }
+    if (started) this.#cameraClaim = true;
+    else this.#unclaim();
+  }
+
+  /**
+   * Stops publishing the camera: the group ends and the catalog drops `video`.
+   * The microphone and a screen share go on. It does not stop the stream's
+   * tracks: the caller owns it.
+   */
+  stopCamera(): void {
+    this.#camera.stop();
+    this.#cameraStopped();
+  }
+
+  #cameraClaim = false;
+
+  /** The camera is no longer on: give back its hold on the broadcast. */
+  #cameraStopped(): void {
+    if (!this.#cameraClaim) return;
+    this.#cameraClaim = false;
+    this.#unclaim();
+  }
+
+  /** Takes a hold on `<root>/<me>`, announcing it first when nothing holds it. */
+  #claim(me: string): LocalBroadcast {
+    this.#claims += 1;
+    this.#local ??= this.#session.publish(under(this.#options.root, me));
+    return this.#local;
+  }
+
+  /** Gives a hold back; the last one closes the broadcast. */
+  #unclaim(): void {
+    this.#claims -= 1;
+    if (this.#claims > 0) return;
+    const local = this.#local;
+    this.#local = undefined;
+    attempt([() => local?.close()]);
   }
 
   /**
@@ -415,6 +517,7 @@ export class RoomCall {
     this.#pending.clear();
     for (const name of [...this.#participants.keys()]) this.#drop(name);
     this.stopPublishing();
+    this.stopCamera();
     this.stopScreenShare();
     const screen = this.#screenLocal;
     this.#screenLocal = undefined;

@@ -154,6 +154,33 @@ is reported as an error. On the client, `RoomCall.startScreenShare` and
 `stopScreenShare` do the same without React. `screen-denied` (the picker was
 cancelled or refused) and `screen-unavailable` are `screenError` codes.
 
+## Publishing a camera
+
+A member of a room publishes their camera on the same broadcast as their
+microphone (`<me>`), for a presenter with camera, microphone and screen. It
+needs a publish grant and `me`, and works with or without the microphone, in any
+order, next to a screen share. Listeners need no change: they read `cameras` and
+`videoRef(name)` as before.
+
+```tsx
+const room = useRoom({ getCredentials /* receives { publish, camera, screen } */ });
+// the camera prompt opens now, inside the click, never at join()
+<button onClick={() => void room.toggleCamera()}>Camera</button>
+// room.cameraOn, room.cameraError, room.localPreview (a self-view stream)
+// <video muted autoPlay playsInline ref={(el) => { if (el) el.srcObject = room.localPreview ?? null; }} />
+```
+
+If the connection has no publish grant, `startCamera` reconnects once with
+`getCredentials({ publish: true, camera: true })` and returns `me`. The camera
+comes back after every reconnect without a new prompt, stops on `leave()`, on
+unmount, and when fresh credentials no longer carry `me` (it is reported through
+`cameraError` as `publish-refused` and the room goes on listening). A refusal or
+a missing camera sets `cameraError` (`camera-denied`, `camera-unavailable`) and
+leaves the microphone and the room alone. A key frame starts each group (every
+2 s by default), so a listener who joins late sees a picture at the next one.
+Without React, use `RoomCall.startCamera({ stream, ...options })`, `stopCamera()`
+and `onCameraError`.
+
 ### What a screen costs
 
 Computed, not load-tested: no new run was made. Assumptions: a 1080p slide key
