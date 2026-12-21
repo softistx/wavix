@@ -61,6 +61,13 @@ export class LocalBroadcast {
     });
   }
 
+  /** Ends the open audio group, so a later microphone on this broadcast starts a fresh one. */
+  endAudio(): void {
+    this.#group?.close();
+    this.#group = undefined;
+    this.#lastTimestamp = 0;
+  }
+
   /**
    * Writes one encoded video frame. A key frame closes the current group and
    * opens the next one (one group per GOP); a delta frame with no group open

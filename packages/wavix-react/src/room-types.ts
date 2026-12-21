@@ -18,7 +18,9 @@ export interface RoomCredentials {
   root?: string;
   /**
    * The broadcast this person publishes (`self` of `mintRoomTokens`, e.g.
-   * `u-alice`). Required when the request asked to publish.
+   * `u-alice`). Required when the request asked to publish (the microphone or
+   * the camera, which share it). Without it a camera is stopped and
+   * reported as `publish-refused`.
    */
   me?: string;
   /**
@@ -55,7 +57,11 @@ export type RoomErrorCode =
   /** The user dismissed or refused the screen picker. */
   | "screen-denied"
   /** No screen could be captured or encoded, or the share failed while running. */
-  | "screen-unavailable";
+  | "screen-unavailable"
+  /** The user refused the camera. Reported as `cameraError`, never as the room's `error`. */
+  | "camera-denied"
+  /** No camera, it could not be opened, or the browser cannot encode video. Reported as `cameraError`. */
+  | "camera-unavailable";
 
 /** An error a `RoomClient` throws with a code the controller keeps. */
 export class RoomSessionError extends Error {
@@ -97,6 +103,19 @@ export interface RoomSnapshot {
   screens: readonly string[];
   /** True while this side shares its screen. */
   sharing: boolean;
+  /**
+   * True while this side publishes its camera, or asked for it while the
+   * connection is being opened or re-opened (it comes back once connected).
+   * Independent of `publishing` (the microphone) and `sharing`.
+   */
+  cameraOn: boolean;
+  /**
+   * A stream for a self-view `<video muted autoPlay playsInline>`: this side's
+   * camera only, no sound. Defined while the camera is publishing.
+   */
+  localPreview: MediaStream | undefined;
+  /** Why the camera could not start or stopped (`camera-denied`, `camera-unavailable`, `publish-refused`). The room and the microphone go on; clears when the camera next starts. */
+  cameraError: RoomError | undefined;
   /** Why the last screen share failed or stopped on its own; the room itself goes on. Clears when sharing next starts. */
   screenError: RoomError | undefined;
   /** Why the last publish attempt failed; the room itself goes on listening. Clears when publishing next starts. */
@@ -119,6 +138,11 @@ export interface RoomHandlers {
    * sharing" (no error) or a capture or encoder failure (an error).
    */
   onScreenEnded(error?: RoomError): void;
+  /**
+   * This side's camera stopped on its own: the device went away or the encoder
+   * failed. The room goes on. Optional: a client without video leaves it out.
+   */
+  onCameraEnded?(error: RoomError): void;
   onSubscribeError(name: string, error: RoomError): void;
   /** The connection ended without `close()`: `null` is a clean close, an `Error` a failure. */
   onClosed(reason: Error | null): void;
@@ -139,6 +163,10 @@ export interface RoomConnection {
   readonly sharing: boolean;
   /** Whether its credentials carry a screen grant; without one `setScreen(true)` is refused. */
   readonly screenAllowed: boolean;
+  /** True while this connection publishes the camera. Optional: a client without video leaves it out. */
+  readonly cameraOn?: boolean;
+  /** Whether its credentials carry `me`, the broadcast the camera publishes on; without it `setCamera(true)` is refused. */
+  readonly cameraAllowed?: boolean;
   /** Makes the played set exactly `names`. */
   setSubscriptions(names: readonly string[]): void;
   /** Starts or stops publishing the microphone; starting needs `me` in the credentials it connected with. */
@@ -149,6 +177,16 @@ export interface RoomConnection {
    * refuses with `publish-refused` otherwise.
    */
   setScreen(on: boolean): Promise<void>;
+  /**
+   * Turns this side's camera on or off on this connection. Starting opens the
+   * camera (the browser's permission prompt: call it from a click) and needs
+   * `cameraAllowed`, else it refuses with `publish-refused`. Rejects with
+   * `camera-denied` or `camera-unavailable` and leaves the connection as it
+   * was. Optional: a client without video leaves it out.
+   */
+  setCamera?(on: boolean): Promise<void>;
+  /** The camera stream for a self-view, while the camera is on. */
+  localPreview?(): MediaStream | undefined;
   setMuted(muted: boolean): void;
   /** This side's microphone level now: an RMS, 0 to 1 (not normalised). */
   localLevel(): number;
@@ -163,8 +201,15 @@ export interface RoomConnection {
 
 /** How a connection is asked for. */
 export interface RoomConnectRequest {
-  /** True when this connection must publish (the microphone is acquired first). */
+  /**
+   * True when the credentials must carry a publish grant: the microphone or
+   * the camera is wanted (`microphone || camera`).
+   */
   publish: boolean;
+  /** True when this connection must publish the microphone (acquired first, with the prompt). */
+  microphone: boolean;
+  /** True when this connection must publish the camera (acquired first, with the prompt), kept from the previous connection when there was one. */
+  camera: boolean;
   /** True when this connection must share a screen (the picker is shown first, like the microphone). */
   screen: boolean;
   /** Whether the shared screen also carries sound (`screenAudio` of the options). */
@@ -196,8 +241,13 @@ export interface RoomReconnectOptions {
 
 /** What `getCredentials` is told about the attempt it serves. */
 export interface RoomRequest {
-  /** True when the credentials must carry a publish grant (`publish: true` of `mintRoomTokens`). */
+  /**
+   * True when the credentials must carry a publish grant (`publish: true` of
+   * `mintRoomTokens`): the microphone or the camera is wanted.
+   */
   publish: boolean;
+  /** True when the camera is wanted on this connection (a `publish` grant is also asked for, and `me` must be returned). */
+  camera: boolean;
   /** True when the credentials must carry a screen grant (`screen: true` of `mintRoomTokens`). */
   screen: boolean;
   /** False for the first attempt of a `join()` or a publish change, true for each automatic reconnect. */
@@ -222,6 +272,8 @@ export interface RoomOptions {
   onEnded?: (reason: RoomEndReason) => void;
   /** Called when publishing cannot start or stops on its own. The room goes on listening. */
   onPublishError?: (error: RoomError) => void;
+  /** Called when the camera cannot start or stops on its own. The room and the microphone go on. */
+  onCameraError?: (error: RoomError) => void;
   /** Called when a screen share cannot start or stops on its own (not for the user's own stop). The room goes on. */
   onScreenError?: (error: RoomError) => void;
   /** Also share the tab's or system's sound with the screen (default false). */

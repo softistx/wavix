@@ -9,6 +9,7 @@ import {
   UnsupportedBrowserError,
 } from "@softistx/wavix-client";
 import { asVoiceError, type Contexts, createContexts, microphone, runAll } from "./browser-client";
+import { type CameraFailure, encodeFailure, openCamera, previewOf } from "./camera-capture";
 import {
   type RoomClient,
   type RoomConnection,
@@ -24,6 +25,8 @@ import { VoiceSessionError } from "./types";
 export interface RoomBrowserClientOptions {
   /** `getUserMedia` constraints for the microphone (echo cancellation stays on by default). */
   audio?: MediaTrackConstraints;
+  /** `getUserMedia` constraints for the camera (default: 1280x720 ideal, 24 fps, front camera). */
+  camera?: MediaTrackConstraints;
   /** Most broadcasts played at once (default 64). */
   maxSubscriptions?: number;
 }
@@ -41,6 +44,8 @@ class BrowserMedia implements RoomMedia {
   stream: MediaStream | undefined;
   /** The screen capture, kept across reconnects like the microphone. */
   screenStream: MediaStream | undefined;
+  /** The camera stream while the camera is on; it outlives a reconnect and is never asked for twice. */
+  cameraStream: MediaStream | undefined;
   constructor(readonly contexts: Contexts) {}
   stopScreen(): void {
     const stream = this.screenStream;
@@ -51,10 +56,20 @@ class BrowserMedia implements RoomMedia {
       },
     ]);
   }
+  stopCamera(): void {
+    const stream = this.cameraStream;
+    this.cameraStream = undefined;
+    runAll([
+      () => {
+        for (const track of stream?.getTracks() ?? []) track.stop();
+      },
+    ]);
+  }
   release(): void {
     if (this.#released) return;
     this.#released = true;
     runAll([
+      () => this.stopCamera(),
       () => this.stopScreen(),
       () => {
         for (const track of this.stream?.getTracks() ?? []) track.stop();
@@ -73,6 +88,9 @@ const SHARED_CODES: ReadonlySet<string> = new Set<RoomErrorCode>([
   "screen-denied",
   "screen-unavailable",
 ]);
+
+const cameraFailure: CameraFailure = (code, message, cause) =>
+  new RoomSessionError(code, message, { cause });
 
 /** Maps a capture failure onto the room's codes (`screen-denied`, `screen-unavailable`). */
 function asScreenError(cause: unknown): unknown {
@@ -121,7 +139,12 @@ export function createRoomClient(
       // A new microphone is the connection's to stop on failure; reused media belongs to the controller.
       const ownsMedia = !request.reuse;
       try {
-        if (request.publish && !media.stream) media.stream = await microphone(options.audio);
+        // A camera nobody asks for any more is not kept lit by a reused session.
+        if (!request.camera) media.stopCamera();
+        if (request.microphone && !media.stream) media.stream = await microphone(options.audio);
+        if (request.camera && !media.cameraStream) {
+          media.cameraStream = await openCamera(options.camera, cameraFailure);
+        }
         if (request.screen && !media.screenStream) {
           try {
             media.screenStream = await captureScreen({ audio: request.screenAudio });
@@ -151,9 +174,15 @@ export function createRoomClient(
         }
         return connection;
       } catch (cause) {
-        if (ownsMedia) media.release();
+        // A leave that came while a prompt was open must not leave what it returned lit.
+        if (ownsMedia || signal.aborted) media.release();
         else if (request.screen) media.stopScreen();
-        if (!ownsMedia && request.publish && media.stream && cause instanceof Error) {
+        // A refused camera is not kept lit; one a dropped relay interrupted waits for the retry.
+        if (!ownsMedia && request.camera && cause instanceof RoomSessionError) {
+          if (cause.code !== "connect-failed" && cause.code !== "connection-lost")
+            media.stopCamera();
+        }
+        if (!ownsMedia && request.microphone && media.stream && cause instanceof Error) {
           // Keep the contexts; a refused publish must not keep the microphone lit.
           for (const track of media.stream.getTracks()) track.stop();
           media.stream = undefined;
@@ -172,7 +201,7 @@ async function open(
   request: RoomConnectRequest,
   options: RoomBrowserClientOptions,
 ): Promise<RoomConnection> {
-  const { publish, screen } = request;
+  const { screen } = request;
   const connectOptions: ConnectOptions = {
     url: credentials.url,
     ...(credentials.token ? { token: credentials.token } : {}),
@@ -231,6 +260,14 @@ async function open(
         message: `the screen share failed: ${message(cause)}`,
       });
     },
+    onCameraError: (cause) => {
+      if (closing) return;
+      media.stopCamera();
+      handlers.onCameraEnded?.({
+        code: "camera-unavailable",
+        message: `the camera stopped: ${message(cause)}`,
+      });
+    },
     onPeerError: () => {
       // One participant's decoder failing silences that participant only.
     },
@@ -241,7 +278,7 @@ async function open(
     },
   });
 
-  if (publish && media.stream) {
+  if (request.microphone && media.stream) {
     try {
       await room.startPublishing({ stream: media.stream, captureContext: media.contexts.capture });
     } catch (cause) {
@@ -277,6 +314,24 @@ async function open(
   };
   if (screen && media.screenStream) await startScreen(media.screenStream);
 
+  const startCamera = async (stream: MediaStream) => {
+    try {
+      await room.startCamera({ stream });
+    } catch (cause) {
+      media.stopCamera();
+      throw encodeFailure(cause, cameraFailure);
+    }
+  };
+  if (request.camera && media.cameraStream) {
+    try {
+      await startCamera(media.cameraStream);
+    } catch (cause) {
+      closing = true;
+      runAll([() => room.close()]);
+      throw cause;
+    }
+  }
+
   return {
     transport: session.info,
     media,
@@ -286,7 +341,31 @@ async function open(
     get sharing() {
       return room.sharing;
     },
+    get cameraOn() {
+      return room.cameraOn;
+    },
+    cameraAllowed: Boolean(credentials.me),
     screenAllowed: Boolean(credentials.screen),
+    setCamera: async (on) => {
+      if (!on) {
+        room.stopCamera();
+        media.stopCamera();
+        return;
+      }
+      if (!credentials.me) {
+        throw new RoomSessionError("publish-refused", "reconnect with a publish grant to publish");
+      }
+      if (room.cameraOn) return;
+      const stream = media.cameraStream ?? (await openCamera(options.camera, cameraFailure));
+      if (closing) {
+        // The room was left while the prompt was open: do not keep the camera lit.
+        for (const track of stream.getTracks()) track.stop();
+        throw new RoomSessionError("camera-unavailable", "the room was left");
+      }
+      media.cameraStream = stream;
+      await startCamera(stream);
+    },
+    localPreview: () => previewOf(media.cameraStream),
     setScreen: async (on) => {
       if (!on) {
         room.stopScreenShare();

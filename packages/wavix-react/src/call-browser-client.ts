@@ -16,6 +16,7 @@ import {
   type CallMedia,
   CallSessionError,
 } from "./call-types";
+import { type CameraFailure, encodeFailure, openCamera, previewOf } from "./camera-capture";
 import { VoiceSessionError } from "./types";
 
 export interface CallBrowserClientOptions {
@@ -34,31 +35,8 @@ export interface CallBrowserClientDeps {
   connect(options: ConnectOptions): Promise<CallSession>;
 }
 
-/** The camera, or a `camera-denied` / `camera-unavailable` error. */
-async function camera(constraints: MediaTrackConstraints | undefined): Promise<MediaStream> {
-  if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
-    throw new CallSessionError("camera-unavailable", "this browser has no camera access");
-  }
-  try {
-    return await navigator.mediaDevices.getUserMedia({
-      video: {
-        width: { ideal: 1280 },
-        height: { ideal: 720 },
-        frameRate: { ideal: 24 },
-        facingMode: "user",
-        ...constraints,
-      },
-    });
-  } catch (cause) {
-    const name = cause instanceof DOMException ? cause.name : "";
-    const denied = name === "NotAllowedError" || name === "SecurityError";
-    throw new CallSessionError(
-      denied ? "camera-denied" : "camera-unavailable",
-      denied ? "camera permission was refused" : `no usable camera (${name || "unknown"})`,
-      { cause },
-    );
-  }
-}
+const failure: CameraFailure = (code, message, cause) =>
+  new CallSessionError(code, message, { cause });
 
 /** The microphone, the camera when on, and the two audio contexts, kept across reconnects. */
 class BrowserMedia implements CallMedia {
@@ -268,26 +246,16 @@ async function open(
         return;
       }
       if (call.cameraOn) return;
-      const stream = media.camera ?? (await camera(options.camera));
+      const stream = media.camera ?? (await openCamera(options.camera, failure));
       media.camera = stream;
       try {
         await call.startCamera(stream);
       } catch (cause) {
         media.stopCamera();
-        if (cause instanceof UnsupportedBrowserError) {
-          throw new CallSessionError("camera-unavailable", cause.message, { cause });
-        }
-        throw new CallSessionError(
-          "camera-unavailable",
-          `cannot encode the camera: ${message(cause)}`,
-          { cause },
-        );
+        throw encodeFailure(cause, failure);
       }
     },
-    localPreview: () => {
-      const stream = media.camera;
-      return stream ? new MediaStream(stream.getVideoTracks()) : undefined;
-    },
+    localPreview: () => previewOf(media.camera),
     setRemoteCanvas: (canvas) => call.setRemoteCanvas(canvas),
     close: (keepMedia = false) => {
       closing = true;

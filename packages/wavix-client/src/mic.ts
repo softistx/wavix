@@ -70,7 +70,10 @@ export class MicPublisher {
     | { rate: number; assembler: FrameAssembler; startUs: number; frame: number }
     | undefined;
 
+  readonly #local: LocalBroadcast;
+
   private constructor(local: LocalBroadcast, config: AudioEncoderConfig, options: MicOptions) {
+    this.#local = local;
     this.#onError = options.onError;
     this.#encoder = new AudioEncoder({
       output: (chunk) => this.#onChunk(local, chunk),
@@ -276,5 +279,7 @@ export class MicPublisher {
     const teardown = this.#teardown;
     if (teardown) attempt(teardown);
     if (this.#encoder.state !== "closed") attempt(() => this.#encoder.close());
+    // A broadcast shared with a camera outlives this microphone: end its open group.
+    attempt(() => this.#local.endAudio());
   }
 }

@@ -237,6 +237,8 @@ function Room({ roomId, speakers }: { roomId: string; speakers: string[] }) {
   // <canvas ref={room.videoRef("u-bob")} />
   // room.startScreenShare() / stopScreenShare(): a screen as its own broadcast
 //   (u-<me>-screen); room.sharing, room.screens, room.screenRef("u-bob").
+// room.startCamera() / stopCamera() / toggleCamera(): this side's camera on the
+//   microphone's broadcast; room.cameraOn, room.localPreview (self-view stream).
 // room.setPublishing(true) asks for a publishing token and reconnects.
   return <button onClick={() => void room.join()}>{room.state}</button>;
 }
@@ -246,8 +248,9 @@ It returns the state (`idle`, `connecting`, `live`, `reconnecting`, `ended`,
 `error`), `publishing`, `muted`, `peers`, `cameras`, `publishError`,
 `subscribeErrors`, and `join`, `leave`, `setSubscriptions`, `setPublishing`,
 `setMuted`, `toggleMute`, `videoRef(name)`, `startScreenShare`, `stopScreenShare`,
-`sharing`, `screens`, `screenError`, `screenRef(name)`, `localLevel()`, `levels()` and
-`activeSpeaker()`. Error codes: `room-full`, `publish-refused`, `screen-denied`, `screen-unavailable`, plus the
+`sharing`, `screens`, `screenError`, `screenRef(name)`, `startCamera`, `stopCamera`,
+`setCamera(on)`, `toggleCamera`, `cameraOn`, `localPreview`, `cameraError`, `localLevel()`, `levels()` and
+`activeSpeaker()`. Error codes: `room-full`, `publish-refused`, `screen-denied`, `screen-unavailable`, `camera-denied`, `camera-unavailable`, plus the
 connection codes of `useCall`. Listening never asks for the microphone; if
 publishing is refused, the room goes on listening.
 

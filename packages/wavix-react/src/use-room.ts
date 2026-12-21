@@ -24,6 +24,23 @@ export interface Room extends RoomSnapshot {
   startScreenShare(): Promise<void>;
   /** Stops sharing the screen. The microphone and the room go on. */
   stopScreenShare(): Promise<void>;
+  /**
+   * Starts publishing this side's camera on the same broadcast as the
+   * microphone (`<me>`), with or without the microphone, beside a screen
+   * share. The browser's camera prompt comes now, never at `join()`, so call
+   * it from a click. When the current token has no publish grant it
+   * reconnects with `getCredentials({ publish: true, camera: true })`. A
+   * refusal, a missing camera or a camera the browser ended sets
+   * `cameraError`; audio and the call go on. The camera survives reconnects
+   * and stops when new credentials no longer allow publishing, on `leave()`
+   * and on unmount.
+   */
+  startCamera(): Promise<void>;
+  /** Stops the camera; the microphone, the screen share and the room go on. */
+  stopCamera(): Promise<void>;
+  /** `startCamera()` or `stopCamera()`. */
+  setCamera(on: boolean): Promise<void>;
+  toggleCamera(): Promise<void>;
   setMuted(muted: boolean): void;
   toggleMute(): void;
   /** A ref callback for the `<canvas>` that shows `name`'s camera. Stable per name. */
@@ -133,6 +150,10 @@ export function useRoom(options: RoomOptions): Room {
       setPublishing: controller.setPublishing,
       startScreenShare: () => controller.setScreenShare(true),
       stopScreenShare: () => controller.setScreenShare(false),
+      startCamera: () => controller.setCamera(true),
+      stopCamera: () => controller.setCamera(false),
+      setCamera: controller.setCamera,
+      toggleCamera: controller.toggleCamera,
       setMuted: controller.setMuted,
       toggleMute: controller.toggleMute,
       videoRef,

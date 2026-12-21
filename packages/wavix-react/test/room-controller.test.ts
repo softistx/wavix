@@ -265,3 +265,142 @@ describe("screen sharing", () => {
     expect(controller.getSnapshot().screens).toEqual([]);
   });
 });
+
+describe("camera", () => {
+  test("joining asks for no camera; starting reconnects with a publish grant, camera only", async () => {
+    const { client, controller, requests } = setup();
+    await controller.join();
+    expect(client.requests[0]).toMatchObject({ camera: false, microphone: false });
+    await controller.setCamera(true);
+    expect(requests.map((r) => [r.publish, r.camera])).toEqual([
+      [false, false],
+      [true, true],
+    ]);
+    expect(client.requests[1]).toMatchObject({ publish: true, microphone: false, camera: true });
+    expect(controller.getSnapshot()).toMatchObject({
+      state: "live",
+      cameraOn: true,
+      publishing: false,
+    });
+    expect(controller.getSnapshot().localPreview).toBe(client.last.preview);
+  });
+
+  test("a connection with a grant starts and stops the camera without a new token", async () => {
+    const { client, controller, requests } = setup();
+    await controller.join();
+    await controller.setPublishing(true);
+    const before = requests.length;
+    await controller.setCamera(true);
+    expect(requests.length).toBe(before);
+    expect(client.last.cameraCalls).toEqual([true]);
+    expect(controller.getSnapshot()).toMatchObject({ cameraOn: true, publishing: true });
+    await controller.setCamera(false);
+    expect(client.last.cameraCalls).toEqual([true, false]);
+    expect(controller.getSnapshot()).toMatchObject({ cameraOn: false, localPreview: undefined });
+    expect(controller.getSnapshot().publishing).toBe(true);
+  });
+
+  test("the camera and the screen share stop independently", async () => {
+    const { client, controller } = setup();
+    await controller.join();
+    await controller.setScreenShare(true);
+    await controller.setCamera(true);
+    expect(controller.getSnapshot()).toMatchObject({ sharing: true, cameraOn: true });
+    await controller.setCamera(false);
+    expect(controller.getSnapshot()).toMatchObject({ sharing: true, cameraOn: false });
+    expect(client.requests.at(-1)).toMatchObject({ screen: true });
+  });
+
+  test("a refusal is a camera error and the room goes back to listening", async () => {
+    const reported: string[] = [];
+    const { client, controller } = setup({ onCameraError: (e) => reported.push(e.code) });
+    await controller.join();
+    client.failures = [new RoomSessionError("camera-denied", "refused")];
+    await controller.setCamera(true);
+    expect(controller.getSnapshot()).toMatchObject({
+      state: "live",
+      cameraOn: false,
+      cameraError: { code: "camera-denied" },
+    });
+    expect(reported).toEqual(["camera-denied"]);
+    await controller.setCamera(true);
+    expect(controller.getSnapshot()).toMatchObject({ cameraOn: true, cameraError: undefined });
+  });
+
+  test("a camera the browser ended is reported and cleared", async () => {
+    const reported: string[] = [];
+    const { client, controller } = setup({ onCameraError: (e) => reported.push(e.code) });
+    await controller.join();
+    await controller.setCamera(true);
+    client.last.handlers.onCameraEnded?.({ code: "camera-unavailable", message: "gone" });
+    expect(controller.getSnapshot()).toMatchObject({
+      cameraOn: false,
+      localPreview: undefined,
+      cameraError: { code: "camera-unavailable" },
+    });
+    expect(reported).toEqual(["camera-unavailable"]);
+  });
+
+  test("a dropped connection brings the camera back", async () => {
+    const { client, controller, requests } = setup();
+    await controller.join();
+    await controller.setCamera(true);
+    client.last.drop(new Error("lost"));
+    await tick(30);
+    expect(controller.getSnapshot()).toMatchObject({ state: "live", cameraOn: true });
+    expect(client.requests.at(-1)).toMatchObject({ camera: true, publish: true });
+    expect(requests.at(-1)).toMatchObject({ reconnect: true, camera: true });
+  });
+
+  test("the camera survives the reconnect a microphone start or stop triggers", async () => {
+    const { client, controller } = setup();
+    await controller.join();
+    await controller.setCamera(true);
+    await controller.setPublishing(true);
+    expect(client.requests.at(-1)).toMatchObject({ camera: true, microphone: true });
+    expect(controller.getSnapshot()).toMatchObject({ cameraOn: true, publishing: true });
+    await controller.setPublishing(false);
+    expect(controller.getSnapshot()).toMatchObject({ cameraOn: true, publishing: false });
+  });
+
+  test("credentials with no grant stop the camera on a reconnect and report it", async () => {
+    const reported: string[] = [];
+    let allow = true;
+    const client = new FakeRoomClient();
+    const controller = createRoomController(
+      {
+        getCredentials: async () => roomCredentials(1, allow ? "u-me" : undefined),
+        client,
+        reconnect: { attempts: 2, delayMs: 1 },
+        onCameraError: (e) => reported.push(e.code),
+      },
+      () => client,
+    );
+    await controller.join();
+    await controller.setCamera(true);
+    allow = false;
+    client.last.drop(new Error("lost"));
+    await tick(30);
+    expect(controller.getSnapshot()).toMatchObject({ state: "live", cameraOn: false });
+    expect(reported).toEqual(["publish-refused"]);
+    expect(client.requests.at(-1)).toMatchObject({ camera: false, publish: false });
+  });
+
+  test("an unmount (release) stops the camera and frees its media", async () => {
+    const { client, controller } = setup();
+    await controller.join();
+    await controller.setCamera(true);
+    controller.release();
+    expect(controller.getSnapshot()).toMatchObject({ cameraOn: false, localPreview: undefined });
+    expect(client.medias.every((m) => m.released)).toBe(true);
+  });
+
+  test("leaving releases the media and clears the camera", async () => {
+    const { client, controller } = setup();
+    await controller.join();
+    await controller.setCamera(true);
+    controller.leave();
+    expect(controller.getSnapshot()).toMatchObject({ cameraOn: false, localPreview: undefined });
+    expect(client.medias.every((m) => m.released)).toBe(true);
+  });
+});

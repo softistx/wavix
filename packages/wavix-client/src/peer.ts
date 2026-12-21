@@ -1,4 +1,4 @@
-import type { CameraPublisher } from "./camera";
+import { CameraSlot } from "./camera-slot";
 import type { LocalBroadcast } from "./local";
 import type { MicPublisher } from "./mic";
 import { RemoteParticipant } from "./participant";
@@ -62,7 +62,7 @@ export class PeerCall {
   readonly #meter: MediaStreamAudioSourceNode;
   readonly #block: Float32Array<ArrayBuffer>;
   readonly #local: Pick<LocalBroadcast, "publishCamera">;
-  #camera: CameraPublisher | undefined;
+  readonly #camera = new CameraSlot();
   #participant: RemoteParticipant | undefined;
   #canvas: HTMLCanvasElement | undefined;
   #closed = false;
@@ -188,30 +188,26 @@ export class PeerCall {
    */
   async startCamera(stream: MediaStream): Promise<void> {
     if (this.#closed) return;
-    this.#camera?.stop();
-    this.#camera = undefined;
-    const camera = await this.#local.publishCamera(stream, {
-      onError: (error) => {
-        if (this.#camera === camera) this.#camera = undefined;
-        if (!this.#closed) this.#options.onCameraError?.(error);
+    await this.#camera.start(
+      this.#local,
+      stream,
+      {
+        onError: (error) => {
+          if (!this.#closed) this.#options.onCameraError?.(error);
+        },
       },
-    });
-    if (this.#closed) {
-      camera.stop();
-      return;
-    }
-    this.#camera = camera;
+      () => this.#closed,
+    );
   }
 
   /** Stops publishing video: the group ends and the catalog drops `video`. The microphone is untouched. */
   stopCamera(): void {
-    this.#camera?.stop();
-    this.#camera = undefined;
+    this.#camera.stop();
   }
 
   /** Whether this side is publishing video right now. */
   get cameraOn(): boolean {
-    return this.#camera !== undefined;
+    return this.#camera.on;
   }
 
   /** Calls `listener` once when the peer's broadcast goes away (not when this side closes). */
@@ -246,7 +242,7 @@ export class PeerCall {
     this.#stopWaiting?.();
     this.#leftListeners.clear();
     attempt([
-      () => this.#camera?.stop(),
+      () => this.#camera.stop(),
       () => this.#participant?.close(),
       () => this.#mic.stop(),
       () => this.#meter.disconnect(),
