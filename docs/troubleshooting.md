@@ -190,15 +190,18 @@ first.
 This is a Chromium regression, not a wavix fault
 ([#74](https://github.com/softistx/wavix/issues/74)). Chromium 160 and 161 can
 crash the renderer (a null read in the page's main thread) a fraction of a
-second after the relay ends a WebTransport session, when the page is encoding
-its camera with WebCodecs. Chrome 159 does not crash. The crash comes before any
-wavix-client teardown call, and it does not depend on the video being sent:
-there is no ordering the client could change to avoid it. With the camera off
-(microphone only) it does not happen.
+second after the relay ends a WebTransport session. Chrome 159 does not crash.
+The crash comes before any wavix-client teardown call, so there is no ordering
+the client could change to avoid it.
 
-Until Chromium fixes it, in end-to-end tests, either pin Chrome 159, or leave
-the camera off on the participant you close. Reproduce it with
-`scripts/e2e-room-close-browser.ts` (`CAMERA=both CLOSES=40`).
+A camera encoding with WebCodecs makes it much more likely, but it is not
+required: a full app crashed the same way on Chromium 161 with no camera on
+either side (a guest publishing its microphone, or not publishing at all, and a
+host publishing nothing). Leaving the camera off is not a workaround.
+
+Until Chromium fixes it, run end-to-end tests that close a session on Chrome
+159. Reproduce it with `scripts/e2e-room-close-browser.ts`
+(`CAMERA=both CLOSES=40`).
 
 ## Relay limits
 

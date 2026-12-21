@@ -21,6 +21,7 @@ const w = window as unknown as {
   wavixMint: Mint;
   wavixRoom: unknown;
 };
+const query = new URLSearchParams(location.search);
 const report = { state: "idle", reconnects: 0, transport: "", error: "" };
 
 /** The whole stack: useRoom's controller. */
@@ -32,7 +33,11 @@ function controller(publish: boolean, peers: string[], camera = false): void {
         return w.wavixMint({ publish: request.publish });
       },
     },
-    () => createRoomBrowserClient(),
+    () =>
+      // Bisection knob: `?cameraopts` configures a camera that is never started.
+      createRoomBrowserClient(
+        query.has("cameraopts") ? { camera: { width: 640, height: 360, frameRate: 15 } } : {},
+      ),
   );
   room.subscribe(() => {
     const s = room.getSnapshot();
@@ -43,17 +48,36 @@ function controller(publish: boolean, peers: string[], camera = false): void {
     report.error = s.error?.message ?? "";
   });
   room.setSubscriptions(peers);
+  // Bisection knob: `?meters` reads the level meters on every animation frame
+  // while live, as `useRoom` does.
+  if (query.has("meters")) {
+    const tick = () => {
+      if (room.getSnapshot().state === "live") {
+        room.localLevel();
+        room.levels();
+        room.activeSpeaker();
+      }
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }
   void room
     .join()
     .then(() => (publish ? room.setPublishing(true) : undefined))
     .then(() => (camera ? room.setCamera(true) : undefined))
     .catch((error: unknown) => log(`start failed ${String(error)}`));
   // Bisection knob: `?nocanvas` subscribes without drawing (no video decoder).
-  if (location.search.includes("nocanvas")) return;
+  if (query.has("nocanvas")) return;
   for (const name of peers) {
     const canvas = document.createElement("canvas");
     document.body.append(canvas);
     room.attachCanvas(name, canvas);
+    // Bisection knob: `?screencanvas` also binds the peer's screen, as `room.screenRef` does.
+    if (query.has("screencanvas")) {
+      const screen = document.createElement("canvas");
+      document.body.append(screen);
+      room.attachScreenCanvas(name, screen);
+    }
   }
 }
 
