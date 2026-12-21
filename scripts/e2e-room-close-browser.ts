@@ -20,15 +20,23 @@
  * Session writing fake media, no capture, no WebCodecs); CANVAS=0 (no video
  * decoders); NO_MSTP (`guest`, `host`, `both`: capture through a <video>
  * element); DGRAM=off (the guest sends no datagrams); ENC_OUT=drop (the
- * encoder runs, its chunks are dropped).
+ * encoder runs, its chunks are dropped); HOST_PUBLISH=0 (the host joins
+ * without publishing, so the guest subscribes to a broadcast that never
+ * comes); SCREEN_CANVAS=1 (a screen canvas per peer, as `room.screenRef`);
+ * CAMERA_OPTS=1 (camera constraints configured, the camera never started);
+ * METERS=1 (the level meters read on every animation frame, as `useRoom`).
  *
  * Issue #74, as measured with CAMERA=both CANVAS=0 CLOSES=40 GAP_MS=300
  * RUNS=8: Chrome 159 never crashes; headless Chromium 160 and 161 crash the
  * renderer (SIGSEGV, null read on CrRendererMain) right after the relay ends
- * the session, in about half or more of the runs. It needs a live camera track
- * feeding a VideoEncoder; it happens with ENC_OUT=drop, NO_MSTP, DGRAM=off and
- * CANVAS=0, never with MODE=synthetic or without a camera. No wavix-client call
- * precedes it: a Chromium regression, see docs/troubleshooting.md.
+ * the session, in about half or more of the runs, and also with ENC_OUT=drop,
+ * NO_MSTP, DGRAM=off and CANVAS=0, never with MODE=synthetic. Without a camera
+ * this harness has not reproduced it (Chromium 161, CLOSES=1, 5 runs each:
+ * HOST_PUBLISH=0 with GUEST=publish or listen, SCREEN_CANVAS=1 CAMERA_OPTS=1,
+ * METERS=1, all 0 crashes), but a full React app crashed the same way on 161
+ * with no camera on either side: the camera raises the odds, it is not
+ * required. No wavix-client call precedes it: a Chromium regression, see
+ * docs/troubleshooting.md.
  */
 import { type ChildProcess, spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -56,6 +64,8 @@ const PAGE_PORT = 3201;
 const runs = Number(process.env.RUNS ?? 5);
 const mode = process.env.MODE ?? "controller";
 const guestPublishes = (process.env.GUEST ?? "publish") === "publish";
+/** HOST_PUBLISH=0: the host joins without publishing, so the guest waits on a broadcast that never comes. */
+const hostPublishes = process.env.HOST_PUBLISH !== "0";
 /** The rejoin token has no publish grant, as when the app mutes the guest. */
 const revoke = process.env.REVOKE === "1";
 /** Who turns the camera on: `host`, `guest`, `both` or nobody (default). */
@@ -237,9 +247,12 @@ try {
         ...(tokens.self ? { me: tokens.self } : {}),
       };
     });
-    await page.goto(
-      `http://localhost:${PAGE_PORT}/${process.env.CANVAS === "0" ? "?nocanvas" : ""}`,
-    );
+    const query = new URLSearchParams();
+    if (process.env.CANVAS === "0") query.set("nocanvas", "");
+    if (process.env.SCREEN_CANVAS === "1") query.set("screencanvas", "");
+    if (process.env.CAMERA_OPTS === "1") query.set("cameraopts", "");
+    if (process.env.METERS === "1") query.set("meters", "");
+    await page.goto(`http://localhost:${PAGE_PORT}/?${query}`);
     await page.waitForFunction("window.wavixRoom !== undefined", undefined, { timeout: 10_000 });
     return { page, context, crashed: () => crashed };
   }
@@ -261,8 +274,12 @@ try {
           window as unknown as {
             wavixRoom: { controller(p: boolean, n: string[], c: boolean): void };
           }
-        ).wavixRoom.controller(true, arg.peers, arg.camera),
-      { peers: [`u-${guestId}`], camera: camera === "host" || camera === "both" },
+        ).wavixRoom.controller(arg.publish, arg.peers, arg.camera),
+      {
+        publish: hostPublishes,
+        peers: [`u-${guestId}`],
+        camera: camera === "host" || camera === "both",
+      },
     );
     if (mode === "bare") {
       await guest.page.evaluate(
