@@ -96,6 +96,9 @@ needs (a built relay, `PLAYWRIGHT_CORE` and `CHROMIUM`) and what it checks:
   wavix-react's call controller (whose capture runs with processing off, so
   the microphone is 44.1 kHz stereo). `ONLY=<part of a case name>` runs a few
   cases; `RUST_LOG=moq_relay=debug` shows the relay's announces.
+- `scripts/e2e-room-close-browser.ts`: a one-to-many room whose guest is closed
+  through the admin API and must rejoin, without a tab crash (#74; its header
+  lists the stress and bisection knobs).
 
 CI (`.github/workflows/ci.yml`) runs the same steps on a pull request into
 `develop` or `feat/**` only, never on a push. Model downloads and browser runs never happen in CI.

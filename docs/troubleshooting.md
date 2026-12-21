@@ -185,6 +185,21 @@ followed), or a relay that predates the endpoint. Check `status` and the URL.
 Closing ends the running sessions only. Stop minting tokens for that person
 first.
 
+### The tab crashes ("Aw, Snap!", Playwright `Target crashed`) right after a close
+
+This is a Chromium regression, not a wavix fault
+([#74](https://github.com/softistx/wavix/issues/74)). Chromium 160 and 161 can
+crash the renderer (a null read in the page's main thread) a fraction of a
+second after the relay ends a WebTransport session, when the page is encoding
+its camera with WebCodecs. Chrome 159 does not crash. The crash comes before any
+wavix-client teardown call, and it does not depend on the video being sent:
+there is no ordering the client could change to avoid it. With the camera off
+(microphone only) it does not happen.
+
+Until Chromium fixes it, in end-to-end tests, either pin Chrome 159, or leave
+the camera off on the participant you close. Reproduce it with
+`scripts/e2e-room-close-browser.ts` (`CAMERA=both CLOSES=40`).
+
 ## Relay limits
 
 `wavix_relay_limit_refused_total{reason}`; see the relay README for the flags.
