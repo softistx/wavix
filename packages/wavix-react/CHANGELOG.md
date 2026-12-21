@@ -1,5 +1,16 @@
 # @softistx/wavix-react
 
+## 0.5.0
+
+### Minor Changes
+
+- 498b387: `useRoom` publishes this side's camera: `startCamera`, `stopCamera`, `setCamera`, `toggleCamera`, `cameraOn`, `localPreview` and `cameraError`, plus an `onCameraError` option. `getCredentials` receives `camera`; a camera without a publish grant reconnects once with one. It survives reconnects and stops on leave, on unmount and when the credentials lose `me`. New error codes `camera-denied` and `camera-unavailable`. Listeners keep reading `cameras` and `videoRef` unchanged.
+
+### Patch Changes
+
+- Updated dependencies [498b387]
+  - @softistx/wavix-client@0.5.0
+
 ## 0.4.0
 
 ### Minor Changes
