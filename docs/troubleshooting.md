@@ -371,8 +371,16 @@ turn.
 ## The transcript sink
 
 - Nothing arrives: the token of a transcribe session needs `subs` covering the
-  speakers, `listen` must name ids that are in the room, and a segment is sent
-  only once the speaker pauses.
+  speakers (`["*"]` for `listen: "all"`; `*` matches a whole broadcast name, so
+  `u-*` matches nothing), `listen` must name ids that are in the room, and a
+  segment is sent only once the speaker pauses.
+- `a sink with a bearer must be https, on loopback, or listed in
+  --sink-plaintext-host / WAVIX_AGENT_SINK_PLAINTEXT_HOSTS`: the agent does not
+  start rather than send the bearer in clear text. Use `https`, or list the host
+  if it is on your own network.
+- ``--sink-secret names `x`, which is not a --sink``: the secret's name matches no
+  sink.
+- `sink x is configured twice`: two `--sink` entries share a name.
 - `wavix_agent_segments_lost_total` grows: the sink answered a non-retried
   status (401 for a bearer mismatch: set `--sink-secret <name>=<file>`; a 3xx,
   redirects are refused), stayed down through the retries, or answered so

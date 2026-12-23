@@ -8,7 +8,8 @@ Wavix is a small stack you run yourself:
   automatic WebSocket fallback) that checks short-lived Ed25519 tokens offline.
 - **wavix-agent**: a voice agent that listens (VAD, streaming speech to text),
   asks your application what to say over HTTP + SSE, and speaks back, with
-  interruptions.
+  interruptions. It can also only transcribe a room, posting each utterance to
+  your application.
 - **The npm packages**: the browser session, token minting on your API, and
   React hooks.
 

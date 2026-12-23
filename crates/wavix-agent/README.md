@@ -102,7 +102,13 @@ A session leaves after 30 s alone in the room.
 
 A session that listens to a room and writes down what each person says. It
 publishes nothing: no voice, no barge-in, no events. Mint its token with `subs`
-for the speakers and an empty `pubs`.
+for the speakers and an empty `pubs`: `subs: ["*"]` for `listen: "all"` (`*`
+matches one whole broadcast name, never a prefix such as `u-*`, which would
+leave the session hearing nobody), or the listed ids.
+
+```ts
+await minter.mint({ sub: "agent", room: "conversation-7", pubs: [], subs: ["*"] });
+```
 
 ```json
 { "mode": "transcribe", "token": "…", "relay": "https://…", "room": "…",

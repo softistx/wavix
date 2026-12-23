@@ -116,13 +116,27 @@ with that code; `deltaDelayMs` spaces the deltas; `brain.requests` and
 A transcribe session of the agent (`mode: "transcribe"`) listens to a room
 without speaking, and POSTs each utterance to a sink your application serves.
 Mint its token with `subs` for the speakers and an empty `pubs`: it publishes
-nothing.
+nothing. With `listen: "all"`, `subs` is `["*"]` (`*` matches one whole
+broadcast name, never a prefix such as `u-*`); with a list, name those ids.
+
+```ts
+const listener = await minter.mint({
+  sub: "agent",
+  room: "conversation-7",
+  pubs: [],
+  subs: ["*"],
+});
+```
 
 ```ts
 import {
   type TranscriptSegment,
   transcriptSegmentProblem,
 } from "@softistx/wavix-server";
+
+// Your own: the sink's bearer, and where a segment is kept.
+declare const sinkSecret: string;
+declare const store: (segment: TranscriptSegment) => Promise<void>;
 
 export async function segments(request: Request): Promise<Response> {
   if (request.headers.get("authorization") !== `Bearer ${sinkSecret}`) {
