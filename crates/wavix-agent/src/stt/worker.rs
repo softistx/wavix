@@ -2,8 +2,8 @@
 //! stalls the session's audio loop. Commands run in order; every answer
 //! carries the turn it belongs to.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc as std_mpsc};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 
 use tokio::sync::mpsc;
 
@@ -16,8 +16,8 @@ pub const MAX_BACKLOG: usize = 16_000 * 20;
 
 enum Command {
     Begin(u32),
-    /// Samples and the epoch (see [`SttWorker::epoch`]) they were queued in.
-    Audio(Vec<f32>, u64),
+    /// Samples and their turn's cancellation flag.
+    Audio(Vec<f32>, Arc<AtomicBool>),
     Finish,
     Cancel,
 }
@@ -44,11 +44,10 @@ pub struct SttWorker {
     commands: std_mpsc::Sender<Command>,
     /// Samples sent and not yet processed.
     backlog: Arc<AtomicUsize>,
-    /// Bumped by `cancel` only: audio queued in an older epoch belongs to a
-    /// turn that was dropped, and the worker skips it instead of decoding it.
-    /// `begin` leaves it alone, since the audio and `finish` of a turn that
-    /// ended normally may still be queued when the next turn begins.
-    epoch: Arc<AtomicU64>,
+    /// Set by `cancel`: the audio of that turn still queued is skipped. Each
+    /// turn has its own, so an earlier turn that ended normally and is still
+    /// queued is decoded whole.
+    dropped: Mutex<Arc<AtomicBool>>,
     pub outputs: mpsc::UnboundedReceiver<Output>,
 }
 
@@ -58,8 +57,6 @@ impl SttWorker {
         let (out, outputs) = mpsc::unbounded_channel();
         let backlog = Arc::new(AtomicUsize::new(0));
         let queued = backlog.clone();
-        let epoch = Arc::new(AtomicU64::new(0));
-        let current = epoch.clone();
         std::thread::Builder::new()
             .name("wavix-stt".into())
             .spawn(move || {
@@ -77,8 +74,8 @@ impl SttWorker {
                             stt.reset();
                             Ok(())
                         }
-                        Command::Audio(samples, queued_in)
-                            if broken || queued_in != current.load(Ordering::Acquire) =>
+                        Command::Audio(samples, dropped)
+                            if broken || dropped.load(Ordering::Acquire) =>
                         {
                             queued.fetch_sub(samples.len(), Ordering::Relaxed);
                             Ok(())
@@ -111,7 +108,7 @@ impl SttWorker {
         Self {
             commands,
             backlog,
-            epoch,
+            dropped: Mutex::default(),
             outputs,
         }
     }
@@ -119,6 +116,7 @@ impl SttWorker {
     /// A new turn starts. Commands run in order, so a previous turn's queued
     /// audio and `finish` still complete first; only `cancel` drops audio.
     pub fn begin(&self, turn: u32) {
+        *self.dropped.lock().expect("turn lock") = Arc::default();
         let _ = self.commands.send(Command::Begin(turn));
     }
 
@@ -127,14 +125,14 @@ impl SttWorker {
     /// utterance (`finish`) rather than leave a hole in it.
     pub fn audio(&self, samples: Vec<f32>) -> bool {
         let n = samples.len();
-        let queued_in = self.epoch.load(Ordering::Acquire);
+        let dropped = self.dropped.lock().expect("turn lock").clone();
         if self.backlog.load(Ordering::Relaxed) + n > MAX_BACKLOG {
             return false;
         }
         self.backlog.fetch_add(n, Ordering::Relaxed);
         if self
             .commands
-            .send(Command::Audio(samples, queued_in))
+            .send(Command::Audio(samples, dropped))
             .is_err()
         {
             self.backlog.fetch_sub(n, Ordering::Relaxed);
@@ -154,7 +152,10 @@ impl SttWorker {
 
     /// The turn was a blip: no transcript. Audio of it still queued is skipped.
     pub fn cancel(&self) {
-        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.dropped
+            .lock()
+            .expect("turn lock")
+            .store(true, Ordering::Release);
         let _ = self.commands.send(Command::Cancel);
     }
 }
@@ -278,6 +279,33 @@ mod tests {
             Output::Final {
                 turn: 2,
                 text: "500".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_turn_leaves_the_queued_audio_of_the_one_before_it() {
+        let mut worker = SttWorker::spawn(Box::new(Counting {
+            pause: Duration::from_millis(50),
+            n: 0,
+        }));
+        worker.begin(1);
+        for _ in 0..4 {
+            assert!(worker.audio(vec![0.0; 1_000]));
+        }
+        worker.finish();
+        worker.begin(2);
+        assert!(worker.audio(vec![0.0; 500]));
+        worker.cancel();
+        let first = tokio::time::timeout(Duration::from_secs(5), worker.outputs.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first,
+            Output::Final {
+                turn: 1,
+                text: "4000".into()
             }
         );
     }

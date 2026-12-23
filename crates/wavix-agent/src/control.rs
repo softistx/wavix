@@ -13,6 +13,7 @@ use serde_json::json;
 
 use crate::manager::{Manager, StartError};
 use crate::request::{StartBody, StartRequest};
+use crate::transcribe::{TranscribeBody, TranscribeRequest};
 
 /// Largest body `POST /sessions` takes.
 const MAX_BODY: usize = 8 * 1024;
@@ -79,7 +80,16 @@ async fn health() -> &'static str {
 /// the page needs no secret (it is for the operator's scraper on the same
 /// network as the control API).
 async fn metrics(State(control): State<Control>) -> Response {
-    let body = control.manager.metrics().render(control.manager.active());
+    let transcribing = control.manager.active_transcribe();
+    let mut body = control
+        .manager
+        .metrics()
+        .render(control.manager.active().saturating_sub(transcribing));
+    body.push_str(&format!(
+        "# HELP wavix_agent_transcribe_sessions Transcribe-only sessions running now.\n\
+         # TYPE wavix_agent_transcribe_sessions gauge\n\
+         wavix_agent_transcribe_sessions {transcribing}\n"
+    ));
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
 }
 
@@ -91,20 +101,63 @@ async fn start(
     if !authorized(&control.secret, &headers) {
         return refuse(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let Ok(body) = serde_json::from_slice::<StartBody>(&body) else {
+    // `mode` picks the shape of the rest; absent, the body is a voice session.
+    #[derive(serde::Deserialize)]
+    struct Peek {
+        #[serde(default)]
+        mode: Option<serde_json::Value>,
+    }
+    let Ok(peek) = serde_json::from_slice::<Peek>(&body) else {
+        return refuse(StatusCode::BAD_REQUEST, "invalid-body");
+    };
+    match peek.mode.as_ref().map(serde_json::Value::as_str) {
+        None => start_voice(&control, serde_json::from_slice(&body)).await,
+        Some(Some("voice")) => start_voice(&control, without_mode(&body)).await,
+        Some(Some("transcribe")) => start_transcribe(&control, &body).await,
+        Some(_) => invalid_field("mode"),
+    }
+}
+
+fn without_mode(body: &[u8]) -> serde_json::Result<StartBody> {
+    let mut value: serde_json::Value = serde_json::from_slice(body)?;
+    if let Some(object) = value.as_object_mut() {
+        object.remove("mode");
+    }
+    serde_json::from_value(value)
+}
+
+fn invalid_field(field: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        axum::Json(json!({ "error": "invalid-field", "field": field })),
+    )
+        .into_response()
+}
+
+async fn start_voice(control: &Control, body: serde_json::Result<StartBody>) -> Response {
+    let Ok(body) = body else {
         return refuse(StatusCode::BAD_REQUEST, "invalid-body");
     };
     let request = match StartRequest::parse(body, &control.allowed_relays) {
         Ok(request) => request,
-        Err(invalid) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                axum::Json(json!({ "error": "invalid-field", "field": invalid.0 })),
-            )
-                .into_response();
-        }
+        Err(invalid) => return invalid_field(invalid.0),
     };
-    match control.manager.start(request).await {
+    answer(control.manager.start(request).await)
+}
+
+async fn start_transcribe(control: &Control, body: &[u8]) -> Response {
+    let Ok(body) = serde_json::from_slice::<TranscribeBody>(body) else {
+        return refuse(StatusCode::BAD_REQUEST, "invalid-body");
+    };
+    let request = match TranscribeRequest::parse(body, &control.allowed_relays) {
+        Ok(request) => request,
+        Err(invalid) => return invalid_field(invalid.0),
+    };
+    answer(control.manager.start_transcribe(request).await)
+}
+
+fn answer(started: Result<String, StartError>) -> Response {
+    match started {
         Ok(id) => (StatusCode::CREATED, axum::Json(json!({ "id": id }))).into_response(),
         Err(StartError::Busy) => refuse(StatusCode::SERVICE_UNAVAILABLE, "busy"),
         Err(StartError::Connect(why)) => {
@@ -114,6 +167,7 @@ async fn start(
         Err(StartError::Vad(_)) => refuse(StatusCode::SERVICE_UNAVAILABLE, "vad-unavailable"),
         Err(StartError::Stt(_)) => refuse(StatusCode::SERVICE_UNAVAILABLE, "stt-unavailable"),
         Err(StartError::UnknownBrain) => refuse(StatusCode::BAD_REQUEST, "unknown-brain"),
+        Err(StartError::UnknownSink) => refuse(StatusCode::BAD_REQUEST, "unknown-sink"),
         Err(StartError::NoVoice) => refuse(StatusCode::BAD_REQUEST, "unsupported-language"),
     }
 }
@@ -376,6 +430,51 @@ mod tests {
         let huge = "x".repeat(MAX_BODY + 1);
         let r = app.oneshot(post_req(Some(SECRET), huge)).await.unwrap();
         assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    fn transcribe_body(sink: &str) -> serde_json::Value {
+        json!({
+            "mode": "transcribe", "token": "a.b.c",
+            "relay": "https://relay.test/wavix/pilot/r-1",
+            "room": "r-1", "listen": "all", "sink": sink, "language": "auto"
+        })
+    }
+
+    async fn refusal(app: &Router, payload: serde_json::Value) -> (StatusCode, String) {
+        let r = app
+            .clone()
+            .oneshot(post_req(Some(SECRET), payload.to_string()))
+            .await
+            .unwrap();
+        let status = r.status();
+        let bytes = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[tokio::test]
+    async fn a_transcribe_body_names_what_is_wrong() {
+        let (app, _m) = app(1);
+        let (status, body) = refusal(&app, transcribe_body("nope")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("unknown-sink"), "{body}");
+        let mut bad = transcribe_body("captions");
+        bad["listen"] = json!([]);
+        let (_, body) = refusal(&app, bad).await;
+        assert!(body.contains(r#""field":"listen""#), "{body}");
+        let mut bad = transcribe_body("captions");
+        bad["mode"] = json!("dictate");
+        let (_, body) = refusal(&app, bad).await;
+        assert!(body.contains(r#""field":"mode""#), "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_voice_mode_may_be_named() {
+        let (app, manager) = app(1);
+        let mut named: serde_json::Value = serde_json::from_str(&body("r-1")).unwrap();
+        named["mode"] = json!("voice");
+        let (status, body) = refusal(&app, named).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(manager.active_transcribe(), 0);
     }
 
     #[test]

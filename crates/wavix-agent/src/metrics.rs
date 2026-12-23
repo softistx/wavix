@@ -99,6 +99,9 @@ pub struct Metrics {
     barge_in: AtomicU64,
     late_final: AtomicU64,
     stt_dropped: AtomicU64,
+    segments_posted: AtomicU64,
+    segments_lost: AtomicU64,
+    speakers_refused: AtomicU64,
     stt_backlog_max_ms: AtomicU64,
     brain_errors: Vec<AtomicU64>,
 }
@@ -111,6 +114,9 @@ impl Default for Metrics {
             barge_in: AtomicU64::new(0),
             late_final: AtomicU64::new(0),
             stt_dropped: AtomicU64::new(0),
+            segments_posted: AtomicU64::new(0),
+            segments_lost: AtomicU64::new(0),
+            speakers_refused: AtomicU64::new(0),
             stt_backlog_max_ms: AtomicU64::new(0),
             brain_errors: BRAIN_CODES.iter().map(|_| AtomicU64::new(0)).collect(),
         }
@@ -151,6 +157,29 @@ impl Metrics {
     /// Audio the speech to text was too far behind to take, and dropped.
     pub fn stt_dropped(&self) {
         self.stt_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A transcript segment the sink accepted.
+    pub fn segment_posted(&self) {
+        self.segments_posted.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn segments_posted_total(&self) -> u64 {
+        self.segments_posted.load(Ordering::Relaxed)
+    }
+
+    /// A transcript segment given up on (refused, or the queue was full).
+    pub fn segment_lost(&self) {
+        self.segments_lost.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn segments_lost_total(&self) -> u64 {
+        self.segments_lost.load(Ordering::Relaxed)
+    }
+
+    /// A speaker left out because the session already follows its maximum.
+    pub fn speaker_refused(&self) {
+        self.speakers_refused.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn stt_drops(&self) -> u64 {
@@ -222,6 +251,28 @@ impl Metrics {
             "wavix_agent_stt_dropped_total {}\n",
             self.stt_dropped.load(Ordering::Relaxed)
         ));
+        for (name, help, counter) in [
+            (
+                "wavix_agent_segments_posted_total",
+                "Transcript segments the sink accepted.",
+                &self.segments_posted,
+            ),
+            (
+                "wavix_agent_segments_lost_total",
+                "Transcript segments given up on.",
+                &self.segments_lost,
+            ),
+            (
+                "wavix_agent_speakers_refused_total",
+                "Speakers left out of a transcribe session that was full.",
+                &self.speakers_refused,
+            ),
+        ] {
+            out.push_str(&format!(
+                "# HELP {name} {help}\n# TYPE {name} counter\n{name} {}\n",
+                counter.load(Ordering::Relaxed)
+            ));
+        }
         out.push_str(
             "# HELP wavix_agent_stt_backlog_max_ms Largest backlog of audio the speech to text had, in milliseconds.\n",
         );
