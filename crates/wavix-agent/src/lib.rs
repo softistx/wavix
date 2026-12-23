@@ -4,6 +4,7 @@
 //! publishes what it hears and says on its `events` track, and speaks the
 //! reply: text to speech (Piper, Kokoro), Opus, on its `audio` track.
 
+pub mod address;
 pub mod audio;
 pub mod bargein;
 pub mod brain;
@@ -23,6 +24,8 @@ mod onnx;
 pub mod publish;
 mod reply;
 pub mod request;
+mod respond;
+pub mod room;
 pub mod session;
 pub mod sink;
 pub mod split;

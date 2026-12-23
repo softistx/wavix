@@ -106,6 +106,9 @@ fn request() -> BrainRequest {
         turn: 1,
         language: "en".into(),
         text: "hello".into(),
+        speaker: "u-ada".into(),
+        addressed: None,
+        context: Vec::new(),
         interrupted: None,
     }
 }

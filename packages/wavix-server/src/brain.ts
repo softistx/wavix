@@ -11,6 +11,14 @@ export interface BrainInterruption {
   heardText: string;
 }
 
+/** Something said before the turn, timed from the start of the run. */
+export interface BrainContextUtterance {
+  speaker: string;
+  text: string;
+  startMs: number;
+  endMs: number;
+}
+
 /** The body the agent POSTs for one turn. */
 export interface BrainRequest {
   session: string;
@@ -19,6 +27,12 @@ export interface BrainRequest {
   language: string;
   /** What the user said. */
   text: string;
+  /** Who said it, `u-<id>`. */
+  speaker: string;
+  /** The name it was addressed to; absent in a follow-up or without `address`. */
+  addressed?: string;
+  /** Earlier utterances of anyone, oldest first; only with `contextUtterances`. */
+  context?: BrainContextUtterance[];
   interrupted?: BrainInterruption;
 }
 
@@ -44,19 +58,42 @@ export function sseFrame(event: BrainEvent): string {
   }
 }
 
+function isContext(value: unknown): value is BrainContextUtterance[] {
+  return (
+    Array.isArray(value) &&
+    value.every((entry: unknown) => {
+      const said = entry as Record<string, unknown> | null;
+      return (
+        typeof said === "object" &&
+        said !== null &&
+        typeof said.speaker === "string" &&
+        typeof said.text === "string" &&
+        Number.isInteger(said.startMs) &&
+        Number.isInteger(said.endMs)
+      );
+    })
+  );
+}
+
 /** Why a request body is not a brain request, or `null` when it is one. */
 export function brainRequestProblem(body: unknown): string | null {
   if (typeof body !== "object" || body === null) {
     return "the body is not an object";
   }
   const request = body as Record<string, unknown>;
-  for (const key of ["session", "room", "language", "text"]) {
+  for (const key of ["session", "room", "language", "text", "speaker"]) {
     if (typeof request[key] !== "string") {
       return `${key} is not a string`;
     }
   }
   if (!Number.isInteger(request.turn)) {
     return "turn is not an integer";
+  }
+  if (request.addressed !== undefined && typeof request.addressed !== "string") {
+    return "addressed is not a string";
+  }
+  if (request.context !== undefined && !isContext(request.context)) {
+    return "context is not a list of { speaker, text, startMs, endMs }";
   }
   const interrupted = request.interrupted;
   if (interrupted !== undefined) {

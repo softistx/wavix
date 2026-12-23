@@ -61,7 +61,7 @@ pub(crate) fn is_user(name: &str) -> bool {
     name.strip_prefix("u-").is_some_and(|id| ident(id, 64, &[]))
 }
 
-fn parse_listen(value: serde_json::Value) -> Option<Listen> {
+pub(crate) fn parse_listen(value: serde_json::Value) -> Option<Listen> {
     if value.as_str() == Some("all") {
         return Some(Listen::All);
     }

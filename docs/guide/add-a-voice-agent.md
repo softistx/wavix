@@ -132,6 +132,14 @@ Mind these rules:
 
 Return only `credentials` to the browser.
 
+### A room with several people
+
+To have the agent hear everyone and answer only when called, post `listen` and
+`address` in place of `user`, with a token that publishes `agent` and
+subscribes to `*`. The body is typed `VoiceSessionStart`; the fields, the
+barge-in rules and the cost are in the
+[agent's README](../../crates/wavix-agent/README.md#voice-sessions-in-a-room).
+
 ## 2. The brain endpoint (your API)
 
 Each time the user finishes a turn, the agent POSTs to the brain URL you gave
@@ -147,6 +155,9 @@ Request body (JSON):
   turn: number;        // 1, 2, 3...
   language: string;    // "en" | "fr"
   text: string;        // what the user said
+  speaker: string;     // who said it, "u-<id>"
+  addressed?: string;  // the name it was addressed to (a session with `address`)
+  context?: { speaker: string; text: string; startMs: number; endMs: number }[]; // with `contextUtterances`
   interrupted?: { turn: number; heardText: string }; // the previous reply, cut off: only heardText was spoken
 }
 ```

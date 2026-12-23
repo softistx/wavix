@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 
 use super::delivery::Utterance;
 use crate::audio::Pipeline;
+use crate::bargein::MIN_SPEECH_MS;
 use crate::metrics::Metrics;
 use crate::session::{Clock, Options};
 use crate::stt::SpeechToText;
@@ -24,13 +25,51 @@ const IDLE_FILL_AFTER_MS: u64 = 64;
 /// keep coming while someone talks on.
 const MAX_SEGMENT_MS: u64 = 30_000;
 
-pub(super) struct Speaker {
+/// Where a listener reports what it hears.
+#[derive(Clone)]
+pub(crate) enum Out {
+    /// Each final utterance with words, for a transcript.
+    Finals(mpsc::Sender<Utterance>),
+    /// Everything as it happens, for a session that answers.
+    Live(mpsc::Sender<Heard>),
+}
+
+/// What one listener heard, in order.
+pub(crate) enum Heard {
+    /// The detector fired.
+    Started(Arc<str>),
+    /// The speech has lasted long enough to count as talking.
+    Voiced {
+        speaker: Arc<str>,
+        speech_ms: u32,
+    },
+    Partial {
+        speaker: Arc<str>,
+        text: String,
+    },
+    /// The stretch of speech ended; `turn`: it was long enough to be one.
+    Ended {
+        speaker: Arc<str>,
+        speech_ms: u32,
+        turn: bool,
+    },
+    /// The text of one stretch, possibly empty. `current`: the speaker has
+    /// not started another since.
+    Final {
+        utterance: Utterance,
+        current: bool,
+    },
+    /// The speech to text failed on one.
+    Failed,
+}
+
+pub(crate) struct Speaker {
     pub name: Arc<str>,
     pub clock: Arc<dyn Clock>,
     /// When the session started, on `clock`.
     pub started_ms: u64,
     pub options: Options,
-    pub out: mpsc::Sender<Utterance>,
+    pub out: Out,
     pub metrics: Arc<Metrics>,
 }
 
@@ -81,40 +120,64 @@ impl Turns {
     }
 }
 
-fn deliver(speaker: &Speaker, spans: &mut HashMap<u32, (u64, u64)>, output: Output) {
+impl Speaker {
+    /// Never waits: a session that fell behind must not stall the listening.
+    fn report(&self, heard: impl FnOnce() -> Heard) {
+        if let Out::Live(out) = &self.out
+            && out.try_send(heard()).is_err()
+        {
+            eprintln!("wavix-agent: the session is behind on {}", self.name);
+        }
+    }
+}
+
+fn deliver(speaker: &Speaker, turns: &mut Turns, output: Output) {
     let (turn, text) = match output {
-        Output::Partial { .. } => return,
+        Output::Partial { turn, text } => {
+            if turn == turns.current {
+                speaker.report(|| Heard::Partial {
+                    speaker: speaker.name.clone(),
+                    text,
+                });
+            }
+            return;
+        }
         Output::Final { turn, text } => (turn, text),
         Output::Failed { turn } => {
             eprintln!("wavix-agent: speech to text failed on {}", speaker.name);
-            if spans.remove(&turn).is_some() {
+            if turns.spans.remove(&turn).is_some() {
                 speaker.metrics.segment_lost();
+                speaker.report(|| Heard::Failed);
             }
             return;
         }
     };
-    let Some((start, end)) = spans.remove(&turn) else {
+    let Some((start, end)) = turns.spans.remove(&turn) else {
         return;
     };
-    let text = text.trim().to_string();
-    if text.is_empty() {
-        return;
-    }
     let utterance = Utterance {
         speaker: speaker.name.clone(),
-        text,
+        text: text.trim().to_string(),
         start_ms: start.saturating_sub(speaker.started_ms),
         end_ms: end.saturating_sub(speaker.started_ms),
     };
+    let sent = match &speaker.out {
+        Out::Finals(_) if utterance.text.is_empty() => true,
+        Out::Finals(out) => out.try_send(utterance).is_ok(),
+        Out::Live(out) => {
+            let current = turn == turns.current;
+            out.try_send(Heard::Final { utterance, current }).is_ok()
+        }
+    };
     // A sink that fell this far behind must not stall the listening.
-    if speaker.out.try_send(utterance).is_err() {
+    if !sent {
         speaker.metrics.segment_lost();
     }
 }
 
 /// Listens until `inbound` closes (the speaker left, or the session ends),
 /// then waits for the texts still being worked out.
-pub(super) async fn listen(
+pub(crate) async fn listen(
     speaker: Speaker,
     vad: Box<dyn Vad>,
     stt: Box<dyn SpeechToText>,
@@ -133,6 +196,8 @@ pub(super) async fn listen(
     let mut preroll: Vec<f32> = Vec::with_capacity(PREROLL_SAMPLES * 2);
     let mut samples: Vec<f32> = Vec::with_capacity(16_000);
     let mut accounted = speaker.clock.now_ms();
+    // Whether this stretch of speech was already reported as `Voiced`.
+    let mut voiced = false;
     let mut ticker = tokio::time::interval(speaker.options.tick);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -147,7 +212,7 @@ pub(super) async fn listen(
                 }
             }
             Some(output) = turns.stt.outputs.recv() => {
-                deliver(&speaker, &mut turns.spans, output);
+                deliver(&speaker, &mut turns, output);
                 continue;
             }
             _ = ticker.tick() => {
@@ -173,9 +238,19 @@ pub(super) async fn listen(
                     let mut lead = std::mem::take(&mut preroll);
                     lead.extend_from_slice(&samples);
                     turns.begin(now, lead, &speaker.metrics);
+                    voiced = false;
+                    speaker.report(|| Heard::Started(speaker.name.clone()));
                     fed = true;
                 }
-                VadEvent::SpeechEnd { turn: counts, .. } => {
+                VadEvent::SpeechEnd {
+                    speech_ms,
+                    turn: counts,
+                } => {
+                    speaker.report(|| Heard::Ended {
+                        speaker: speaker.name.clone(),
+                        speech_ms,
+                        turn: counts,
+                    });
                     if turns.feeding && !fed {
                         turns.feed(now, samples.clone(), &speaker.metrics);
                     }
@@ -187,6 +262,14 @@ pub(super) async fn listen(
                     }
                 }
             }
+        }
+        if turns.feeding && !voiced && listener.speech_ms() >= MIN_SPEECH_MS {
+            voiced = true;
+            let speech_ms = listener.speech_ms();
+            speaker.report(|| Heard::Voiced {
+                speaker: speaker.name.clone(),
+                speech_ms,
+            });
         }
         if turns.feeding && !fed {
             turns.feed(now, samples.clone(), &speaker.metrics);
@@ -212,7 +295,7 @@ pub(super) async fn listen(
             let Some(output) = turns.stt.outputs.recv().await else {
                 break;
             };
-            deliver(&speaker, &mut turns.spans, output);
+            deliver(&speaker, &mut turns, output);
         }
     };
     let _ = tokio::time::timeout(Duration::from_secs(3), flush).await;

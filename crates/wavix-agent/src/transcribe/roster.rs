@@ -9,18 +9,26 @@ use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::task::JoinSet;
 
 use super::MAX_SPEAKERS;
-use super::delivery::Utterance;
-use super::session::TranscribeParts;
-use super::speaker::{Speaker, listen};
+use super::speaker::{Out, Speaker, listen};
+use crate::manager::{SttFactory, VadFactory};
+use crate::metrics::Metrics;
 use crate::session::{Clock, Options};
 
+/// What each listener is made of.
+pub(crate) struct Models {
+    pub vads: Arc<dyn VadFactory>,
+    pub stts: Arc<dyn SttFactory>,
+    pub language: String,
+    pub metrics: Arc<Metrics>,
+}
+
 /// The listeners of the speakers present.
-pub(super) struct Roster {
-    pub parts: TranscribeParts,
+pub(crate) struct Roster {
+    pub models: Models,
     pub clock: Arc<dyn Clock>,
     pub options: Options,
     pub started_ms: u64,
-    pub out: mpsc::Sender<Utterance>,
+    pub out: Out,
     pub present: HashMap<Arc<str>, mpsc::Sender<Bytes>>,
     /// Refused at the cap, in the order they came.
     pub waiting: VecDeque<Arc<str>>,
@@ -32,17 +40,38 @@ pub(super) struct Roster {
 }
 
 impl Roster {
+    pub fn new(
+        models: Models,
+        clock: Arc<dyn Clock>,
+        options: Options,
+        started_ms: u64,
+        out: Out,
+    ) -> Self {
+        Self {
+            models,
+            clock,
+            options,
+            started_ms,
+            out,
+            present: HashMap::new(),
+            waiting: VecDeque::new(),
+            restarted: HashSet::new(),
+            given_up: HashSet::new(),
+            tasks: JoinSet::new(),
+        }
+    }
+
     pub fn join(&mut self, name: Arc<str>) {
         if self.present.contains_key(&name) || self.waiting.contains(&name) {
             return;
         }
         if self.present.len() >= MAX_SPEAKERS {
-            self.parts.metrics.speaker_refused();
+            self.models.metrics.speaker_refused();
             self.waiting.push_back(name);
             return;
         }
-        let vad = self.parts.vads.make();
-        let stt = self.parts.stts.make(&self.parts.context.language);
+        let vad = self.models.vads.make();
+        let stt = self.models.stts.make(&self.models.language);
         let (Ok(vad), Ok(stt)) = (vad, stt) else {
             eprintln!("wavix-agent: no model for {name}");
             return;
@@ -53,7 +82,7 @@ impl Roster {
             started_ms: self.started_ms,
             options: self.options,
             out: self.out.clone(),
-            metrics: self.parts.metrics.clone(),
+            metrics: self.models.metrics.clone(),
         };
         let (frames, inbound) = mpsc::channel(256);
         self.tasks.spawn(listen(speaker, vad, stt, inbound));
@@ -95,15 +124,9 @@ impl Roster {
 
 #[cfg(test)]
 mod tests {
-    use std::future::Future;
-    use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::manager::VadFactory;
-    use crate::metrics::Metrics;
-    use crate::session::SessionContext;
-    use crate::sink::{PostError, Segment, Sink};
     use crate::testing::{ManualClock, ScriptedSttFactory, encode_object_stream, tone};
     use crate::vad::Vad;
 
@@ -126,38 +149,16 @@ mod tests {
         }
     }
 
-    struct Nowhere;
-
-    impl Sink for Nowhere {
-        fn post(&self, _: Segment) -> Pin<Box<dyn Future<Output = Result<(), PostError>> + Send>> {
-            Box::pin(async { Ok(()) })
-        }
-    }
-
     fn roster(vads: Arc<DeafFactory>) -> Roster {
         let (out, _) = mpsc::channel(1);
-        Roster {
-            parts: TranscribeParts {
-                vads,
-                stts: Arc::new(ScriptedSttFactory("a", "b")),
-                sink: Arc::new(Nowhere),
-                context: SessionContext {
-                    session: "s-1".into(),
-                    room: "r-1".into(),
-                    language: "en".into(),
-                },
-                metrics: Arc::new(Metrics::default()),
-            },
-            clock: Arc::new(ManualClock::default()),
-            options: Options::default(),
-            started_ms: 0,
-            out,
-            present: HashMap::new(),
-            waiting: VecDeque::new(),
-            restarted: HashSet::new(),
-            given_up: HashSet::new(),
-            tasks: JoinSet::new(),
-        }
+        let models = Models {
+            vads,
+            stts: Arc::new(ScriptedSttFactory("a", "b")),
+            language: "en".into(),
+            metrics: Arc::new(Metrics::default()),
+        };
+        let clock = Arc::new(ManualClock::default());
+        Roster::new(models, clock, Options::default(), 0, Out::Finals(out))
     }
 
     #[tokio::test]

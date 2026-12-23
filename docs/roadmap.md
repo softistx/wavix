@@ -38,6 +38,14 @@ agent, and `TranscriptSegment`, `transcriptSegmentProblem` and
 ([ADR 0009](adr/0009-transcribe-only-sessions.md)). Later: partial texts while
 someone is still speaking.
 
+### A voice agent that answers by name
+
+One agent in a room of several people hears everyone, stays silent, and answers
+when a participant calls it by name, knowing who asked and, if wanted, what was
+said before: `listen`, `address` and `contextUtterances` on a voice run
+([agent's README](../crates/wavix-agent/README.md#voice-sessions-in-a-room)).
+Later: a reply in the language each turn was spoken in.
+
 ## Next
 
 ### Peer-to-peer media for calls

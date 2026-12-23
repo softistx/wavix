@@ -233,7 +233,7 @@ with a status.
 | --- | --- |
 | `401 unauthorized` | the bearer is missing or not the one in `--secret-file`. Send `Authorization: Bearer <secret>`. |
 | `400 invalid-body` | the body is not the JSON of the control API (it rejects unknown fields). |
-| `400 invalid-field` with `"field": "<name>"` | that field is empty, too long or not an identifier; `relay` must be an `https` (or local `moql`) URL on the `--allow-relay` list, without the token. |
+| `400 invalid-field` with `"field": "<name>"` | that field is empty, too long or not an identifier; `relay` must be an `https` (or local `moql`) URL on the `--allow-relay` list, without the token. A voice session takes exactly one of `user` (named when neither is sent) and `listen` (named when both are); `address` wants 1 to 4 `names` of 2 to 40 characters and at most 4 words, and `followUpMs` up to 30000; `contextUtterances` is 0 to 20. |
 | `400 unknown-brain` | `brain` is not a name the agent was started with (`--brain main=<url>`). |
 | `400 unsupported-language` | no voice for `language`; English and French are built in. |
 | `400 unknown-sink` | `sink` is not a name the agent was started with (`--sink captions=<url>`). |
@@ -241,6 +241,10 @@ with a status.
 | `502 relay-unreachable` | the agent could not join the relay (its log line says why: a refused token, a wrong `relay`, TLS). The agent's token is single use: do not reuse one. The agent gives up dialling after `--relay-connect-timeout` seconds (default 3, `WAVIX_AGENT_RELAY_CONNECT_TIMEOUT`, 1 to 30): a relay across a slow link needs a higher value. |
 | `503 vad-unavailable`, `503 stt-unavailable` | a model failed to load. Run `scripts/fetch-models.ts` and check `--models-dir`. |
 | `404 no-such-session` | `DELETE /sessions/{id}` for a session that already ended. Harmless. |
+
+A voice session with `address` that never answers: the name must be among the
+first 4 words of an utterance, as the speech to text spells it. Give the
+spellings it produces as further `names` (up to 4).
 
 A session also ends by itself with the reason `alone` (30 s with nobody in the
 room), `link-closed` (the relay dropped) or `vad-failed`.

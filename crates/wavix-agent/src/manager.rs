@@ -7,17 +7,19 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
 
+mod room;
 mod transcribe;
 
 pub use transcribe::Transcribe;
 
-use crate::brain::BrainDirectory;
+use crate::brain::{Brain, BrainDirectory};
+use crate::link::RoomLink;
 use crate::metrics::Metrics;
-use crate::request::StartRequest;
+use crate::request::{Ear, StartRequest};
 use crate::session::Clock;
 use crate::session::{EndReason, Link, Options, Parts, SessionContext, run};
 use crate::stt::SpeechToText;
-use crate::tts::Voices;
+use crate::tts::{TextToSpeech, Voices};
 use crate::vad::Vad;
 
 /// Opens the link to a room. A port, so the manager's specs need no relay.
@@ -26,6 +28,14 @@ pub trait Connector: Send + Sync + 'static {
         &self,
         request: StartRequest,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<Link>> + Send>>;
+
+    /// The same for a session that tells speakers apart.
+    fn connect_room(
+        &self,
+        _: StartRequest,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<RoomLink>> + Send>> {
+        Box::pin(async { anyhow::bail!("this connector listens to one user only") })
+    }
 }
 
 /// Builds the voice activity detector of a new session.
@@ -129,6 +139,9 @@ pub struct Manager {
     transcribe: Option<Transcribe>,
 }
 
+/// The brain of a voice session and the voice of its language, if any.
+type Answerers = (Arc<dyn Brain>, Option<Arc<dyn TextToSpeech>>);
+
 impl Manager {
     #[allow(clippy::too_many_arguments)] // one port per collaborator, wired once in main
     pub fn new(
@@ -175,21 +188,15 @@ impl Manager {
     /// Joins the room and returns the session's id. A slot is reserved before
     /// dialling, so concurrent requests cannot overshoot the cap.
     pub async fn start(&self, request: StartRequest) -> Result<String, StartError> {
+        let Ear::User(user) = request.ear.clone() else {
+            return self.start_room(request).await;
+        };
+        if !request.is_plain() {
+            return self.start_room(request).await;
+        }
         let reservation = self.reserve(self.max, false)?;
         let id = reservation.id.clone();
-        let Some(brain) = self.brains.get(&request.brain) else {
-            return Err(StartError::UnknownBrain);
-        };
-        // No voices at all: the agent answers in text (development without
-        // models). Voices without this language: the session is refused.
-        let tts = if self.voices.is_empty() {
-            None
-        } else {
-            match self.voices.for_tag(&request.language) {
-                Some(voice) => Some(voice),
-                None => return Err(StartError::NoVoice),
-            }
-        };
+        let (brain, tts) = self.answerers(&request)?;
         let vad = self
             .vads
             .make()
@@ -223,6 +230,7 @@ impl Manager {
                 brain,
                 tts,
                 context,
+                user,
                 metrics,
             };
             let reason = run(link, parts, clock, options, stop).await;
@@ -230,6 +238,23 @@ impl Manager {
             record_end(&ended, task_id, reason);
         });
         Ok(id)
+    }
+
+    /// The brain and the voice a voice session asked for.
+    fn answerers(&self, request: &StartRequest) -> Result<Answerers, StartError> {
+        let brain = self
+            .brains
+            .get(&request.brain)
+            .ok_or(StartError::UnknownBrain)?;
+        // No voices at all: the agent answers in text (development without
+        // models). Voices without this language: the session is refused.
+        let tts = if self.voices.is_empty() {
+            None
+        } else {
+            let voice = self.voices.for_tag(&request.language);
+            Some(voice.ok_or(StartError::NoVoice)?)
+        };
+        Ok((brain, tts))
     }
 
     /// Takes a slot under the cap of its kind and names the session.
@@ -385,7 +410,10 @@ mod tests {
             token: "a.b.c".into(),
             relay: url::Url::parse("https://relay.test/wavix/pilot/r-1").unwrap(),
             room: "r-1".into(),
-            user: "u-1".into(),
+            ear: Ear::User("u-1".into()),
+            address: None,
+            context_utterances: 0,
+            sink: None,
             brain: "main".into(),
             language: "fr".into(),
         }

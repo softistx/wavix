@@ -7,6 +7,7 @@ const request = {
   turn: 1,
   language: "en",
   text: "hello there",
+  speaker: "u-ada",
 };
 
 function post(body: unknown, headers: Record<string, string> = {}): Request {
@@ -27,6 +28,17 @@ describe("createFakeBrain", () => {
     expect(text).toContain('{"text":"hello "}');
     expect(text.endsWith("event: done\ndata: {}\n\n")).toBe(true);
     expect(brain.requests).toEqual([request]);
+  });
+
+  test("records who asked, by which name and what came before", async () => {
+    const brain = createFakeBrain();
+    const addressed = {
+      ...request,
+      addressed: "Marvin",
+      context: [{ speaker: "u-bob", text: "hi", startMs: 0, endMs: 500 }],
+    };
+    await (await brain.handle(post(addressed))).text();
+    expect(brain.requests).toEqual([addressed]);
   });
 
   test("replays a scripted reply, per request", async () => {
@@ -76,6 +88,11 @@ describe("brain request check and frames", () => {
     ).toBeNull();
     expect(brainRequestProblem(null)).not.toBeNull();
     expect(brainRequestProblem({ ...request, text: 3 })).toBe("text is not a string");
+    expect(brainRequestProblem({ ...request, speaker: undefined })).toBe("speaker is not a string");
+    expect(brainRequestProblem({ ...request, addressed: 1 })).toBe("addressed is not a string");
+    expect(brainRequestProblem({ ...request, context: [{ speaker: "u-bob" }] })).toBe(
+      "context is not a list of { speaker, text, startMs, endMs }",
+    );
     expect(brainRequestProblem({ ...request, interrupted: { turn: 1 } })).toBe(
       "interrupted is not { turn, heardText }",
     );

@@ -1,4 +1,5 @@
 export {
+  type BrainContextUtterance,
   type BrainEvent,
   type BrainHandler,
   type BrainInterruption,
@@ -74,3 +75,4 @@ export {
   transcriptSegmentProblem,
 } from "./transcript";
 export { DEFAULT_SKEW_SECONDS, type VerifyOptions, verifyToken } from "./verify";
+export type { VoiceAddress, VoiceSessionEar, VoiceSessionStart } from "./voice";

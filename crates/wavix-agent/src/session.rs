@@ -8,14 +8,14 @@ use tokio::sync::{Notify, mpsc};
 use wavix_proto::{AgentState, Event, SpeechPhase, TranscriptKind};
 
 use crate::audio::Pipeline;
-use crate::bargein::Progress;
 use crate::brain::{Brain, BrainRequest};
 use crate::metrics::Metrics;
 use crate::publish::MediaClock;
-use crate::reply::{ActiveReply, ReplySlot};
+use crate::reply::ReplySlot;
+use crate::respond::Responder;
 use crate::stt::{Output, SpeechToText, SttWorker};
 use crate::tts::{Language, TextToSpeech};
-use crate::turn::{AbortOnDrop, AudioOut, Speech, relay_reply};
+use crate::turn::AudioOut;
 use crate::vad::{Listener, TurnRules, Vad, VadEvent};
 
 /// A source of milliseconds, injected so tests move time by hand.
@@ -106,6 +106,8 @@ pub struct Parts {
     /// The voice of the session's language; none: replies are text only.
     pub tts: Option<Arc<dyn TextToSpeech>>,
     pub context: SessionContext,
+    /// The participant listened to, `u-<id>`.
+    pub user: String,
     pub metrics: Arc<Metrics>,
 }
 
@@ -213,10 +215,19 @@ pub async fn run(
         brain,
         tts,
         context,
+        user,
         metrics,
     } = parts;
-    let language = Language::from_tag(&context.language).unwrap_or(Language::En);
-    let media = Arc::new(MediaClock::new());
+    let responder = Responder {
+        brain,
+        tts,
+        language: Language::from_tag(&context.language).unwrap_or(Language::En),
+        media: Arc::new(MediaClock::new()),
+        events: link.events.clone(),
+        audio: link.audio.clone(),
+        lead: options.audio_lead,
+        metrics: metrics.clone(),
+    };
     // When the user's last turn ended, for the latency stages.
     let mut turn_end: Option<std::time::Instant> = None;
     let mut listener = Listener::new(vad, options.rules);
@@ -276,7 +287,7 @@ pub async fn run(
                         if slot.cut_off(&metrics, &link.events).await.is_err() {
                             return EndReason::LinkClosed;
                         }
-                        let event = Event::Transcript { kind: TranscriptKind::Partial, turn: t, text };
+                        let event = Event::Transcript { kind: TranscriptKind::Partial, turn: t, text, speaker: None };
                         if link.events.send(event).await.is_err() {
                             return EndReason::LinkClosed;
                         }
@@ -307,12 +318,8 @@ pub async fn run(
                         if slot.cut_live(&metrics, &link.events).await.is_err() {
                             return EndReason::LinkClosed;
                         }
-                        let event = Event::Transcript { kind: TranscriptKind::Final, turn: t, text: text.clone() };
+                        let event = Event::Transcript { kind: TranscriptKind::Final, turn: t, text: text.clone(), speaker: None };
                         if link.events.send(event).await.is_err() {
-                            return EndReason::LinkClosed;
-                        }
-                        let thinking = Event::State { state: AgentState::Thinking };
-                        if link.events.send(thinking).await.is_err() {
                             return EndReason::LinkClosed;
                         }
                         let request = BrainRequest {
@@ -321,34 +328,14 @@ pub async fn run(
                             turn: t,
                             language: context.language.clone(),
                             text,
-                            interrupted: slot.take_interrupted(),
+                            speaker: user.clone(),
+                            addressed: None,
+                            context: Vec::new(),
+                            interrupted: None,
                         };
-                        let stream = brain.turn(request);
-                        let group = slot.next_group();
-                        let now = std::time::Instant::now();
-                        let progress = Arc::new(Progress::default());
-                        let speech = match (&tts, &link.audio) {
-                            (Some(tts), Some(audio)) => Some(Speech {
-                                tts: tts.clone(),
-                                audio: audio.clone(),
-                                clock: media.clone(),
-                                group,
-                                lead: options.audio_lead,
-                                turn_end: turn_end.unwrap_or(now),
-                                stt_final: now,
-                                progress: progress.clone(),
-                                metrics: metrics.clone(),
-                            }),
-                            _ => None,
-                        };
-                        slot.start(ActiveReply {
-                            task: AbortOnDrop(tokio::spawn(relay_reply(
-                                stream, t, language, link.events.clone(), speech, metrics.clone(),
-                            ))),
-                            progress,
-                            turn: t,
-                            group,
-                        }, listener.is_speaking());
+                        if responder.answer(&mut slot, request, turn_end, listener.is_speaking()).await.is_err() {
+                            return EndReason::LinkClosed;
+                        }
                     }
                     Output::Failed { turn: t } => {
                         let _ = link.events.send(Event::Error { code: "stt-failed".into() }).await;
@@ -532,6 +519,7 @@ mod tests {
                 room: "room".into(),
                 language: "en".into(),
             },
+            user: "u-ada".into(),
         };
         let task = tokio::spawn(run(link, parts, clock.clone(), options, stop.clone()));
         (
@@ -826,7 +814,8 @@ mod tests {
             has(&Event::Transcript {
                 kind: TranscriptKind::Partial,
                 turn: 1,
-                text: "hel".into()
+                text: "hel".into(),
+                speaker: None
             }),
             "{all:?}"
         );
@@ -834,7 +823,8 @@ mod tests {
             has(&Event::Transcript {
                 kind: TranscriptKind::Final,
                 turn: 1,
-                text: "hello".into()
+                text: "hello".into(),
+                speaker: None
             }),
             "{all:?}"
         );
