@@ -21,6 +21,7 @@ piper = ["dep:ort"]
 kokoro = ["dep:ort"]
 
 [dependencies]
+aws-lc-rs.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 bytes.workspace = true
@@ -37,7 +38,6 @@ url.workspace = true
 wavix-proto = { path = "../wavix-proto" }
 
 [dev-dependencies]
-aws-lc-rs.workspace = true
 moq-relay.workspace = true
 rcgen = "0.14"
 tempfile = "3"

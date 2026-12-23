@@ -1,0 +1,10 @@
+{
+  "session": "s-1",
+  "room": "r-1",
+  "speaker": "u-ada",
+  "segment": 1,
+  "language": "fr",
+  "text": "Bonjour à tous.",
+  "startMs": 1200,
+  "endMs": 2600
+}

@@ -236,7 +236,8 @@ with a status.
 | `400 invalid-field` with `"field": "<name>"` | that field is empty, too long or not an identifier; `relay` must be an `https` (or local `moql`) URL on the `--allow-relay` list, without the token. |
 | `400 unknown-brain` | `brain` is not a name the agent was started with (`--brain main=<url>`). |
 | `400 unsupported-language` | no voice for `language`; English and French are built in. |
-| `503 busy` | the agent holds `--max-sessions` (4) sessions already. Stop idle ones (`DELETE /sessions/{id}`) or add an agent. |
+| `400 unknown-sink` | `sink` is not a name the agent was started with (`--sink captions=<url>`). |
+| `503 busy` | the agent holds `--max-sessions` (4) sessions already, or, for a transcribe request, `--max-transcribe-sessions` (2). Stop idle ones (`DELETE /sessions/{id}`) or add an agent. |
 | `502 relay-unreachable` | the agent could not join the relay (its log line says why: a refused token, a wrong `relay`, TLS). The agent's token is single use: do not reuse one. The agent gives up dialling after `--relay-connect-timeout` seconds (default 3, `WAVIX_AGENT_RELAY_CONNECT_TIMEOUT`, 1 to 30): a relay across a slow link needs a higher value. |
 | `503 vad-unavailable`, `503 stt-unavailable` | a model failed to load. Run `scripts/fetch-models.ts` and check `--models-dir`. |
 | `404 no-such-session` | `DELETE /sessions/{id}` for a session that already ended. Harmless. |
@@ -366,6 +367,30 @@ turn.
 - Any plain identifier your brain sends with `event: error` is passed through
   as is in the turn's `error` event; the metric groups codes it does not know
   under `other`.
+
+## The transcript sink
+
+- Nothing arrives: the token of a transcribe session needs `subs` covering the
+  speakers (`["*"]` for `listen: "all"`; `*` matches a whole broadcast name, so
+  `u-*` matches nothing), `listen` must name ids that are in the room, and a
+  segment is sent only once the speaker pauses.
+- `a sink with a bearer must be https, on loopback, or listed in
+  --sink-plaintext-host / WAVIX_AGENT_SINK_PLAINTEXT_HOSTS`: the agent does not
+  start rather than send the bearer in clear text. Use `https`, or list the host
+  if it is on your own network.
+- ``--sink-secret names `x`, which is not a --sink``: the secret's name matches no
+  sink.
+- `sink x is configured twice`: two `--sink` entries share a name.
+- `wavix_agent_segments_lost_total` grows: the sink answered a non-retried
+  status (401 for a bearer mismatch: set `--sink-secret <name>=<file>`; a 3xx,
+  redirects are refused), stayed down through the retries, or answered so
+  slowly that the queue filled. The agent's log names the session and the segment number, never the text.
+  A failed transcription, and what a stopping session could not post in time,
+  count there too.
+- `wavix_agent_speakers_refused_total` grows: more than 16 people in one
+  session. The ones over the limit are heard as others leave.
+- A segment appears twice: a post was retried after your endpoint had stored
+  it. Store once per `(session, segment)`.
 
 ## WebSocket fallback
 

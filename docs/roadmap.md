@@ -29,6 +29,15 @@ An application running a class gets, in steps:
   `startScreenShare`, `stopScreenShare`, `sharing`, `screens` and `screenRef`,
   and `screen: true` in `mintRoomTokens` ([guide](guide/large-rooms.md#sharing-a-screen)).
 
+### Transcripts of a room
+
+An application gets the text of what each person in a room says, posted to an
+endpoint of its own, with no voice agent speaking: `mode: "transcribe"` on the
+agent, and `TranscriptSegment`, `transcriptSegmentProblem` and
+`createFakeTranscriber` in `@softistx/wavix-server`
+([ADR 0009](adr/0009-transcribe-only-sessions.md)). Later: partial texts while
+someone is still speaking.
+
 ## Next
 
 ### Peer-to-peer media for calls

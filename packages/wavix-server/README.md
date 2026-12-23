@@ -111,6 +111,53 @@ Without `reply` it echoes what it heard; `errorCode` makes every turn fail
 with that code; `deltaDelayMs` spaces the deltas; `brain.requests` and
 `brain.aborted` tell what it received.
 
+## The transcript sink
+
+A transcribe session of the agent (`mode: "transcribe"`) listens to a room
+without speaking, and POSTs each utterance to a sink your application serves.
+Mint its token with `subs` for the speakers and an empty `pubs`: it publishes
+nothing. With `listen: "all"`, `subs` is `["*"]` (`*` matches one whole
+broadcast name, never a prefix such as `u-*`); with a list, name those ids.
+
+```ts
+const listener = await minter.mint({
+  sub: "agent",
+  room: "conversation-7",
+  pubs: [],
+  subs: ["*"],
+});
+```
+
+```ts
+import {
+  type TranscriptSegment,
+  transcriptSegmentProblem,
+} from "@softistx/wavix-server";
+
+// Your own: the sink's bearer, and where a segment is kept.
+declare const sinkSecret: string;
+declare const store: (segment: TranscriptSegment) => Promise<void>;
+
+export async function segments(request: Request): Promise<Response> {
+  if (request.headers.get("authorization") !== `Bearer ${sinkSecret}`) {
+    return new Response(null, { status: 401 });
+  }
+  const body: unknown = await request.json();
+  if (transcriptSegmentProblem(body) !== null) {
+    return new Response(null, { status: 400 });
+  }
+  const segment = body as TranscriptSegment;
+  // A post is retried: store it once per (session, segment).
+  await store(segment);
+  return new Response(null, { status: 204 });
+}
+```
+
+The agent retries a 5xx, 408, 429 or an unreachable sink; any other status
+drops the segment. `createFakeTranscriber({ bearer?, failures? })` is the same
+handler for your specs: mount `handle`, then read `segments` (each kept once)
+and `posts`.
+
 ## Mint a call's tokens
 
 For a one-to-one call, `mintCallTokens` mints the pair of tokens one caller
@@ -282,6 +329,8 @@ tokens for the person first: closing does not block a new join. See
 | `pathMatches`, `anyMatches`, `isValidPath`, `isValidPattern` | the `pubs` / `subs` pattern rules |
 | `BrainRequest`, `BrainEvent`, `BrainHandler`, `BrainInterruption`, `sseFrame`, `brainRequestProblem` | the brain port |
 | `createFakeBrain`, `FakeBrain`, `FakeBrainOptions` | a brain for tests and demos |
+| `TranscriptSegment`, `transcriptSegmentProblem` | the transcript sink |
+| `createFakeTranscriber`, `FakeTranscriber`, `FakeTranscriberOptions` | a transcript sink for tests and demos |
 
 ## Next
 

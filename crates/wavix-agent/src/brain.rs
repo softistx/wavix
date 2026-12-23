@@ -187,12 +187,29 @@ pub fn is_listed_plaintext_host(url: &Url, hosts: &[String]) -> bool {
         }
 }
 
-/// An `http` brain carries no bearer unless it is on this machine or its
-/// host is listed in `plaintext_hosts`; a bearer never goes in clear otherwise.
+/// [`check_endpoint_url`] for a brain.
 fn check_url(url: &Url, has_bearer: bool, plaintext_hosts: &[String]) -> anyhow::Result<()> {
+    check_endpoint_url(
+        url,
+        has_bearer,
+        plaintext_hosts,
+        "brain",
+        "--brain-plaintext-host / WAVIX_AGENT_BRAIN_PLAINTEXT_HOSTS",
+    )
+}
+
+/// An `http` endpoint (`what`: a brain or a sink) carries no bearer unless it is on this machine or its
+/// host is listed in `plaintext_hosts`; a bearer never goes in clear otherwise.
+pub(crate) fn check_endpoint_url(
+    url: &Url,
+    has_bearer: bool,
+    plaintext_hosts: &[String],
+    what: &str,
+    listed_in: &str,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
         url.username().is_empty() && url.password().is_none(),
-        "a brain URL carries no credentials"
+        "a {what} URL carries no credentials"
     );
     match url.scheme() {
         "https" => Ok(()),
@@ -205,23 +222,26 @@ fn check_url(url: &Url, has_bearer: bool, plaintext_hosts: &[String]) -> anyhow:
             };
             anyhow::ensure!(
                 local || !has_bearer || is_listed_plaintext_host(url, plaintext_hosts),
-                "a brain with a bearer must be https, on loopback, or listed in \
-                 --brain-plaintext-host / WAVIX_AGENT_BRAIN_PLAINTEXT_HOSTS"
+                "a {what} with a bearer must be https, on loopback, or listed in {listed_in}"
             );
             Ok(())
         }
-        other => anyhow::bail!("a brain URL is http or https, not {other}"),
+        other => anyhow::bail!("a {what} URL is http or https, not {other}"),
     }
 }
 
 /// Reads a bearer secret file: one line, trimmed, not empty.
 pub fn read_bearer(path: &Path) -> anyhow::Result<String> {
+    read_bearer_of("brain", path)
+}
+
+pub(crate) fn read_bearer_of(what: &str, path: &Path) -> anyhow::Result<String> {
     let text = std::fs::read_to_string(path)
-        .map_err(|e| anyhow::anyhow!("reading the brain secret file {}: {e}", path.display()))?;
+        .map_err(|e| anyhow::anyhow!("reading the {what} secret file {}: {e}", path.display()))?;
     let secret = text.trim().to_string();
     anyhow::ensure!(
         !secret.is_empty() && !secret.chars().any(|c| c.is_whitespace() || c.is_control()),
-        "the brain secret file {} is empty or not one token",
+        "the {what} secret file {} is empty or not one token",
         path.display()
     );
     Ok(secret)

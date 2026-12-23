@@ -4,9 +4,11 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use crate::brain::BrainConfig;
+use crate::sink::SinkConfig;
 
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:7451";
 pub const DEFAULT_MAX_SESSIONS: usize = 4;
+pub const DEFAULT_MAX_TRANSCRIBE_SESSIONS: usize = 2;
 /// Seconds the agent waits to reach the relay before a start fails.
 pub const DEFAULT_RELAY_CONNECT_TIMEOUT_SECS: u64 = 3;
 /// The longest `--relay-connect-timeout` accepted, in seconds.
@@ -33,13 +35,22 @@ pub struct Config {
     /// Host names (never IP literals) that may take a brain bearer over plain
     /// `http`: the agent and the app's API on one private container network.
     pub brain_plaintext_hosts: Vec<String>,
+    /// Where transcribe sessions post their segments, by name.
+    pub sinks: Vec<SinkConfig>,
+    pub sink_plaintext_hosts: Vec<String>,
+    /// Cap of transcribe sessions, apart from `max_sessions`.
+    pub max_transcribe_sessions: usize,
 }
 
 const USAGE: &str = "usage: wavix-agent --secret-file <path> --allow-relay <host[:port]>... \
---brain <name>=<url>... [--brain-secret <name>=<file>...] [--brain-plaintext-host <host>...] [--listen <addr>] \
+--brain <name>=<url>... [--brain-secret <name>=<file>...] [--brain-plaintext-host <host>...] \
+[--sink <name>=<url>...] [--sink-secret <name>=<file>...] [--sink-plaintext-host <host>...] \
+[--max-transcribe-sessions <n>] [--listen <addr>] \
 [--max-sessions <n>] [--models-dir <dir>] [--espeak-ng <program>] [--relay-connect-timeout <seconds>] [--insecure-tls] [--anonymous]\n\
 environment: WAVIX_AGENT_SECRET_FILE, WAVIX_AGENT_LISTEN, WAVIX_AGENT_MAX_SESSIONS, \
 WAVIX_AGENT_ALLOW_RELAY, WAVIX_AGENT_BRAINS, WAVIX_AGENT_BRAIN_SECRETS, WAVIX_AGENT_BRAIN_PLAINTEXT_HOSTS (comma separated), \
+WAVIX_AGENT_SINKS, WAVIX_AGENT_SINK_SECRETS, WAVIX_AGENT_SINK_PLAINTEXT_HOSTS, \
+WAVIX_AGENT_MAX_TRANSCRIBE_SESSIONS, \
 WAVIX_AGENT_MODELS_DIR, WAVIX_AGENT_ESPEAK_NG, WAVIX_AGENT_RELAY_CONNECT_TIMEOUT";
 
 /// Parses `args` (without the program name); flags win over `env`.
@@ -74,6 +85,10 @@ pub fn parse(
     let mut brains = list("WAVIX_AGENT_BRAINS");
     let mut brain_secrets = list("WAVIX_AGENT_BRAIN_SECRETS");
     let mut plaintext_hosts = list("WAVIX_AGENT_BRAIN_PLAINTEXT_HOSTS");
+    let mut sinks = list("WAVIX_AGENT_SINKS");
+    let mut sink_secrets = list("WAVIX_AGENT_SINK_SECRETS");
+    let mut sink_plaintext_hosts = list("WAVIX_AGENT_SINK_PLAINTEXT_HOSTS");
+    let mut max_transcribe = env("WAVIX_AGENT_MAX_TRANSCRIBE_SESSIONS");
     let mut insecure_tls = false;
     let mut anonymous = false;
     let mut args = args;
@@ -94,6 +109,14 @@ pub fn parse(
             "--brain-secret" => brain_secrets.push(value("--brain-secret")?),
             "--brain-plaintext-host" => {
                 plaintext_hosts.push(value("--brain-plaintext-host")?.trim().to_string())
+            }
+            "--sink" => sinks.push(value("--sink")?),
+            "--sink-secret" => sink_secrets.push(value("--sink-secret")?),
+            "--sink-plaintext-host" => {
+                sink_plaintext_hosts.push(value("--sink-plaintext-host")?.trim().to_string())
+            }
+            "--max-transcribe-sessions" => {
+                max_transcribe = Some(value("--max-transcribe-sessions")?)
             }
             "--insecure-tls" => insecure_tls = true,
             "--anonymous" => anonymous = true,
@@ -126,7 +149,25 @@ pub fn parse(
         (1..=MAX_RELAY_CONNECT_TIMEOUT_SECS).contains(&relay_connect_timeout_secs),
         "--relay-connect-timeout is between 1 and {MAX_RELAY_CONNECT_TIMEOUT_SECS} seconds"
     );
-    let brains = parse_brains(&brains, &brain_secrets)?;
+    let brains = parse_endpoints("brain", &brains, &brain_secrets)?;
+    let sinks = parse_endpoints("sink", &sinks, &sink_secrets)?
+        .into_iter()
+        .map(|e| SinkConfig {
+            name: e.name,
+            url: e.url,
+            secret_file: e.secret_file,
+        })
+        .collect();
+    let max_transcribe_sessions: usize = match max_transcribe {
+        Some(m) => m
+            .parse()
+            .map_err(|_| anyhow::anyhow!("--max-transcribe-sessions is a number"))?,
+        None => DEFAULT_MAX_TRANSCRIBE_SESSIONS,
+    };
+    anyhow::ensure!(
+        max_transcribe_sessions > 0,
+        "--max-transcribe-sessions must be at least 1"
+    );
     Ok(Config {
         listen: listen.as_deref().unwrap_or(DEFAULT_LISTEN).parse()?,
         secret_file,
@@ -142,11 +183,22 @@ pub fn parse(
             .into_iter()
             .filter(|h| !h.is_empty())
             .collect(),
+        sinks,
+        sink_plaintext_hosts: sink_plaintext_hosts
+            .into_iter()
+            .filter(|h| !h.is_empty())
+            .collect(),
+        max_transcribe_sessions,
     })
 }
 
-/// `name=url` entries and `name=file` secrets, joined by name.
-fn parse_brains(brains: &[String], secrets: &[String]) -> anyhow::Result<Vec<BrainConfig>> {
+/// `name=url` entries and `name=file` secrets, joined by name. `what` is
+/// `brain` or `sink`, for the messages.
+fn parse_endpoints(
+    what: &str,
+    entries: &[String],
+    secrets: &[String],
+) -> anyhow::Result<Vec<BrainConfig>> {
     let pair = |entry: &str| -> anyhow::Result<(String, String)> {
         let (name, rest) = entry
             .split_once('=')
@@ -157,31 +209,31 @@ fn parse_brains(brains: &[String], secrets: &[String]) -> anyhow::Result<Vec<Bra
                 && name
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
-            "brain name `{name}` is letters, digits, - and _"
+            "{what} name `{name}` is letters, digits, - and _"
         );
         Ok((name.to_string(), rest.to_string()))
     };
     let mut files: Vec<(String, String)> =
         secrets.iter().map(|s| pair(s)).collect::<Result<_, _>>()?;
     let mut out = Vec::new();
-    for entry in brains {
+    for entry in entries {
         let (name, url) = pair(entry)?;
         anyhow::ensure!(
             !out.iter().any(|b: &BrainConfig| b.name == name),
-            "brain {name} is configured twice"
+            "{what} {name} is configured twice"
         );
         let secret_file = files
             .iter()
             .position(|(n, _)| *n == name)
             .map(|i| PathBuf::from(files.remove(i).1));
         out.push(BrainConfig {
-            url: url::Url::parse(&url).map_err(|e| anyhow::anyhow!("brain {name}: {e}"))?,
+            url: url::Url::parse(&url).map_err(|e| anyhow::anyhow!("{what} {name}: {e}"))?,
             name,
             secret_file,
         });
     }
     if let Some((name, _)) = files.first() {
-        anyhow::bail!("--brain-secret names `{name}`, which is not a --brain");
+        anyhow::bail!("--{what}-secret names `{name}`, which is not a --{what}");
     }
     Ok(out)
 }
@@ -344,6 +396,36 @@ mod tests {
         assert!(with(&["--brain", "a=https://x.test", "--brain", "a=https://y.test"]).is_err());
         assert!(with(&["--brain-secret", "ghost=/f"]).is_err());
         assert!(with(&["--brain", "bad name=https://x.test"]).is_err());
+    }
+
+    #[test]
+    fn sinks_and_their_cap_come_from_the_flags_and_the_environment() {
+        let base = ["--secret-file", "/s", "--allow-relay", "a"];
+        let c = run(&base, &[]).unwrap();
+        assert!(c.sinks.is_empty());
+        assert_eq!(c.max_transcribe_sessions, DEFAULT_MAX_TRANSCRIBE_SESSIONS);
+        let mut args = base.to_vec();
+        args.extend(["--sink-secret", "captions=/run/sink.secret"]);
+        let c = run(
+            &args,
+            &[
+                ("WAVIX_AGENT_SINKS", "captions=https://x.test/segments"),
+                ("WAVIX_AGENT_SINK_PLAINTEXT_HOSTS", "api"),
+                ("WAVIX_AGENT_MAX_TRANSCRIBE_SESSIONS", "5"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(c.sinks[0].name, "captions");
+        assert_eq!(
+            c.sinks[0].secret_file,
+            Some(PathBuf::from("/run/sink.secret"))
+        );
+        assert_eq!(c.sink_plaintext_hosts, vec!["api"]);
+        assert_eq!(c.max_transcribe_sessions, 5);
+        assert!(c.brain_plaintext_hosts.is_empty());
+        let mut args = base.to_vec();
+        args.extend(["--sink-secret", "ghost=/f"]);
+        assert!(run(&args, &[]).is_err());
     }
 
     #[test]

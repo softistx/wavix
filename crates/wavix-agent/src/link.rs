@@ -50,7 +50,7 @@ impl Default for LinkOptions {
     }
 }
 
-fn client(options: LinkOptions) -> anyhow::Result<moq_tokio::Client> {
+pub(crate) fn client(options: LinkOptions) -> anyhow::Result<moq_tokio::Client> {
     let mut config = moq_tokio::connect::Config::default();
     if options.insecure_tls {
         config.tls.insecure = Some(true);
@@ -91,15 +91,7 @@ pub async fn connect(request: &StartRequest, options: LinkOptions) -> anyhow::Re
     .map_err(|_| anyhow::anyhow!("relay connect timeout"))?
     .map_err(|e| anyhow::anyhow!("relay connect: {e}"))?;
 
-    // The relay admits the transport first and judges the token after: a
-    // refusal shows as a close within a moment, which the caller should see
-    // as a failed start rather than a session that ends by itself.
-    if tokio::time::timeout(ADMISSION_GRACE, connection.closed())
-        .await
-        .is_ok()
-    {
-        anyhow::bail!("the relay closed the connection (token refused?)");
-    }
+    admitted(&connection).await?;
 
     let mut group = catalog.append_group()?;
     group.write_frame(moq_net::Timestamp::ZERO, CATALOG.as_bytes())?;
@@ -222,9 +214,22 @@ pub async fn connect(request: &StartRequest, options: LinkOptions) -> anyhow::Re
     })
 }
 
+/// The relay admits the transport first and judges the token after: a
+/// refusal shows as a close within a moment, which the caller should see
+/// as a failed start rather than a session that ends by itself.
+pub(crate) async fn admitted(connection: &moq_tokio::Connection) -> anyhow::Result<()> {
+    if tokio::time::timeout(ADMISSION_GRACE, connection.closed())
+        .await
+        .is_ok()
+    {
+        anyhow::bail!("the relay closed the connection (token refused?)");
+    }
+    Ok(())
+}
+
 /// Follows the user's broadcast: joined while its `audio` track delivers,
 /// left when it stops, then waits for it to come back.
-async fn read_user(
+pub(crate) async fn read_user(
     consumer: moq_net::origin::Consumer,
     user: String,
     inbound: mpsc::Sender<Inbound>,

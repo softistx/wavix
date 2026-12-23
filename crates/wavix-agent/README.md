@@ -8,6 +8,10 @@ as 20 ms Opus frames and published on the `agent/audio` track, with the
 `state`, `speech`, `transcript`, `reply` and `latency` events on
 `agent/events`.
 
+It can also join a room only to take it down: a
+[transcribe session](#transcribe-sessions) listens to every speaker, says
+nothing, and posts each utterance to your application.
+
 ## Run
 
 ```sh
@@ -27,6 +31,10 @@ Flags and the environment variables that stand for them (a flag wins):
 | `--brain <name>=<url>` (repeatable) | `WAVIX_AGENT_BRAINS` (comma separated) | the application's brain endpoints |
 | `--brain-secret <name>=<file>` (repeatable) | `WAVIX_AGENT_BRAIN_SECRETS` (comma separated) | the bearer secret file of a brain |
 | `--brain-plaintext-host <host>` (repeatable) | `WAVIX_AGENT_BRAIN_PLAINTEXT_HOSTS` (comma separated) | host names allowed to receive a brain bearer over plain `http`, besides loopback. Use it when the agent and the app's API share a private container network (`main=http://<api-service>:<port>/...`). Domain names only: an IP literal is ignored |
+| `--sink <name>=<url>` (repeatable) | `WAVIX_AGENT_SINKS` (comma separated) | the endpoints transcribe sessions post to |
+| `--sink-secret <name>=<file>` (repeatable) | `WAVIX_AGENT_SINK_SECRETS` (comma separated) | the bearer secret file of a sink |
+| `--sink-plaintext-host <host>` (repeatable) | `WAVIX_AGENT_SINK_PLAINTEXT_HOSTS` (comma separated) | as `--brain-plaintext-host`, for a sink bearer; the two lists are separate |
+| `--max-transcribe-sessions` | `WAVIX_AGENT_MAX_TRANSCRIBE_SESSIONS` | concurrent transcribe sessions (default 2), apart from `--max-sessions` |
 | `--models-dir` | `WAVIX_AGENT_MODELS_DIR` | the fetched models; without it the agent falls back to a loudness gate and answers in text only (no `audio` track content) |
 | `--espeak-ng` | `WAVIX_AGENT_ESPEAK_NG` | the phonemizer program (default `espeak-ng` on the PATH) |
 | `--relay-connect-timeout` | `WAVIX_AGENT_RELAY_CONNECT_TIMEOUT` | seconds the agent waits to join the relay before answering `502 relay-unreachable` (default 3, 1 to 30) |
@@ -68,10 +76,15 @@ All calls carry `Authorization: Bearer <secret>`.
   `stt-unavailable`, `unknown-brain`, `unsupported-language`,
   `no-such-session`); each code's cause and fix is in
   [troubleshooting](../../docs/troubleshooting.md#starting-the-agent-control-api).
+  `mode: "voice"` may be added and changes nothing.
+- `POST /sessions` with `mode: "transcribe"`: see
+  [transcribe sessions](#transcribe-sessions).
 - `DELETE /sessions/{id}`: `204` or `404`.
 - `GET /health`: `200` when the agent is up.
 - `GET /metrics` (no bearer: keep the port internal): Prometheus text with
-  `wavix_agent_sessions`, `wavix_agent_stage_ms{stage}` and
+  `wavix_agent_sessions` (voice sessions), `wavix_agent_transcribe_sessions`,
+  `wavix_agent_segments_posted_total`, `wavix_agent_segments_lost_total`,
+  `wavix_agent_speakers_refused_total`, `wavix_agent_stage_ms{stage}` and
   `wavix_agent_first_audio_ms` (histograms, buckets 10 ms to 5 s),
   `wavix_agent_barge_in_total`, `wavix_agent_brain_errors_total{code}`,
   `wavix_agent_stt_dropped_total` (audio dropped because the speech-to-text
@@ -84,6 +97,61 @@ exits `0` healthy, `1` unhealthy, `2` for a usage error. The image's
 `HEALTHCHECK` uses it, so no shell or second runtime is needed.
 
 A session leaves after 30 s alone in the room.
+
+## Transcribe sessions
+
+A session that listens to a room and writes down what each person says. It
+publishes nothing: no voice, no barge-in, no events. Mint its token with `subs`
+for the speakers and an empty `pubs`: `subs: ["*"]` for `listen: "all"` (`*`
+matches one whole broadcast name, never a prefix such as `u-*`, which would
+leave the session hearing nobody), or the listed ids.
+
+```ts
+await minter.mint({ sub: "agent", room: "conversation-7", pubs: [], subs: ["*"] });
+```
+
+```json
+{ "mode": "transcribe", "token": "…", "relay": "https://…", "room": "…",
+  "listen": "all", "sink": "captions", "language": "auto" }
+```
+
+- `listen` is `"all"` or 1 to 16 distinct user ids (`u-…`). `"all"` follows
+  whoever is or later arrives in the room, screen shares (`…-screen`) aside; a
+  `-screen` id is heard only when listed.
+- `sink` is a name from `--sink`; an unknown one is `400 unknown-sink`.
+- `language` is a tag, or `"auto"` for the speech-to-text to decide.
+- The answer is `201 { id }`; `503 busy` at `--max-transcribe-sessions`.
+  `DELETE /sessions/{id}` ends it, and it leaves by itself after 30 s alone.
+  Its slot is freed once the last texts are posted, so a start right after a
+  stop can get `503 busy` for up to 4 s.
+- Its id is unique across restarts and agents, so `(session, segment)` is a
+  safe key.
+
+Each utterance is posted to the sink when it ends, with the sink's bearer:
+
+```json
+{ "session": "…", "room": "…", "speaker": "u-…", "segment": 1,
+  "language": "fr", "text": "…", "startMs": 1200, "endMs": 2600 }
+```
+
+- Only final texts are sent. Segments are numbered from 1 within the session,
+  across speakers, in the order they are posted.
+- `startMs` and `endMs` are when the speech was detected to start and end, in
+  milliseconds since the session started.
+- Someone who talks on for 30 s without a pause is cut into several segments.
+- A session hears at most 16 speakers at once. The next ones wait, and are
+  heard as others leave (`wavix_agent_speakers_refused_total` counts them).
+- Voice and transcribe sessions share the speech-to-text model: heavy
+  transcription can delay a voice reply. Run a second agent to keep them apart.
+- A 5xx, 408, 429 or unreachable sink is retried five times with a growing
+  delay (0.25 s to 4 s); any other answer drops the segment, as does a full
+  queue. These, a failed transcription and what a stopping session cannot post
+  in time count in `wavix_agent_segments_lost_total`. A retried post may
+  arrive twice: store it once per `(session, segment)`.
+- Stopping the session posts what was being said, within 4 s.
+
+`@softistx/wavix-server` has the `TranscriptSegment` type,
+`transcriptSegmentProblem` and `createFakeTranscriber`.
 
 ## Barge-in
 

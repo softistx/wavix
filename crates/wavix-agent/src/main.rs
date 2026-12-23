@@ -7,8 +7,9 @@ use wavix_agent::config;
 use wavix_agent::control::Control;
 use wavix_agent::health;
 use wavix_agent::link::{LinkOptions, RelayConnector};
-use wavix_agent::manager::{Manager, NoSttFactory, RmsFactory, SttFactory, VadFactory};
+use wavix_agent::manager::{Manager, NoSttFactory, RmsFactory, SttFactory, Transcribe, VadFactory};
 use wavix_agent::session::{Options, SystemClock};
+use wavix_agent::sink;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -109,23 +110,47 @@ async fn main() -> anyhow::Result<()> {
             );
         }
     }
+    let sinks = sink::directory(&config.sinks, &config.sink_plaintext_hosts)?;
+    for s in &config.sinks {
+        eprintln!(
+            "wavix-agent: sink {} at {}",
+            s.name,
+            s.url.origin().ascii_serialization()
+        );
+        if s.secret_file.is_some()
+            && brain::is_listed_plaintext_host(&s.url, &config.sink_plaintext_hosts)
+        {
+            eprintln!(
+                "wavix-agent: sink {} gets its bearer over plain http to {} (private network)",
+                s.name,
+                s.url.host_str().unwrap_or_default()
+            );
+        }
+    }
     if config.insecure_tls {
         eprintln!("wavix-agent: certificate verification is OFF (--insecure-tls)");
     }
-    let manager = Arc::new(Manager::new(
+    let connector = Arc::new(RelayConnector(LinkOptions {
+        insecure_tls: config.insecure_tls,
+        anonymous: config.anonymous,
+        connect_timeout: config.relay_connect_timeout,
+    }));
+    let manager = Manager::new(
         config.max_sessions,
-        Arc::new(RelayConnector(LinkOptions {
-            insecure_tls: config.insecure_tls,
-            anonymous: config.anonymous,
-            connect_timeout: config.relay_connect_timeout,
-        })),
+        connector.clone(),
         vads,
         stts,
         Arc::new(brains),
         voices,
         Arc::new(SystemClock::new()),
         Options::default(),
-    ));
+    )
+    .with_transcribe(Transcribe {
+        max: config.max_transcribe_sessions,
+        connector,
+        sinks,
+    });
+    let manager = Arc::new(manager);
     let app = Control::new(secret, config.allow_relay.clone(), manager.clone()).router();
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     eprintln!(

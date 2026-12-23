@@ -364,6 +364,15 @@ the `latency` event: `stt_final`, `brain_first_delta`, `first_clause`,
 client schedules frames with a pure jitter-buffer scheduler (`Playout`) and
 restarts the buffer after an underrun.
 
+### 7.5 The transcript sink
+
+A session started with `mode: "transcribe"` runs only the first half of the
+pipeline, once per speaker: it subscribes to each participant, publishes
+nothing, and posts every final text to a sink named at start (operator
+configuration, as the brain is). See
+[ADR 0009](adr/0009-transcribe-only-sessions.md) and the
+[agent's README](../crates/wavix-agent/README.md#transcribe-sessions).
+
 ## 8. Barge-in
 
 - The browser keeps echo cancellation on (`getUserMedia` constraints), so the
@@ -440,6 +449,9 @@ named with the house telemetry conventions; TypeScript packages use
   (`wavix_agent_rtf{model}`) is logged for now, not exported.
 - Agent, also: `wavix_agent_stt_dropped_total` (audio dropped when the
   speech-to-text backlog passes 20 s) and `wavix_agent_stt_backlog_max_ms`.
+- Transcribe sessions: `wavix_agent_transcribe_sessions`,
+  `wavix_agent_segments_posted_total`, `wavix_agent_segments_lost_total` and
+  `wavix_agent_speakers_refused_total`.
 - Client: `fallback_total{reason}`, `rtt_ms`, `jitter_ms`. **Not implemented in
   v0**: the client does not report them through `events` or ping/pong and the
   agent does not count them; this is on the roadmap.
@@ -453,7 +465,7 @@ named with the house telemetry conventions; TypeScript packages use
 | UDP floods, amplification | QUIC address validation (Retry), connection-rate limit per source address, UDP 443 only |
 | A leaked private key | key only in the app's secret file; rotation by `kid`; revocation by removing the public key |
 | The agent turned into an SSRF tool | brain URLs are operator configuration, chosen by name; no redirect followed; body caps |
-| Eavesdropping | TLS 1.3 on every leg (QUIC, WSS); the relay and agent store no audio; transcripts go only to the brain (E2EE is v3) |
+| Eavesdropping | TLS 1.3 on every leg (QUIC, WSS); the relay and agent store no audio; transcripts go only to the endpoints the operator configured, the brain or a transcript sink (E2EE is v3) |
 | A malicious model file | models pinned by SHA-256, downloaded over HTTPS, read-only mount |
 | Provider or model text in errors | `error` events carry a code only |
 | Resource exhaustion on the shared VPS | compose limits; the agent caps concurrent sessions and refuses with `busy` |

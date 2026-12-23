@@ -66,4 +66,11 @@ export {
   type RoomTokens,
   roomName,
 } from "./room";
+export {
+  createFakeTranscriber,
+  type FakeTranscriber,
+  type FakeTranscriberOptions,
+  type TranscriptSegment,
+  transcriptSegmentProblem,
+} from "./transcript";
 export { DEFAULT_SKEW_SECONDS, type VerifyOptions, verifyToken } from "./verify";

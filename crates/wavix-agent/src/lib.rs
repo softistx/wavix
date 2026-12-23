@@ -24,10 +24,12 @@ pub mod publish;
 mod reply;
 pub mod request;
 pub mod session;
+pub mod sink;
 pub mod split;
 pub mod stt;
 #[doc(hidden)]
 pub mod testing;
+pub mod transcribe;
 pub mod tts;
 pub mod turn;
 pub mod vad;

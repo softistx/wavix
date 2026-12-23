@@ -7,6 +7,10 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
 
+mod transcribe;
+
+pub use transcribe::Transcribe;
+
 use crate::brain::BrainDirectory;
 use crate::metrics::Metrics;
 use crate::request::StartRequest;
@@ -47,11 +51,15 @@ pub enum StartError {
     Stt(String),
     /// No brain of that name is configured.
     UnknownBrain,
+    /// No sink of that name is configured.
+    UnknownSink,
     /// The agent has voices, none for the session's language.
     NoVoice,
 }
 
 struct Entry {
+    /// Transcribe sessions have their own cap.
+    transcribe: bool,
     stop: Arc<Notify>,
 }
 
@@ -64,6 +72,18 @@ fn record_end(ended: &Mutex<Vec<(String, EndReason)>>, id: String, reason: EndRe
         ended.remove(0);
     }
     ended.push((id, reason));
+}
+
+/// Voice ids count from the start of the process. A transcribe id also carries
+/// a random part: a sink stores a segment by `(session, segment)`, so an id
+/// must not come back after a restart or on a second agent.
+fn session_id(number: u64, transcribe: bool) -> String {
+    if !transcribe {
+        return format!("s-{number}");
+    }
+    let mut random = [0_u8; 8];
+    aws_lc_rs::rand::fill(&mut random).expect("system randomness");
+    format!("s-{number}-{:016x}", u64::from_le_bytes(random))
 }
 
 /// A reserved slot, given back when dropped unless the session task took it
@@ -106,6 +126,7 @@ pub struct Manager {
     next: Mutex<u64>,
     live: Arc<Mutex<HashMap<String, Entry>>>,
     ended: Arc<Mutex<Vec<(String, EndReason)>>>,
+    transcribe: Option<Transcribe>,
 }
 
 impl Manager {
@@ -133,6 +154,7 @@ impl Manager {
             next: Mutex::new(0),
             live: Arc::default(),
             ended: Arc::default(),
+            transcribe: None,
         }
     }
 
@@ -153,27 +175,8 @@ impl Manager {
     /// Joins the room and returns the session's id. A slot is reserved before
     /// dialling, so concurrent requests cannot overshoot the cap.
     pub async fn start(&self, request: StartRequest) -> Result<String, StartError> {
-        let id = {
-            let mut live = self.live.lock().expect("sessions lock");
-            if live.len() >= self.max {
-                return Err(StartError::Busy);
-            }
-            let mut next = self.next.lock().expect("id lock");
-            *next += 1;
-            let id = format!("s-{}", *next);
-            live.insert(
-                id.clone(),
-                Entry {
-                    stop: Arc::new(Notify::new()),
-                },
-            );
-            id
-        };
-        let reservation = Reservation {
-            live: self.live.clone(),
-            id: id.clone(),
-            armed: true,
-        };
+        let reservation = self.reserve(self.max, false)?;
+        let id = reservation.id.clone();
         let Some(brain) = self.brains.get(&request.brain) else {
             return Err(StartError::UnknownBrain);
         };
@@ -205,13 +208,7 @@ impl Manager {
             .connect(request)
             .await
             .map_err(|e| StartError::Connect(e.to_string()))?;
-        let stop = self
-            .live
-            .lock()
-            .expect("sessions lock")
-            .get(&id)
-            .map(|e| e.stop.clone())
-            .expect("reserved");
+        let stop = self.stop_signal(&id);
         let live = self.live.clone();
         let ended = self.ended.clone();
         let clock = self.clock.clone();
@@ -233,6 +230,44 @@ impl Manager {
             record_end(&ended, task_id, reason);
         });
         Ok(id)
+    }
+
+    /// Takes a slot under the cap of its kind and names the session.
+    fn reserve(&self, max: usize, transcribe: bool) -> Result<Reservation, StartError> {
+        let mut live = self.live.lock().expect("sessions lock");
+        if live.values().filter(|e| e.transcribe == transcribe).count() >= max {
+            return Err(StartError::Busy);
+        }
+        let mut next = self.next.lock().expect("id lock");
+        *next += 1;
+        let id = session_id(*next, transcribe);
+        live.insert(
+            id.clone(),
+            Entry {
+                transcribe,
+                stop: Arc::new(Notify::new()),
+            },
+        );
+        Ok(Reservation {
+            live: self.live.clone(),
+            id,
+            armed: true,
+        })
+    }
+
+    fn stop_signal(&self, id: &str) -> Arc<Notify> {
+        self.live
+            .lock()
+            .expect("sessions lock")
+            .get(id)
+            .map(|e| e.stop.clone())
+            .expect("reserved")
+    }
+
+    /// How many of the running sessions are transcribe-only.
+    pub fn active_transcribe(&self) -> usize {
+        let live = self.live.lock().expect("sessions lock");
+        live.values().filter(|e| e.transcribe).count()
     }
 
     /// Ends a session. False when there is no such session.
@@ -312,6 +347,12 @@ impl SttFactory for ParakeetFactory {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_transcribe_id_does_not_come_back_in_another_process() {
+        assert_ne!(super::session_id(1, true), super::session_id(1, true));
+        assert_eq!(super::session_id(1, false), "s-1");
+    }
+
     use super::*;
     use crate::testing::{ManualClock, ScriptedBrain, one_brain};
 
