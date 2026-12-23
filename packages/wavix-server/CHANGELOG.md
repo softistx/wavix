@@ -1,5 +1,11 @@
 # @softistx/wavix-server
 
+## 0.4.0
+
+### Minor Changes
+
+- cecc02b: Add the transcript sink of the agent's transcribe sessions: the `TranscriptSegment` type, `transcriptSegmentProblem` and `createFakeTranscriber`.
+
 ## 0.3.0
 
 ### Minor Changes
