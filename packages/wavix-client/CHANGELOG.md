@@ -1,5 +1,11 @@
 # @softistx/wavix-client
 
+## 0.5.1
+
+### Patch Changes
+
+- a02a467: `transcript` events may carry `speaker`, the participant who said it.
+
 ## 0.5.0
 
 ### Minor Changes

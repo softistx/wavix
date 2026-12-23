@@ -1,5 +1,16 @@
 # @softistx/wavix-server
 
+## 0.5.0
+
+### Minor Changes
+
+- a02a467: Voice runs can hear a room and answer by name. `BrainRequest` gains `speaker`
+  (required, sent by the agent on every turn), `addressed` and `context`;
+  `brainRequestProblem` checks them and `createFakeBrain` records them. New
+  `VoiceSessionStart` type for the start body, with `listen`, `address`,
+  `contextUtterances` and `sink`. A brain handler or test that builds a
+  `BrainRequest` by hand must add `speaker`.
+
 ## 0.4.0
 
 ### Minor Changes
