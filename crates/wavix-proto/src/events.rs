@@ -48,6 +48,9 @@ pub enum Event {
         kind: TranscriptKind,
         turn: u32,
         text: String,
+        /// Who said it, `u-<id>`, when a session tells speakers apart.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speaker: Option<String>,
     },
     /// A sentence of the agent's answer, as it is being spoken.
     Reply {

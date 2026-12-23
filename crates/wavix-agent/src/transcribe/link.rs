@@ -110,6 +110,32 @@ async fn follow_all(consumer: moq_net::origin::Consumer, out: mpsc::Sender<Speak
     }
 }
 
+/// Delivers what `listen` names until the connection closes. `out` drops
+/// then, which is how the session learns of it.
+pub(crate) async fn follow_listen(
+    consumer: moq_net::origin::Consumer,
+    listen: Listen,
+    out: mpsc::Sender<SpeakerInbound>,
+    connection: moq_tokio::Connection,
+) {
+    let read = async {
+        match listen {
+            Listen::All => follow_all(consumer, out).await,
+            Listen::Users(users) => {
+                let mut readers = JoinSet::new();
+                for user in users {
+                    readers.spawn(follow(consumer.clone(), user, out.clone()));
+                }
+                while readers.join_next().await.is_some() {}
+            }
+        }
+    };
+    tokio::select! {
+        () = read => {}
+        _ = connection.closed() => {}
+    }
+}
+
 /// Stops the connection's tasks when the session drops its link.
 struct Guard {
     tasks: Vec<JoinHandle<()>>,
@@ -151,26 +177,7 @@ pub async fn connect(
     let (out, inbound) = mpsc::channel(256);
     let listen = request.listen.clone();
     let closed = connection.clone();
-    let reader = tokio::spawn(async move {
-        let read = async {
-            match listen {
-                Listen::All => follow_all(consumer, out).await,
-                Listen::Users(users) => {
-                    let mut readers = JoinSet::new();
-                    for user in users {
-                        readers.spawn(follow(consumer.clone(), user, out.clone()));
-                    }
-                    while readers.join_next().await.is_some() {}
-                }
-            }
-        };
-        // `out` lives in `read`: it drops when the connection closes, which
-        // is how the session learns of it.
-        tokio::select! {
-            () = read => {}
-            _ = closed.closed() => {}
-        }
-    });
+    let reader = tokio::spawn(follow_listen(consumer, listen, out, closed));
 
     Ok(TranscribeLink {
         inbound,

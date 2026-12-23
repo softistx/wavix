@@ -1,26 +1,18 @@
 //! A transcribe session: routes each speaker's audio to its own listener and
 //! leaves once nobody has been there for a while.
 
-use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
 
-use tokio::sync::{Notify, mpsc, oneshot};
-use tokio::task::JoinSet;
+use tokio::sync::Notify;
 
-use super::delivery::Delivery;
+use super::delivery::{Delivery, FLUSH, Posting};
 use super::link::{SpeakerInbound, TranscribeLink};
-use super::roster::Roster;
+use super::roster::{Models, Roster};
+use super::speaker::Out;
 use crate::manager::{SttFactory, VadFactory};
 use crate::metrics::Metrics;
 use crate::session::{AloneTimer, Clock, EndReason, Inbound, Options, SessionContext};
 use crate::sink::Sink;
-
-/// Utterances waiting for the sink.
-const DELIVERY_QUEUE: usize = 256;
-/// How long an ending session may take to transcribe and post what is left;
-/// under the shutdown's wait for the sessions.
-const FLUSH: Duration = Duration::from_secs(4);
 
 /// What a transcribe session runs on.
 pub struct TranscribeParts {
@@ -39,29 +31,27 @@ pub async fn run(
     options: Options,
     stop: Arc<Notify>,
 ) -> EndReason {
-    let (out, utterances) = mpsc::channel(DELIVERY_QUEUE);
-    let delivery = Delivery {
-        sink: parts.sink.clone(),
-        session: parts.context.session.clone(),
-        room: parts.context.room.clone(),
+    let posting = Posting::start(Delivery {
+        sink: parts.sink,
+        session: parts.context.session,
+        room: parts.context.room,
         language: parts.context.language.clone(),
         metrics: parts.metrics.clone(),
-    };
-    let (give_up, given_up) = oneshot::channel();
-    let mut delivery = tokio::spawn(delivery.run(utterances, given_up));
+    });
+    let Posting {
+        utterances,
+        give_up,
+        task: mut delivery,
+    } = posting;
     let started_ms = clock.now_ms();
-    let mut speakers = Roster {
-        parts,
-        clock: clock.clone(),
-        options,
-        started_ms,
-        out,
-        present: HashMap::new(),
-        waiting: VecDeque::new(),
-        restarted: HashSet::new(),
-        given_up: HashSet::new(),
-        tasks: JoinSet::new(),
+    let models = Models {
+        vads: parts.vads,
+        stts: parts.stts,
+        language: parts.context.language,
+        metrics: parts.metrics,
     };
+    let out = Out::Finals(utterances);
+    let mut speakers = Roster::new(models, clock.clone(), options, started_ms, out);
     let mut alone = AloneTimer::new(options.alone_after, started_ms);
     let mut ticker = tokio::time::interval(options.tick);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

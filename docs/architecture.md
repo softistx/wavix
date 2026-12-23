@@ -338,12 +338,15 @@ session start; a session cannot point the agent at an arbitrary URL):
 
 ```json
 { "session": "…", "room": "…", "turn": 3, "language": "fr",
-  "text": "what the user said",
+  "text": "what the user said", "speaker": "u-ada",
   "interrupted": { "turn": 2, "heardText": "the part of the last reply the user heard" } }
 ```
 
 Answer: `text/event-stream` with `delta` events (`{ "text": "…" }`), then `done`,
-or `error` (`{ "code": "…" }`). The agent aborts the HTTP request on barge-in;
+or `error` (`{ "code": "…" }`). A voice session that hears a room and answers by
+name also sends `addressed` and, if asked, `context`
+([agent's README](../crates/wavix-agent/README.md#voice-sessions-in-a-room)).
+The agent aborts the HTTP request on barge-in;
 the application stops its run and keeps what was heard. Authentication: a
 bearer secret per application, from a file.
 

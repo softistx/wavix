@@ -55,6 +55,26 @@ The agent POSTs each turn to the application's brain and reads a
 (`BrainRequest`, `BrainEvent`, `BrainHandler`), `sseFrame` to write one event,
 `brainRequestProblem` to check a body, and a fake brain for tests and demos.
 
+A request names its `speaker`; in a run started with
+[`listen` and `address`](../../crates/wavix-agent/README.md#voice-sessions-in-a-room)
+it also carries `addressed` and `context`. `VoiceSessionStart` types the body
+that starts a voice run:
+
+```ts
+import type { VoiceSessionStart } from "@softistx/wavix-server";
+
+const start: VoiceSessionStart = {
+  token,
+  relay,
+  room,
+  listen: "all",
+  address: { names: ["Marvin"], followUpMs: 8000 },
+  contextUtterances: 10,
+  brain: "main",
+  language: "en",
+};
+```
+
 A brain handler is an async generator; `sseFrame` turns its events into the
 stream the agent reads:
 
@@ -328,6 +348,8 @@ tokens for the person first: closing does not block a new join. See
 | `Claims`, `Limits`, `MAX_LIFETIME_SECONDS`, `TOKEN_TYPE`, `rootPath` | the token's shape and the path a client dials |
 | `pathMatches`, `anyMatches`, `isValidPath`, `isValidPattern` | the `pubs` / `subs` pattern rules |
 | `BrainRequest`, `BrainEvent`, `BrainHandler`, `BrainInterruption`, `sseFrame`, `brainRequestProblem` | the brain port |
+| `VoiceSessionStart`, `VoiceSessionEar`, `VoiceAddress`, `BrainContextUtterance` | the start body of a voice run and a brain request's context |
+| `VoiceSessionStart`, `VoiceAddress`, `BrainContextUtterance` | The voice run start body, and a brain request's context. |
 | `createFakeBrain`, `FakeBrain`, `FakeBrainOptions` | a brain for tests and demos |
 | `TranscriptSegment`, `transcriptSegmentProblem` | the transcript sink |
 | `createFakeTranscriber`, `FakeTranscriber`, `FakeTranscriberOptions` | a transcript sink for tests and demos |

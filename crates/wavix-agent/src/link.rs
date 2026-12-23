@@ -1,5 +1,5 @@
 //! The agent's connection to a room: a MoQ client that subscribes to the
-//! user's `audio` track and publishes the agent's `catalog` and `events`.
+//! `audio` track of the users it listens to and publishes the agent's `catalog` and `events`.
 
 use std::time::Duration;
 
@@ -7,12 +7,24 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use wavix_proto::Event;
 
-use crate::request::StartRequest;
+use crate::request::{Ear, StartRequest};
 use crate::session::{Inbound, Link};
+use crate::transcribe::SpeakerInbound;
+use crate::transcribe::link::follow_listen;
 use crate::turn::AudioOut;
 
 /// The agent's broadcast name inside the room.
 pub const AGENT_BROADCAST: &str = "agent";
+/// The room, as a session that tells speakers apart sees it. The channel
+/// closing means the relay connection is gone.
+pub struct RoomLink {
+    pub inbound: mpsc::Receiver<SpeakerInbound>,
+    pub events: mpsc::Sender<Event>,
+    pub audio: Option<mpsc::Sender<AudioOut>>,
+    /// Keeps the connection's tasks alive for as long as the link.
+    pub guard: Box<dyn Send>,
+}
+
 /// What the agent's `catalog` track says: the reply audio and the events.
 pub const CATALOG: &str =
     r#"{"audio":{"codec":"opus","sampleRate":48000,"channels":1},"events":{"format":"json"}}"#;
@@ -62,8 +74,73 @@ pub(crate) fn client(options: LinkOptions) -> anyhow::Result<moq_tokio::Client> 
         .map_err(|e| anyhow::anyhow!("moq client: {e}"))
 }
 
-/// Joins the room named by `request` as the agent.
+/// The agent in the room, publishing, before it subscribes to anyone.
+struct Joined {
+    events: mpsc::Sender<Event>,
+    audio: mpsc::Sender<AudioOut>,
+    consumer: moq_net::origin::Consumer,
+    connection: moq_tokio::Connection,
+    writers: Vec<JoinHandle<()>>,
+}
+
+impl Joined {
+    fn guard(mut self, reader: JoinHandle<()>) -> Box<dyn Send> {
+        self.writers.push(reader);
+        Box::new(Guard {
+            tasks: self.writers,
+            _connection: self.connection,
+        })
+    }
+}
+
+/// Joins the room named by `request` as the agent, listening to its one user.
 pub async fn connect(request: &StartRequest, options: LinkOptions) -> anyhow::Result<Link> {
+    let Ear::User(user) = request.ear.clone() else {
+        anyhow::bail!("a session that listens to a room needs connect_room");
+    };
+    let joined = join(request, options).await?;
+    let (inbound_tx, inbound) = mpsc::channel(256);
+    let reader: JoinHandle<()> = tokio::spawn({
+        let consumer = joined.consumer.clone();
+        let connection = joined.connection.clone();
+        async move {
+            let read = read_user(consumer, user, inbound_tx);
+            tokio::select! {
+                () = read => {}
+                _ = connection.closed() => {}
+            }
+        }
+    });
+    Ok(Link {
+        inbound,
+        events: joined.events.clone(),
+        audio: Some(joined.audio.clone()),
+        guard: joined.guard(reader),
+    })
+}
+
+/// Joins the room as the agent, listening to whoever `request` names.
+pub async fn connect_room(
+    request: &StartRequest,
+    options: LinkOptions,
+) -> anyhow::Result<RoomLink> {
+    let joined = join(request, options).await?;
+    let (out, inbound) = mpsc::channel(256);
+    let reader = tokio::spawn(follow_listen(
+        joined.consumer.clone(),
+        request.listen(),
+        out,
+        joined.connection.clone(),
+    ));
+    Ok(RoomLink {
+        inbound,
+        events: joined.events.clone(),
+        audio: Some(joined.audio.clone()),
+        guard: joined.guard(reader),
+    })
+}
+
+async fn join(request: &StartRequest, options: LinkOptions) -> anyhow::Result<Joined> {
     let mut url = request.relay.clone();
     if !options.anonymous {
         url.query_pairs_mut().append_pair("jwt", &request.token);
@@ -97,7 +174,6 @@ pub async fn connect(request: &StartRequest, options: LinkOptions) -> anyhow::Re
     group.write_frame(moq_net::Timestamp::ZERO, CATALOG.as_bytes())?;
     group.finish()?;
 
-    let (inbound_tx, inbound) = mpsc::channel(256);
     let (events_tx, mut events_rx) = mpsc::channel::<Event>(64);
 
     let (audio_tx, mut audio_rx) = mpsc::channel::<AudioOut>(256);
@@ -158,10 +234,15 @@ pub async fn connect(request: &StartRequest, options: LinkOptions) -> anyhow::Re
             let Ok(json) = serde_json::to_vec(&event) else {
                 continue;
             };
+            // A session that hears a room sends no speech edges: there a
+            // turn starts with its transcript.
             let starts_turn = matches!(
                 event,
                 Event::Speech {
                     phase: wavix_proto::SpeechPhase::Start,
+                    ..
+                } | Event::Transcript {
+                    speaker: Some(_),
                     ..
                 }
             );
@@ -191,26 +272,12 @@ pub async fn connect(request: &StartRequest, options: LinkOptions) -> anyhow::Re
         }
     });
 
-    let user = request.user.clone();
-    let reader: JoinHandle<()> = tokio::spawn({
-        let connection = connection.clone();
-        async move {
-            let read = read_user(consumer, user, inbound_tx);
-            tokio::select! {
-                () = read => {}
-                _ = connection.closed() => {}
-            }
-        }
-    });
-
-    Ok(Link {
-        inbound,
+    Ok(Joined {
         events: events_tx,
-        audio: Some(audio_tx),
-        guard: Box::new(Guard {
-            tasks: vec![writer, audio_writer, reader],
-            _connection: connection,
-        }),
+        audio: audio_tx,
+        consumer,
+        connection,
+        writers: vec![writer, audio_writer],
     })
 }
 
@@ -288,5 +355,13 @@ impl crate::manager::Connector for RelayConnector {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Link>> + Send>> {
         let options = self.0;
         Box::pin(async move { connect(&request, options).await })
+    }
+
+    fn connect_room(
+        &self,
+        request: StartRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<RoomLink>> + Send>> {
+        let options = self.0;
+        Box::pin(async move { connect_room(&request, options).await })
     }
 }

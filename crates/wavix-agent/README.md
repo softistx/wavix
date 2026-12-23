@@ -76,7 +76,8 @@ All calls carry `Authorization: Bearer <secret>`.
   `stt-unavailable`, `unknown-brain`, `unsupported-language`,
   `no-such-session`); each code's cause and fix is in
   [troubleshooting](../../docs/troubleshooting.md#starting-the-agent-control-api).
-  `mode: "voice"` may be added and changes nothing.
+  `mode: "voice"` may be added and changes nothing. A voice session may hear
+  [a room, and answer by name](#voice-sessions-in-a-room).
 - `POST /sessions` with `mode: "transcribe"`: see
   [transcribe sessions](#transcribe-sessions).
 - `DELETE /sessions/{id}`: `204` or `404`.
@@ -97,6 +98,49 @@ exits `0` healthy, `1` unhealthy, `2` for a usage error. The image's
 `HEALTHCHECK` uses it, so no shell or second runtime is needed.
 
 A session leaves after 30 s alone in the room.
+
+## Voice sessions in a room
+
+A voice session takes `listen` instead of `user` (exactly one of the two) when
+the agent sits among several people.
+
+```json
+{ "token": "…", "relay": "https://…", "room": "…", "listen": "all",
+  "address": { "names": ["Marvin"], "followUpMs": 8000 },
+  "contextUtterances": 10, "brain": "main", "language": "en" }
+```
+
+- `listen` is `"all"` or 1 to 16 distinct user ids, as in a
+  [transcribe session](#transcribe-sessions): late joiners are heard, leavers
+  dropped, screen shares skipped. The token publishes `agent` and subscribes to
+  `*`, or to the listed ids.
+- `address.names` (1 to 4 names, 2 to 40 characters, at most 4 words each):
+  an utterance is a turn only when a name is among its first 4 words. Case and
+  diacritics are ignored; a name of 5 letters or more may be one letter off.
+  With `followUpMs` (0 to 30000, default 0), the speaker just answered may go on
+  without the name for that long after the reply ends. Anything else never
+  reaches the brain and causes no `thinking` state and no `transcript` event.
+- Without `address`, every final utterance is a turn, except one from somebody
+  else while a reply is in flight.
+- Only the speaker being answered, or an utterance naming the agent, cuts a
+  reply off.
+- The brain request carries `speaker`, `addressed` (the matched name) and, with
+  `contextUtterances` (0 to 20, default 0), `context`: what anyone said before
+  the turn.
+- `agent/events`: `transcript` events carry `speaker`, and there are no
+  `speech` events in a `listen` session. With `address`, no partial transcripts
+  are sent.
+- `sink` (a name from `--sink`) also posts every final utterance, addressed or
+  not, as [transcribe sessions](#transcribe-sessions) do, so live captions need
+  no second run.
+- It leaves after 30 s with no participant in the room.
+
+**Cost:** one slot of `--max-sessions`, but a voice detector and a speech to
+text per speaker (up to 16), and one text to speech. Each speaker's audio is
+transcribed whether or not it is addressed to the agent.
+
+`user` alone, with none of these fields, behaves as it always has. `user` with
+any of `address`, `contextUtterances` or `sink` runs like a room of one.
 
 ## Transcribe sessions
 

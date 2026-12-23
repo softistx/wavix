@@ -18,15 +18,41 @@ pub(super) const RETRY_DELAYS: [Duration; 5] = [
     Duration::from_secs(4),
 ];
 
+/// Utterances waiting for the sink.
+const DELIVERY_QUEUE: usize = 256;
+/// How long an ending session may take to transcribe and post what is left;
+/// under the shutdown's wait for the sessions.
+pub(crate) const FLUSH: Duration = Duration::from_secs(4);
+
+/// A delivery under way.
+pub(crate) struct Posting {
+    pub utterances: mpsc::Sender<Utterance>,
+    pub give_up: oneshot::Sender<()>,
+    pub task: tokio::task::JoinHandle<()>,
+}
+
+impl Posting {
+    pub fn start(delivery: Delivery) -> Self {
+        let (utterances, queued) = mpsc::channel(DELIVERY_QUEUE);
+        let (give_up, given_up) = oneshot::channel();
+        Self {
+            utterances,
+            give_up,
+            task: tokio::spawn(delivery.run(queued, given_up)),
+        }
+    }
+}
+
 /// What a speaker said, before it has a number.
-pub(super) struct Utterance {
+#[derive(Clone)]
+pub(crate) struct Utterance {
     pub speaker: Arc<str>,
     pub text: String,
     pub start_ms: u64,
     pub end_ms: u64,
 }
 
-pub(super) struct Delivery {
+pub(crate) struct Delivery {
     pub sink: Arc<dyn Sink>,
     pub session: String,
     pub room: String,

@@ -6,7 +6,14 @@ export type WavixEvent =
   | { type: "ping"; id: number; t: number }
   | { type: "pong"; id: number; t: number }
   | { type: "state"; state: AgentState }
-  | { type: "transcript"; kind: "partial" | "final"; turn: number; text: string }
+  /** `speaker` (`u-…`) is there when the run tells speakers apart. */
+  | {
+      type: "transcript";
+      kind: "partial" | "final";
+      turn: number;
+      text: string;
+      speaker?: string;
+    }
   | { type: "reply"; turn: number; sentence: number; text: string }
   | { type: "interrupted"; groupId: number; playedMs: number }
   | { type: "latency"; turn: number; stages: Record<string, number> }
@@ -47,8 +54,17 @@ export function parseEvent(value: unknown): WavixEvent | undefined {
         ? { type: "state", state: v.state }
         : undefined;
     case "transcript":
-      return (v.kind === "partial" || v.kind === "final") && int(v.turn) && str(v.text)
-        ? { type: "transcript", kind: v.kind, turn: v.turn, text: v.text }
+      return (v.kind === "partial" || v.kind === "final") &&
+        int(v.turn) &&
+        str(v.text) &&
+        (v.speaker === undefined || str(v.speaker))
+        ? {
+            type: "transcript",
+            kind: v.kind,
+            turn: v.turn,
+            text: v.text,
+            ...(v.speaker === undefined ? {} : { speaker: v.speaker }),
+          }
         : undefined;
     case "reply":
       return int(v.turn) && int(v.sentence) && str(v.text)

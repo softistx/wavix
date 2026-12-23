@@ -25,8 +25,28 @@ pub struct BrainRequest {
     pub turn: u32,
     pub language: String,
     pub text: String,
+    /// Who said it, `u-<id>`.
+    pub speaker: String,
+    /// The configured name the utterance was addressed to. Absent in a
+    /// follow-up, or when the session has no `address`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub addressed: Option<String>,
+    /// What was said before this turn, by anyone, oldest first. Only when the
+    /// start asked for `contextUtterances`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub context: Vec<ContextUtterance>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interrupted: Option<Interrupted>,
+}
+
+/// One earlier utterance, timed from the start of the session.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextUtterance {
+    pub speaker: String,
+    pub text: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
 }
 
 /// The reply the user cut off, as far as they heard it.
@@ -619,6 +639,9 @@ mod tests {
             turn: 3,
             language: "fr".into(),
             text: "salut".into(),
+            speaker: "u-ada".into(),
+            addressed: None,
+            context: Vec::new(),
             interrupted: Some(Interrupted {
                 turn: 2,
                 heard_text: "Bon".into(),

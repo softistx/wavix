@@ -76,6 +76,11 @@ impl ReplySlot {
         }
     }
 
+    /// A reply is in flight: the brain thinking or the voice playing.
+    pub fn live(&self) -> bool {
+        self.reply.as_ref().is_some_and(ActiveReply::live)
+    }
+
     /// The cut-off note for the next brain request, once.
     pub fn take_interrupted(&mut self) -> Option<Interrupted> {
         self.interrupted.take()

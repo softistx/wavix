@@ -2,12 +2,12 @@
 //! publishes nothing, and posts each final utterance to a sink. No brain, no
 //! voice, no barge-in.
 
-mod delivery;
+pub(crate) mod delivery;
 pub mod link;
 pub mod request;
-mod roster;
+pub(crate) mod roster;
 pub mod session;
-mod speaker;
+pub(crate) mod speaker;
 
 pub use link::{SpeakerInbound, TranscribeConnector, TranscribeLink};
 pub use request::{Listen, TranscribeBody, TranscribeRequest};

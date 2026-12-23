@@ -5,6 +5,16 @@ use std::fmt;
 use serde::Deserialize;
 use url::Url;
 
+use crate::address::{Address, is_matchable};
+use crate::transcribe::Listen;
+use crate::transcribe::request::{is_user, parse_listen};
+
+/// Most names one agent answers to, and their lengths in characters.
+const MAX_NAMES: usize = 4;
+const NAME_CHARS: std::ops::RangeInclusive<usize> = 2..=40;
+const MAX_FOLLOW_UP_MS: u32 = 30_000;
+const MAX_CONTEXT_UTTERANCES: u32 = 20;
+
 /// The raw JSON body.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -12,9 +22,36 @@ pub struct StartBody {
     pub token: String,
     pub relay: String,
     pub room: String,
-    pub user: String,
+    /// The one participant listened to. Exactly one of `user` and `listen`.
+    pub user: Option<String>,
+    /// A list of user broadcasts, or `"all"`.
+    pub listen: Option<serde_json::Value>,
+    pub address: Option<AddressBody>,
+    /// How many earlier utterances each brain request carries.
+    #[serde(rename = "contextUtterances")]
+    pub context_utterances: Option<u32>,
+    /// Where every final utterance is posted, by its configured name.
+    pub sink: Option<String>,
     pub brain: String,
     pub language: String,
+}
+
+/// `address` in the body.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct AddressBody {
+    pub names: Vec<String>,
+    #[serde(default)]
+    pub follow_up_ms: u32,
+}
+
+/// Whom a voice session listens to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ear {
+    /// `user`: one participant.
+    User(String),
+    /// `listen`: several, or everyone.
+    Room(Listen),
 }
 
 /// A validated request to join a room.
@@ -26,8 +63,12 @@ pub struct StartRequest {
     /// without the token.
     pub relay: Url,
     pub room: String,
-    /// The participant whose audio the agent listens to, `u-<opaque id>`.
-    pub user: String,
+    /// Whose audio the agent listens to.
+    pub ear: Ear,
+    /// The names that make an utterance a turn; none: every utterance is one.
+    pub address: Option<Address>,
+    pub context_utterances: u32,
+    pub sink: Option<String>,
     /// The application's brain, by the name the operator configured.
     pub brain: String,
     pub language: String,
@@ -39,7 +80,10 @@ impl fmt::Debug for StartRequest {
             .field("token", &"<redacted>")
             .field("relay", &self.relay.as_str())
             .field("room", &self.room)
-            .field("user", &self.user)
+            .field("ear", &self.ear)
+            .field("address", &self.address)
+            .field("context_utterances", &self.context_utterances)
+            .field("sink", &self.sink)
             .field("brain", &self.brain)
             .field("language", &self.language)
             .finish()
@@ -138,9 +182,19 @@ impl StartRequest {
     pub fn parse(body: StartBody, allowed_relays: &[String]) -> Result<Self, Invalid> {
         check_token(&body.token)?;
         check_room(&body.room)?;
-        match body.user.strip_prefix("u-") {
-            Some(id) if ident(id, 64, &[]) => {}
+        let ear = match (body.user, body.listen) {
+            (Some(user), None) if is_user(&user) => Ear::User(user),
+            (None, Some(listen)) => Ear::Room(parse_listen(listen).ok_or(Invalid("listen"))?),
+            (Some(_), Some(_)) => return Err(Invalid("listen")),
             _ => return Err(Invalid("user")),
+        };
+        let address = body.address.map(parse_address).transpose()?;
+        let context_utterances = body.context_utterances.unwrap_or(0);
+        if context_utterances > MAX_CONTEXT_UTTERANCES {
+            return Err(Invalid("contextUtterances"));
+        }
+        if body.sink.as_ref().is_some_and(|s| !ident(s, 64, &[])) {
+            return Err(Invalid("sink"));
         }
         if !ident(&body.brain, 64, &[]) {
             return Err(Invalid("brain"));
@@ -151,11 +205,49 @@ impl StartRequest {
             token: body.token,
             relay,
             room: body.room,
-            user: body.user,
+            ear,
+            address,
+            context_utterances,
+            sink: body.sink,
             brain: body.brain,
             language: body.language,
         })
     }
+
+    /// The one-participant session with nothing more asked of it: it keeps
+    /// the plain loop, partial transcripts and speech edges included.
+    pub fn is_plain(&self) -> bool {
+        matches!(self.ear, Ear::User(_))
+            && self.address.is_none()
+            && self.context_utterances == 0
+            && self.sink.is_none()
+    }
+
+    /// Whose broadcasts to subscribe to.
+    pub fn listen(&self) -> Listen {
+        match &self.ear {
+            Ear::User(user) => Listen::Users(vec![user.clone()]),
+            Ear::Room(listen) => listen.clone(),
+        }
+    }
+}
+
+fn parse_address(body: AddressBody) -> Result<Address, Invalid> {
+    let named = |name: &String| {
+        NAME_CHARS.contains(&name.chars().count())
+            && !name.chars().any(char::is_control)
+            && is_matchable(name)
+    };
+    if !(1..=MAX_NAMES).contains(&body.names.len())
+        || !body.names.iter().all(named)
+        || body.follow_up_ms > MAX_FOLLOW_UP_MS
+    {
+        return Err(Invalid("address"));
+    }
+    Ok(Address {
+        names: body.names,
+        follow_up_ms: body.follow_up_ms.into(),
+    })
 }
 
 #[cfg(test)]
@@ -167,10 +259,21 @@ mod tests {
             token: "a.b.c".into(),
             relay: "https://relay.test/wavix/pilot/r-1".into(),
             room: "r-1".into(),
-            user: "u-abc".into(),
+            user: Some("u-abc".into()),
+            listen: None,
+            address: None,
+            context_utterances: None,
+            sink: None,
             brain: "main".into(),
             language: "fr".into(),
         }
+    }
+
+    fn names(names: &[&str], follow_up_ms: u32) -> Option<AddressBody> {
+        Some(AddressBody {
+            names: names.iter().map(|n| n.to_string()).collect(),
+            follow_up_ms,
+        })
     }
 
     fn allowed() -> Vec<String> {
@@ -180,8 +283,29 @@ mod tests {
     #[test]
     fn a_good_body_is_accepted_and_hides_its_token() {
         let r = StartRequest::parse(body(), &allowed()).unwrap();
-        assert_eq!(r.user, "u-abc");
+        assert_eq!(r.ear, Ear::User("u-abc".into()));
+        assert!(r.is_plain());
         assert!(!format!("{r:?}").contains("a.b.c"));
+    }
+
+    #[test]
+    fn a_room_that_is_addressed_by_name_is_accepted() {
+        let body: StartBody = serde_json::from_value(serde_json::json!({
+            "token": "a.b.c",
+            "relay": "https://relay.test/wavix/pilot/r-1",
+            "room": "r-1",
+            "listen": "all",
+            "address": { "names": ["Ada"], "followUpMs": 8000 },
+            "contextUtterances": 20,
+            "brain": "main",
+            "language": "en",
+        }))
+        .unwrap();
+        let r = StartRequest::parse(body, &allowed()).unwrap();
+        assert_eq!(r.ear, Ear::Room(Listen::All));
+        assert_eq!(r.listen(), Listen::All);
+        assert_eq!(r.address.as_ref().map(|a| a.follow_up_ms), Some(8_000));
+        assert!(!r.is_plain());
     }
 
     #[test]
@@ -191,8 +315,33 @@ mod tests {
             ("token", Box::new(|b| b.token = String::new())),
             ("token", Box::new(|b| b.token = "a b".into())),
             ("room", Box::new(|b| b.room = "../x".into())),
-            ("user", Box::new(|b| b.user = "agent".into())),
-            ("user", Box::new(|b| b.user = "u-".into())),
+            ("user", Box::new(|b| b.user = Some("agent".into()))),
+            ("user", Box::new(|b| b.user = Some("u-".into()))),
+            ("user", Box::new(|b| b.user = None)),
+            (
+                "listen",
+                Box::new(|b| b.listen = Some(serde_json::json!("all"))),
+            ),
+            (
+                "listen",
+                Box::new(|b| {
+                    b.user = None;
+                    b.listen = Some(serde_json::json!([]));
+                }),
+            ),
+            ("address", Box::new(|b| b.address = names(&[], 0))),
+            ("address", Box::new(|b| b.address = names(&["a"], 0))),
+            ("address", Box::new(|b| b.address = names(&["??"], 0))),
+            (
+                "address",
+                Box::new(|b| b.address = names(&["n1", "n2", "n3", "n4", "n5"], 0)),
+            ),
+            ("address", Box::new(|b| b.address = names(&["Ada"], 30_001))),
+            (
+                "contextUtterances",
+                Box::new(|b| b.context_utterances = Some(21)),
+            ),
+            ("sink", Box::new(|b| b.sink = Some("a b".into()))),
             ("brain", Box::new(|b| b.brain = "http://x".into())),
             ("language", Box::new(|b| b.language = "f".into())),
             (
