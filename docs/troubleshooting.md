@@ -507,6 +507,12 @@ In `useRoom`, `getCredentials` receives `screen: true` for that attempt; pass
 `screen: canShare` to `mintRoomTokens` after your own check. A user id ending in
 `-screen` is refused by `mintRoomTokens`.
 
+In `useCall`, credentials without `screen` set `screenError` to
+`screen-unavailable` ("the credentials carry no `screen`"): mint with
+`mintCallTokens(minter, { ..., screen: true })` and return
+`screen: tokens.screenSelf`. If this side shares but the other sees nothing, the
+other person's tokens were minted without `screen: true`.
+
 ### A listener hears nothing from a speaker
 
 The speaker's `u-<id>` is missing from the listener's `subs` (a token minted with

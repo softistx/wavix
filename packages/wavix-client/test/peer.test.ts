@@ -255,3 +255,69 @@ describe("PeerCall", () => {
     expect(w.log).toContain("remote-close");
   });
 });
+
+describe("PeerCall screen share", () => {
+  const extend = (w: ReturnType<typeof world>) => {
+    const hooks: { onEnded?: () => void; onError?: (error: Error) => void }[] = [];
+    const publish = w.session.publish.bind(w.session);
+    w.session.publish = ((path: string) => ({
+      ...publish(path),
+      publishScreen: async (_stream: unknown, options: (typeof hooks)[number]) => {
+        w.log.push(`screen ${path}`);
+        hooks.push(options);
+        return { stop: () => w.log.push("screen-stop") };
+      },
+    })) as unknown as typeof w.session.publish;
+    return hooks;
+  };
+  const screen = {
+    getVideoTracks: () => [{ readyState: "live" }],
+  } as unknown as MediaStream;
+
+  test("is its own broadcast <me>-screen; stopping leaves the microphone", async () => {
+    const w = world();
+    extend(w);
+    const call = await PeerCall.join(w.session, w.options);
+    await call.startScreenShare({ stream: screen });
+    expect(call.sharing).toBe(true);
+    expect(w.log).toContain("screen wavix/pilot/c-1/u-a-screen");
+    call.stopScreenShare();
+    expect(call.sharing).toBe(false);
+    expect(w.log).toContain("screen-stop");
+    expect(w.log).not.toContain("mic-stop");
+    call.close();
+  });
+
+  test("the browser ending the capture ends the share and says so", async () => {
+    const w = world();
+    const hooks = extend(w);
+    let ended = 0;
+    const call = await PeerCall.join(w.session, { ...w.options, onScreenEnded: () => ended++ });
+    await call.startScreenShare({ stream: screen });
+    hooks[0]?.onEnded?.();
+    expect(ended).toBe(1);
+    expect(call.sharing).toBe(false);
+    call.close();
+  });
+
+  test("the peer's screen is watched only when asked for", async () => {
+    const without = world();
+    const first = await PeerCall.join(without.session, without.options);
+    await tick();
+    expect(without.subscribed).toEqual([]);
+    first.close();
+
+    const w = world();
+    const seen: boolean[] = [];
+    const call = await PeerCall.join(w.session, {
+      ...w.options,
+      peerScreen: true,
+      onRemoteScreen: (on) => seen.push(on),
+    });
+    await tick();
+    expect(w.subscribed).toEqual(["wavix/pilot/c-1/u-b-screen"]);
+    call.close();
+    expect(call.remoteScreen).toBe(false);
+    expect(seen).toEqual([]);
+  });
+});

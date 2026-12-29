@@ -75,3 +75,49 @@ Mute, levels, the camera, reconnection and the error codes are described in the
 When your signalling says a person hung up or declined, call `hangUp()` on the
 other side too; when the other broadcast disappears, `useCall` ends with
 `endReason: "peer-left"` by itself.
+
+## Sharing a screen
+
+Either person can share a screen as its own broadcast, `u-<me>-screen`, beside
+the microphone and the camera. It is opt-in: your API grants it, and mints
+**both** people with it, since it also grants watching the other's screen.
+
+```ts
+const tokens = await mintCallTokens(minter, { callId, me, peer, screen: true });
+return {
+  url: `https://relay.example.com/wavix/my-app/${callRoom(callId)}`,
+  token: tokens.token,
+  me: tokens.self,
+  peer: tokens.peerBroadcast,
+  screen: tokens.screenSelf, // "u-<me>-screen"
+};
+```
+
+With `screen: true`, a user id may not end in `-screen`. A call whose credentials
+carry no `screen` behaves as one without this feature: nothing is watched, and
+`startScreenShare` only sets `screenError` (`screen-unavailable`).
+
+```tsx
+const call = useCall({ getCredentials, screenAudio: false });
+
+// From the click itself: the browser's picker opens at once. Do not await first.
+<button onClick={() => void (call.sharing ? call.stopScreenShare() : call.startScreenShare())}>
+  {call.sharing ? "Stop sharing" : "Share screen"}
+</button>
+<canvas ref={call.remoteScreenRef} hidden={!call.remoteScreen} />
+```
+
+- `startScreenShare` does nothing before the call is joined or while it
+  reconnects.
+- The browser's own "stop sharing" sets `sharing` to `false`, with no error.
+- A refused picker (`screen-denied`) or a failed capture or encoder
+  (`screen-unavailable`) sets `screenError` and calls `onScreenError`. The
+  microphone, the camera and the call go on.
+- A share survives a reconnect without a new picker. It stops on `hangUp()`, on
+  unmount, and when fresh credentials no longer carry `screen`.
+
+The screen is encoded as in a room, light by default (see
+[large rooms](large-rooms.md#sharing-a-screen)). The relay's bitrate cap must
+allow it beside the camera. Without React, pass `peerScreen: true` to
+`PeerCall.join` and use `call.startScreenShare({ stream })`, `stopScreenShare()`
+and `setRemoteScreenCanvas(canvas)`.

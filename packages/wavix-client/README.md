@@ -183,6 +183,16 @@ to follow it. Needs WebCodecs `VideoEncoder` and `VideoDecoder`
 (`assertVideoSupport()` checks). The relay's per-session bitrate cap must allow
 about 1.5 Mbit/s: see its README.
 
+### Screen share
+
+With `peerScreen: true` in the options, the peer's `<root>/<peer>-screen` is
+watched (`onRemoteScreen(on)`, `remoteScreen`, `setRemoteScreenCanvas(canvas)`).
+`startScreenShare({ stream })` publishes `<root>/<me>-screen` from a
+`getDisplayMedia` stream of yours, `stopScreenShare()` stops it (`sharing`);
+`onScreenEnded` reports the browser ending the capture and `onScreenError` an
+encoder failure. The token must grant both names (`mintCallTokens` with
+`screen: true`).
+
 ## A large room: `RoomCall`
 
 `RoomCall` is for one or a few publishers and many listeners (see

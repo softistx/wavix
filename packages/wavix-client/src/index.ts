@@ -48,7 +48,6 @@ export {
   RoomError,
   type RoomErrorCode,
   type RoomSession,
-  type ScreenShareOptions,
 } from "./room";
 export {
   captureScreen,
@@ -66,6 +65,7 @@ export {
   screenName,
   screenOwner,
 } from "./screen";
+export type { ScreenShareOptions } from "./screen-slot";
 export { type ConnectOptions, Session } from "./session";
 export { assertBrowserSupport, assertVideoSupport, UnsupportedBrowserError } from "./support";
 export {

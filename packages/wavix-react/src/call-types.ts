@@ -26,6 +26,12 @@ export interface CallCredentials {
   me: string;
   /** The broadcast of the other person (`peerBroadcast` of `mintCallTokens`, e.g. `u-bob`). */
   peer: string;
+  /**
+   * The screen broadcast this person may share (`screenSelf` of
+   * `mintCallTokens`, e.g. `u-alice-screen`). With it, this side may share its
+   * screen and watches the other person's. Without it, neither happens.
+   */
+  screen?: string;
 }
 
 /** Why a call failed. `code` is stable; `message` is for logs, not for users. */
@@ -47,6 +53,14 @@ export type CallErrorCode =
    * Reported as `cameraError`, never as the call's `error`.
    */
   | "camera-unavailable"
+  /** The user dismissed or refused the screen picker. Reported as `screenError`, never as the call's `error`. */
+  | "screen-denied"
+  /**
+   * No screen could be captured or encoded, the share failed while running, or
+   * the credentials carry no `screen`. Reported as `screenError`, never as the
+   * call's `error`.
+   */
+  | "screen-unavailable"
   /** The user refused the microphone. */
   | "mic-denied"
   /** No microphone, or it could not be opened or fed. */
@@ -112,6 +126,15 @@ export interface CallSnapshot {
    * clears when the camera next starts.
    */
   cameraError: CallError | undefined;
+  /** True while this side shares its screen. */
+  sharing: boolean;
+  /** True while the other person's screen is shared and plays. */
+  remoteScreen: boolean;
+  /**
+   * Why the last screen share failed or stopped on its own; the call itself
+   * goes on. Clears when sharing next starts.
+   */
+  screenError: CallError | undefined;
 }
 
 /** What `CallClient.connect` calls back. */
@@ -130,6 +153,13 @@ export interface CallHandlers {
   onPeerCamera?(on: boolean): void;
   /** This side's camera stopped on its own (the device went away, the encoder failed). The call goes on. */
   onCameraError?(error: CallError): void;
+  /** The other person's screen went on (true) or off (false). */
+  onPeerScreen?(on: boolean): void;
+  /**
+   * This side's screen share stopped on its own: the browser's own "stop
+   * sharing" (no error), or a failure (an error). The call goes on.
+   */
+  onScreenEnded?(error?: CallError): void;
 }
 
 /**
@@ -139,6 +169,8 @@ export interface CallHandlers {
  */
 export interface CallMedia {
   release(): void;
+  /** Stops the screen capture kept for a reconnect. Optional: a client without screen share leaves it out. */
+  stopScreen?(): void;
 }
 
 /** A live connection, as the controller drives it. */
@@ -162,6 +194,19 @@ export interface CallConnection {
   localPreview?(): MediaStream | undefined;
   /** Draws the other person's camera on `canvas` (`null` stops). */
   setRemoteCanvas?(canvas: HTMLCanvasElement | null): void;
+  /** True while this connection shares a screen. */
+  readonly sharing?: boolean;
+  /** Whether its credentials carry `screen`; without it sharing is refused. */
+  readonly screenAllowed?: boolean;
+  /**
+   * Starts or stops sharing the screen. Starting shows the browser's picker
+   * before its first `await` (call it from a click). Rejects with a
+   * `CallSessionError` and leaves the call as it was. Optional: a client
+   * without screen share leaves it out.
+   */
+  setScreen?(on: boolean, options?: { audio?: boolean }): Promise<void>;
+  /** Draws the other person's screen on `canvas` (`null` stops). */
+  setRemoteScreenCanvas?(canvas: HTMLCanvasElement | null): void;
   /** Closes the link and the call's audio. `keepMedia` leaves `media` open for a reconnect. */
   close(keepMedia?: boolean): void;
 }
@@ -217,6 +262,10 @@ export interface CallOptions {
   video?: boolean;
   /** Called when the camera cannot start or stops on its own. The call is not affected. */
   onCameraError?: (error: CallError) => void;
+  /** Called when a screen share cannot start or stops on its own (not for the user's own stop). The call goes on. */
+  onScreenError?: (error: CallError) => void;
+  /** Also share the tab's or system's sound with the screen (default false). */
+  screenAudio?: boolean;
 }
 
 /** Which side a level reads. */

@@ -34,6 +34,9 @@ const INITIAL: CallSnapshot = {
   localPreview: undefined,
   remoteCamera: false,
   cameraError: undefined,
+  sharing: false,
+  remoteScreen: false,
+  screenError: undefined,
 };
 
 /** Codes a retry cannot fix. */
@@ -56,6 +59,8 @@ const KNOWN: ReadonlySet<string> = new Set<CallErrorCode>([
   "connection-lost",
   "camera-denied",
   "camera-unavailable",
+  "screen-denied",
+  "screen-unavailable",
 ]);
 
 export interface CallController {
@@ -76,6 +81,16 @@ export interface CallController {
   toggleCamera(): Promise<void>;
   /** Draws the other person's camera on `canvas` (`null` detaches). Survives reconnects. */
   attachRemoteCanvas(canvas: HTMLCanvasElement | null): void;
+  /**
+   * Shares the screen. Shows the browser's picker at once (call it from a
+   * click). Does nothing unless this side is in the room. A failure sets
+   * `screenError` and never ends the call.
+   */
+  startScreenShare(): Promise<void>;
+  /** Stops sharing the screen. */
+  stopScreenShare(): Promise<void>;
+  /** Draws the other person's screen on `canvas` (`null` detaches). Survives reconnects. */
+  attachRemoteScreenCanvas(canvas: HTMLCanvasElement | null): void;
   /** The current level of `source`, normalised 0..1 (0 when not connected). */
   level(source: CallLevelSource): number;
   /** What the peer's audio did on this side, when the client reports it. */
@@ -134,6 +149,10 @@ export function createCallController(
   let remoteCanvas: HTMLCanvasElement | null = null;
   /** Serialises camera changes so a quick double toggle cannot interleave. */
   let cameraQueue: Promise<void> = Promise.resolve();
+  let screenWanted = false;
+  /** Bumped by every start, stop and new call, so a late picker result is dropped. */
+  let screenTurn = 0;
+  let remoteScreenCanvas: HTMLCanvasElement | null = null;
 
   const set = (patch: Partial<CallSnapshot>) => {
     snapshot = { ...snapshot, ...patch };
@@ -146,9 +165,19 @@ export function createCallController(
   function teardown(keepMedia = false): void {
     run?.abort();
     run = undefined;
+    if (!keepMedia) {
+      screenWanted = false;
+      screenTurn += 1;
+    }
     const cleared = keepMedia
-      ? { remoteCamera: false }
-      : { cameraOn: false, localPreview: undefined, remoteCamera: false };
+      ? { remoteCamera: false, remoteScreen: false }
+      : {
+          cameraOn: false,
+          localPreview: undefined,
+          remoteCamera: false,
+          sharing: false,
+          remoteScreen: false,
+        };
     if (Object.entries(cleared).some(([k, v]) => snapshot[k as keyof CallSnapshot] !== v)) {
       set(cleared);
     }
@@ -218,6 +247,16 @@ export function createCallController(
           cameraWanted = false;
           cameraFailed(error);
         },
+        onPeerScreen: (on) => {
+          if (signal.aborted) return;
+          set({ remoteScreen: on });
+        },
+        onScreenEnded: (error) => {
+          if (signal.aborted) return;
+          screenWanted = false;
+          if (error) screenFailed(error);
+          else set({ sharing: false });
+        },
         onClosed: (reason) => {
           if (signal.aborted) return;
           if (connection) void dropped(reason, signal);
@@ -243,7 +282,12 @@ export function createCallController(
     connection = next;
     next.setMuted(muted);
     next.setRemoteCanvas?.(remoteCanvas);
+    next.setRemoteScreenCanvas?.(remoteScreenCanvas);
+    // Stopped while this connection was being opened: it must not keep sharing.
+    if (!screenWanted && next.sharing) void next.setScreen?.(false);
+    screenWanted &&= next.sharing === true;
     set({
+      sharing: screenWanted,
       state: peerEarly ? "live" : "waiting-peer",
       transport: next.transport,
       error: undefined,
@@ -292,7 +336,7 @@ export function createCallController(
     let last = cause;
     for (let attempt = 1; attempt <= attempts && !FINAL.has(last.code); attempt++) {
       if (signal.aborted) return;
-      set({ state: "reconnecting", reconnects: snapshot.reconnects + 1 });
+      set({ state: "reconnecting", remoteScreen: false, reconnects: snapshot.reconnects + 1 });
       await sleep(delayMs * attempt, signal);
       if (signal.aborted) return;
       try {
@@ -336,6 +380,51 @@ export function createCallController(
     return cameraQueue;
   }
 
+  function screenFailed(error: CallError): void {
+    screenWanted = false;
+    set({ sharing: false, screenError: error });
+    options.onScreenError?.(error);
+  }
+
+  /** Not queued and no `await` before `setScreen`: the picker must open inside the click. */
+  async function startScreenShare(): Promise<void> {
+    const open = connection;
+    if (!open?.setScreen || screenWanted) return;
+    if (!open.screenAllowed) {
+      screenFailed({
+        code: "screen-unavailable",
+        message: "the credentials carry no `screen` to share a screen as",
+      });
+      return;
+    }
+    screenWanted = true;
+    screenTurn += 1;
+    const turn = screenTurn;
+    const picked = open.setScreen(true, { audio: options.screenAudio === true });
+    set({ screenError: undefined });
+    try {
+      await picked;
+    } catch (cause) {
+      // Stopped or hung up meanwhile: nothing to report. A dropped link is.
+      if (turn === screenTurn && (screenWanted || connection !== open))
+        screenFailed(toError(cause, "screen-unavailable"));
+      return;
+    }
+    if (screenWanted && connection === open) set({ sharing: true });
+  }
+
+  async function stopScreenShare(): Promise<void> {
+    screenWanted = false;
+    screenTurn += 1;
+    media?.stopScreen?.();
+    if (snapshot.sharing) set({ sharing: false });
+    try {
+      await connection?.setScreen?.(false);
+    } catch {
+      // already stopped
+    }
+  }
+
   async function setCamera(on: boolean): Promise<void> {
     cameraWanted = on;
     if (!connection) {
@@ -361,6 +450,7 @@ export function createCallController(
     async join() {
       if (active()) return;
       teardown();
+      screenWanted = false;
       const controller = new AbortController();
       run = controller;
       snapshot = { ...INITIAL, muted, cameraOn: cameraWanted };
@@ -384,6 +474,12 @@ export function createCallController(
     attachRemoteCanvas(canvas) {
       remoteCanvas = canvas;
       connection?.setRemoteCanvas?.(canvas);
+    },
+    startScreenShare,
+    stopScreenShare,
+    attachRemoteScreenCanvas(canvas) {
+      remoteScreenCanvas = canvas;
+      connection?.setRemoteScreenCanvas?.(canvas);
     },
     playoutStats() {
       return connection?.playoutStats?.();

@@ -8,8 +8,14 @@ import type {
 
 export class FakeMedia implements CallMedia {
   released = false;
+  /** A screen capture is held, as the browser client keeps one across a reconnect. */
+  screen = false;
   release() {
     this.released = true;
+    this.screen = false;
+  }
+  stopScreen() {
+    this.screen = false;
   }
 }
 
@@ -24,7 +30,37 @@ export class FakeCallConnection implements CallConnection {
     readonly credentials: CallCredentials,
     readonly handlers: CallHandlers,
     readonly media: FakeMedia,
-  ) {}
+  ) {
+    this.sharing = media.screen && Boolean(credentials.screen);
+  }
+  sharing: boolean;
+  get screenAllowed() {
+    return Boolean(this.credentials.screen);
+  }
+  /** Calls of `setScreen`, in order. */
+  screenCalls: { on: boolean; audio: boolean }[] = [];
+  /** Rejects the next `setScreen(true)` with this error. */
+  screenFailure: Error | undefined;
+  /** Holds the next `setScreen(true)`, as an open picker does. */
+  picker: Promise<void> | undefined;
+  screenCanvas: HTMLCanvasElement | null | undefined;
+  async setScreen(on: boolean, options?: { audio?: boolean }) {
+    this.screenCalls.push({ on, audio: options?.audio === true });
+    if (!on) {
+      this.sharing = false;
+      this.media.screen = false;
+      return;
+    }
+    if (this.picker) await this.picker;
+    const failure = this.screenFailure;
+    this.screenFailure = undefined;
+    if (failure) throw failure;
+    this.sharing = true;
+    this.media.screen = true;
+  }
+  setRemoteScreenCanvas(canvas: HTMLCanvasElement | null) {
+    this.screenCanvas = canvas;
+  }
   setMuted(muted: boolean) {
     this.muted = muted;
   }

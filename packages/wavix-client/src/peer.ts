@@ -2,7 +2,10 @@ import { CameraSlot } from "./camera-slot";
 import type { LocalBroadcast } from "./local";
 import type { MicPublisher } from "./mic";
 import { RemoteParticipant } from "./participant";
+import { PeerScreen } from "./peer-screen";
 import type { PlayoutStats, RemoteAudioOptions } from "./playback";
+import { screenName } from "./screen";
+import { type ScreenShareOptions, ScreenSlot } from "./screen-slot";
 import type { Session } from "./session";
 import { attempt, rms, under } from "./util";
 import type { VideoStats } from "./video-playback";
@@ -35,6 +38,18 @@ export interface PeerCallOptions {
   onCameraError?: (error: Error) => void;
   /** The peer's video decoder failed: its picture stops. The call goes on. */
   onVideoError?: (error: Error) => void;
+  /**
+   * Also watch the peer's screen (`<root>/<peer>-screen`): draw it on
+   * `setRemoteScreenCanvas` and play its sound. Default false. The tokens must
+   * let this side subscribe to it.
+   */
+  peerScreen?: boolean;
+  /** The peer's screen went on or off (needs `peerScreen`). */
+  onRemoteScreen?: (on: boolean) => void;
+  /** The browser's own "stop sharing" ended this side's screen share (it is already stopped). */
+  onScreenEnded?: () => void;
+  /** This side's screen capture or encoder failed: it no longer shares. The call goes on. */
+  onScreenError?: (error: Error) => void;
 }
 
 /**
@@ -53,6 +68,9 @@ export interface PeerCallOptions {
  * stream as the `video` track (and says so in the catalog), `stopCamera` ends
  * it, and the peer's picture is drawn on the canvas given to
  * `setRemoteCanvas` while its catalog lists a camera.
+ *
+ * A screen share is optional too: `startScreenShare` publishes a capture as its
+ * own broadcast, `<root>/<me>-screen`, and `peerScreen` watches the peer's.
  */
 export class PeerCall {
   readonly #session: PeerSession;
@@ -63,6 +81,8 @@ export class PeerCall {
   readonly #block: Float32Array<ArrayBuffer>;
   readonly #local: Pick<LocalBroadcast, "publishCamera">;
   readonly #camera = new CameraSlot();
+  readonly #screen = new ScreenSlot();
+  readonly #peerScreen: PeerScreen | undefined;
   #participant: RemoteParticipant | undefined;
   #canvas: HTMLCanvasElement | undefined;
   #closed = false;
@@ -84,6 +104,16 @@ export class PeerCall {
     this.#meter = options.captureContext.createMediaStreamSource(options.stream);
     this.#meter.connect(this.#analyser);
     this.#block = new Float32Array(this.#analyser.fftSize);
+    if (options.peerScreen) {
+      this.#peerScreen = new PeerScreen({
+        session,
+        path: under(options.root, screenName(options.peer)),
+        playoutContext: options.playoutContext,
+        onScreen: options.onRemoteScreen,
+        onError: options.onVideoError,
+      });
+      void this.#peerScreen.watch();
+    }
   }
 
   /** Publishes the microphone as `<root>/<me>`. Does not wait for the peer. */
@@ -210,6 +240,43 @@ export class PeerCall {
     return this.#camera.on;
   }
 
+  /**
+   * Shares a screen as its own broadcast `<root>/<me>-screen`, beside the
+   * microphone and camera (which keep going). A second call replaces the first.
+   * Rejects with whatever the encoder throws (`UnsupportedBrowserError`),
+   * leaving the call as it was. The caller owns the stream and stops its
+   * tracks.
+   */
+  async startScreenShare(share: ScreenShareOptions): Promise<void> {
+    if (this.#closed) return;
+    await this.#screen.start(
+      () => this.#session.publish(under(this.#options.root, screenName(this.#options.me))),
+      share,
+      { onEnded: this.#options.onScreenEnded, onError: this.#options.onScreenError },
+      () => this.#closed,
+    );
+  }
+
+  /** Stops sharing the screen; its broadcast stays announced for the next share. */
+  stopScreenShare(): void {
+    this.#screen.stop();
+  }
+
+  /** Whether this side shares its screen right now. */
+  get sharing(): boolean {
+    return this.#screen.on;
+  }
+
+  /** Whether the peer shares a screen right now (needs `peerScreen`). */
+  get remoteScreen(): boolean {
+    return this.#peerScreen?.on ?? false;
+  }
+
+  /** Draws the peer's shared screen on `canvas` while it is on (`null` stops drawing). */
+  setRemoteScreenCanvas(canvas: HTMLCanvasElement | null): void {
+    this.#peerScreen?.setCanvas(canvas);
+  }
+
   /** Calls `listener` once when the peer's broadcast goes away (not when this side closes). */
   onPeerLeft(listener: () => void): void {
     this.#leftListeners.add(listener);
@@ -243,6 +310,8 @@ export class PeerCall {
     this.#leftListeners.clear();
     attempt([
       () => this.#camera.stop(),
+      () => this.#screen.close(),
+      () => this.#peerScreen?.close(),
       () => this.#participant?.close(),
       () => this.#mic.stop(),
       () => this.#meter.disconnect(),

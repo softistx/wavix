@@ -1,6 +1,7 @@
 import {
   assertBrowserSupport,
   type ConnectOptions,
+  captureScreen,
   PeerCall,
   type PeerSession,
   Session,
@@ -17,6 +18,12 @@ import {
   CallSessionError,
 } from "./call-types";
 import { type CameraFailure, encodeFailure, openCamera, previewOf } from "./camera-capture";
+import {
+  captureFailure,
+  type ScreenFailure,
+  screenEncodeFailure,
+  stopTracks,
+} from "./screen-capture";
 import { VoiceSessionError } from "./types";
 
 export interface CallBrowserClientOptions {
@@ -38,15 +45,25 @@ export interface CallBrowserClientDeps {
 const failure: CameraFailure = (code, message, cause) =>
   new CallSessionError(code, message, { cause });
 
-/** The microphone, the camera when on, and the two audio contexts, kept across reconnects. */
+const screenFailure: ScreenFailure = (code, message, cause) =>
+  new CallSessionError(code, message, { cause });
+
+/** The microphone, the camera and the screen when on, and the two audio contexts, kept across reconnects. */
 class BrowserMedia implements CallMedia {
   #released = false;
   /** The camera stream while the camera is on; it outlives a reconnect. */
   camera: MediaStream | undefined;
+  /** The screen capture while it is shared; it outlives a reconnect. */
+  screen: MediaStream | undefined;
   stopCamera(): void {
     const stream = this.camera;
     this.camera = undefined;
-    if (stream) for (const track of stream.getTracks()) track.stop();
+    stopTracks(stream);
+  }
+  stopScreen(): void {
+    const stream = this.screen;
+    this.screen = undefined;
+    stopTracks(stream);
   }
   constructor(
     readonly stream: MediaStream,
@@ -57,6 +74,7 @@ class BrowserMedia implements CallMedia {
     this.#released = true;
     runAll([
       () => this.stopCamera(),
+      () => this.stopScreen(),
       () => {
         for (const track of this.stream.getTracks()) track.stop();
       },
@@ -198,6 +216,25 @@ async function open(
       onVideoError: () => {
         // A decoding failure only blanks the other person's picture; audio goes on.
       },
+      // Without `screen` in the credentials, the call has no screens either way.
+      peerScreen: Boolean(credentials.screen),
+      onRemoteScreen: (on) => {
+        if (!closing) handlers.onPeerScreen?.(on);
+      },
+      onScreenEnded: () => {
+        if (closing) return;
+        media.stopScreen();
+        handlers.onScreenEnded?.();
+      },
+      onScreenError: (cause) => {
+        if (closing) return;
+        media.stopScreen();
+        handlers.onScreenEnded?.(
+          new CallSessionError("screen-unavailable", `the screen share failed: ${message(cause)}`, {
+            cause,
+          }),
+        );
+      },
       onPlayoutError: (cause) => {
         if (!closing) {
           handlers.onClosed(new Error(`the audio decoder failed: ${message(cause)}`, { cause }));
@@ -232,6 +269,18 @@ async function open(
     },
   );
 
+  const share = async (stream: MediaStream, audio: boolean) => {
+    try {
+      await call.startScreenShare({ stream, audio, captureContext: media.contexts.capture });
+    } catch (cause) {
+      media.stopScreen();
+      throw screenEncodeFailure(cause, screenFailure, asCallError);
+    }
+  };
+  await resumeScreen(media, credentials, share, handlers);
+  /** Bumped by every start and stop, so a capture picked too late is dropped. */
+  let turn = 0;
+
   return {
     transport: session.info,
     media,
@@ -257,6 +306,45 @@ async function open(
     },
     localPreview: () => previewOf(media.camera),
     setRemoteCanvas: (canvas) => call.setRemoteCanvas(canvas),
+    get sharing() {
+      return call.sharing;
+    },
+    screenAllowed: Boolean(credentials.screen),
+    setScreen: async (on, screen) => {
+      turn += 1;
+      if (!on) {
+        call.stopScreenShare();
+        media.stopScreen();
+        return;
+      }
+      if (!credentials.screen) {
+        throw new CallSessionError(
+          "screen-unavailable",
+          "the credentials carry no `screen` to share a screen as",
+        );
+      }
+      if (call.sharing) return;
+      const asked = turn;
+      let stream: MediaStream;
+      try {
+        // Nothing is awaited before this: the picker opens inside the caller's click.
+        stream = await captureScreen({ audio: screen?.audio === true });
+      } catch (cause) {
+        throw captureFailure(cause, screenFailure, asCallError);
+      }
+      if (asked !== turn || closing) {
+        stopTracks(stream);
+        if (asked !== turn) return;
+        throw new CallSessionError(
+          "screen-unavailable",
+          "the link was lost while picking a screen",
+        );
+      }
+      media.screen = stream;
+      // The capture's audio is published only when it was asked for, so it has none otherwise.
+      await share(stream, screen?.audio === true);
+    },
+    setRemoteScreenCanvas: (canvas) => call.setRemoteScreenCanvas(canvas),
     close: (keepMedia = false) => {
       closing = true;
       runAll([
@@ -266,6 +354,39 @@ async function open(
       ]);
     },
   };
+}
+
+/** A share that was on when the link dropped goes on over the new connection, or says why not. */
+async function resumeScreen(
+  media: BrowserMedia,
+  credentials: CallCredentials,
+  share: (stream: MediaStream, audio: boolean) => Promise<void>,
+  handlers: CallHandlers,
+): Promise<void> {
+  const stream = media.screen;
+  if (!stream) return;
+  // The browser's "stop sharing" while there was no connection to hear it.
+  if (stream.getVideoTracks()[0]?.readyState === "ended") {
+    media.stopScreen();
+    handlers.onScreenEnded?.();
+    return;
+  }
+  if (!credentials.screen) {
+    media.stopScreen();
+    handlers.onScreenEnded?.(
+      new CallSessionError("screen-unavailable", "the new credentials carry no `screen`"),
+    );
+    return;
+  }
+  try {
+    await share(stream, stream.getAudioTracks().length > 0);
+  } catch (cause) {
+    handlers.onScreenEnded?.(
+      cause instanceof CallSessionError
+        ? cause
+        : new CallSessionError("screen-unavailable", message(cause), { cause }),
+    );
+  }
 }
 
 function message(cause: unknown): string {

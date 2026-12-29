@@ -1,11 +1,10 @@
 import type { Limits } from "./claims";
 import type { Minter, TransportTokens } from "./minter";
+import { SCREEN_SUFFIX } from "./screen";
 
 const ID = /^[A-Za-z0-9._:@-]{1,60}$/;
 /** A token holds at most 32 patterns per list; a listened id takes two when screens are covered. */
 const MAX_PATTERNS = 32;
-/** The suffix of a participant's screen broadcast: `u-<me>-screen`. */
-const SCREEN_SUFFIX = "-screen";
 
 /** The room of a large session: `r-<roomId>`. */
 export function roomName(roomId: string): string {
