@@ -94,3 +94,28 @@ describe("mintCallTokens", () => {
     }
   });
 });
+
+describe("mintCallTokens with screen", () => {
+  test("adds my screen to what I publish and the peer's to what I watch", async () => {
+    const a = await mintCallTokens(minter, {
+      callId: "k9",
+      me: "alice",
+      peer: "bob",
+      screen: true,
+    });
+    expect(a.screenSelf).toBe("u-alice-screen");
+    const claims = await claimsOf(a.webtransport);
+    expect(claims.pubs).toEqual(["u-alice", "u-alice-screen"]);
+    expect(claims.subs).toEqual(["u-bob", "u-bob-screen"]);
+  });
+
+  test("without it there is no screen name", async () => {
+    const a = await mintCallTokens(minter, { callId: "k9", me: "alice", peer: "bob" });
+    expect(a.screenSelf).toBeUndefined();
+  });
+
+  test("refuses an id that would collide with a screen name", async () => {
+    const input = { callId: "k9", me: "alice", peer: "bob-screen", screen: true };
+    await expect(mintCallTokens(minter, input)).rejects.toThrow("-screen");
+  });
+});

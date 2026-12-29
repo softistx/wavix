@@ -4,7 +4,6 @@ import {
   captureScreen,
   RoomCall,
   type RoomSession,
-  ScreenShareError,
   Session,
   UnsupportedBrowserError,
 } from "@softistx/wavix-client";
@@ -20,6 +19,12 @@ import {
   type RoomMedia,
   RoomSessionError,
 } from "./room-types";
+import {
+  captureFailure,
+  type ScreenFailure,
+  screenEncodeFailure,
+  stopTracks,
+} from "./screen-capture";
 import { VoiceSessionError } from "./types";
 
 export interface RoomBrowserClientOptions {
@@ -50,11 +55,7 @@ class BrowserMedia implements RoomMedia {
   stopScreen(): void {
     const stream = this.screenStream;
     this.screenStream = undefined;
-    runAll([
-      () => {
-        for (const track of stream?.getTracks() ?? []) track.stop();
-      },
-    ]);
+    stopTracks(stream);
   }
   stopCamera(): void {
     const stream = this.cameraStream;
@@ -92,13 +93,8 @@ const SHARED_CODES: ReadonlySet<string> = new Set<RoomErrorCode>([
 const cameraFailure: CameraFailure = (code, message, cause) =>
   new RoomSessionError(code, message, { cause });
 
-/** Maps a capture failure onto the room's codes (`screen-denied`, `screen-unavailable`). */
-function asScreenError(cause: unknown): unknown {
-  if (cause instanceof ScreenShareError) {
-    return new RoomSessionError(cause.code, cause.message, { cause });
-  }
-  return asRoomError(cause);
-}
+const screenFailure: ScreenFailure = (code, message, cause) =>
+  new RoomSessionError(code, message, { cause });
 
 function asRoomError(cause: unknown): unknown {
   const mapped = asVoiceError(cause);
@@ -149,7 +145,7 @@ export function createRoomClient(
           try {
             media.screenStream = await captureScreen({ audio: request.screenAudio });
           } catch (cause) {
-            throw asScreenError(cause);
+            throw captureFailure(cause, screenFailure, asRoomError);
           }
         }
         signal.throwIfAborted();
@@ -303,13 +299,7 @@ async function open(
     } catch (cause) {
       closing = true;
       runAll([() => room.close()]);
-      throw cause instanceof UnsupportedBrowserError
-        ? asRoomError(cause)
-        : new RoomSessionError(
-            "screen-unavailable",
-            `cannot encode the screen: ${message(cause)}`,
-            { cause },
-          );
+      throw screenEncodeFailure(cause, screenFailure, asRoomError);
     }
   };
   if (screen && media.screenStream) await startScreen(media.screenStream);
@@ -379,7 +369,7 @@ async function open(
       try {
         stream = media.screenStream ?? (await captureScreen({ audio: request.screenAudio }));
       } catch (cause) {
-        throw asScreenError(cause);
+        throw captureFailure(cause, screenFailure, asRoomError);
       }
       media.screenStream = stream;
       try {
@@ -390,13 +380,7 @@ async function open(
         });
       } catch (cause) {
         media.stopScreen();
-        throw cause instanceof UnsupportedBrowserError
-          ? asRoomError(cause)
-          : new RoomSessionError(
-              "screen-unavailable",
-              `cannot encode the screen: ${message(cause)}`,
-              { cause },
-            );
+        throw screenEncodeFailure(cause, screenFailure, asRoomError);
       }
     },
     setSubscriptions: (names) => {

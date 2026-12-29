@@ -16,6 +16,17 @@ export interface Call extends CallSnapshot {
   toggleCamera(): Promise<void>;
   /** Pass to `<canvas ref={call.remoteVideoRef} />`: the other person's camera is drawn there. */
   remoteVideoRef: (canvas: HTMLCanvasElement | null) => void;
+  /**
+   * Shares this person's screen as its own broadcast (`<me>-screen`), beside
+   * the microphone and camera. Shows the browser's picker, so call it from a
+   * click. Needs `screen` in the credentials and this side in the room
+   * (`waiting-peer` or `live`). A failure sets `screenError`; the call goes on.
+   */
+  startScreenShare(): Promise<void>;
+  /** Stops sharing the screen. The microphone, camera and call go on. */
+  stopScreenShare(): Promise<void>;
+  /** Pass to `<canvas ref={call.remoteScreenRef} />`: the other person's screen is drawn there. */
+  remoteScreenRef: (canvas: HTMLCanvasElement | null) => void;
   /** This person's microphone level, 0 to 1, refreshed every animation frame while in the room. */
   localLevel: number;
   /** The other person's voice level, 0 to 1. */
@@ -59,6 +70,10 @@ export function useCall(options: CallOptions): Call {
     (canvas: HTMLCanvasElement | null) => controller.attachRemoteCanvas(canvas),
     [controller],
   );
+  const remoteScreenRef = useCallback(
+    (canvas: HTMLCanvasElement | null) => controller.attachRemoteScreenCanvas(canvas),
+    [controller],
+  );
   const reader = useMemo(() => levelReader(controller), [controller]);
   const enabled = IN_THE_ROOM.has(snapshot.state);
   const localLevel = useAudioLevel("mic", { session: reader, enabled });
@@ -74,10 +89,13 @@ export function useCall(options: CallOptions): Call {
       setCamera: controller.setCamera,
       toggleCamera: controller.toggleCamera,
       remoteVideoRef,
+      startScreenShare: controller.startScreenShare,
+      stopScreenShare: controller.stopScreenShare,
+      remoteScreenRef,
       localLevel,
       remoteLevel,
     }),
-    [snapshot, controller, remoteVideoRef, localLevel, remoteLevel],
+    [snapshot, controller, remoteVideoRef, remoteScreenRef, localLevel, remoteLevel],
   );
 }
 

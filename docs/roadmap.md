@@ -77,6 +77,11 @@ participants; the agent joins only as an explicit participant.
 
 ## Shipped
 
+- **Screen share in a call** — either person of a one-to-one call shares their
+  screen with `useCall` (`startScreenShare`, `stopScreenShare`, `sharing`,
+  `screenError`, `remoteScreen`, `remoteScreenRef`) or `PeerCall`, granted by
+  `screen: true` in `mintCallTokens`, beside the microphone and the camera
+  ([guide](guide/calls-between-people.md#sharing-a-screen)).
 - **Camera in a room** — a member of a room publishes their camera with
   `useRoom` (`startCamera`, `stopCamera`, `toggleCamera`, `cameraOn`,
   `localPreview`, `cameraError`) or `RoomCall.startCamera` / `stopCamera`, on the

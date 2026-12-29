@@ -203,7 +203,25 @@ A refused or missing camera sets `cameraError` (`camera-denied`,
 `camera-unavailable`; also passed to `onCameraError`) and the call goes on as an
 audio call. The relay's bitrate cap must allow video (see the relay README).
 
-`getCredentials` returns `{ url, token, certificateFingerprint?, root?, me, peer }`.
+### Screen share
+
+When your API mints both people with `mintCallTokens(minter, { ..., screen: true })`
+and returns `screen: tokens.screenSelf`, either side can share a screen:
+
+```tsx
+<button onClick={() => void call.startScreenShare()}>Share screen</button> {/* from the click */}
+<button onClick={() => void call.stopScreenShare()}>Stop</button>
+<canvas ref={call.remoteScreenRef} hidden={!call.remoteScreen} />
+```
+
+`sharing` says this side shares, `remoteScreen` that the other does. The browser's
+"stop sharing" ends it with no error; a failure sets `screenError`
+(`screen-denied`, `screen-unavailable`; also passed to `onScreenError`) and the
+call goes on. `screenAudio: true` also shares the tab's or system's sound. A share
+survives a reconnect. Without `screen` in the credentials nothing changes
+([guide](../../docs/guide/calls-between-people.md#sharing-a-screen)).
+
+`getCredentials` returns `{ url, token, certificateFingerprint?, root?, me, peer, screen? }`.
 `state` is `idle`, `connecting`, `waiting-peer`, `live`, `reconnecting`,
 `ended` or `error`. The first person in sits in `waiting-peer` (60 s by default,
 then `error` with code `peer-timeout`). When the other broadcast goes away the call

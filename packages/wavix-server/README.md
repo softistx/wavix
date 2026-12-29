@@ -201,6 +201,11 @@ const tokens = await mintCallTokens(minter, {
 ```
 
 Ids are 1 to 60 characters from `A-Z a-z 0-9 . _ : @ -`; `me` and `peer` must differ.
+
+`screen: true` also lets the person publish `u-<me>-screen` (`tokens.screenSelf`,
+return it as the `screen` of `useCall`'s credentials) and subscribe to
+`u-<peer>-screen`. Mint both people with it. A user id may then not end in
+`-screen`.
 Ringing, accepting and declining stay in your application.
 
 ## Mint a room's tokens
