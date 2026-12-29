@@ -1,5 +1,17 @@
 # @softistx/wavix-server
 
+## 0.6.0
+
+### Minor Changes
+
+- 89ba1ff: Screen sharing in one-to-one calls, as rooms have it.
+  
+  - `useCall` gains `startScreenShare()`, `stopScreenShare()`, `sharing`, `screenError`, `remoteScreen`, `remoteScreenRef`, the `onScreenError` and `screenAudio` options, and `CallCredentials.screen`.
+  - `PeerCall` gains `startScreenShare()`, `stopScreenShare()`, `sharing`, `remoteScreen`, `setRemoteScreenCanvas()` and the `peerScreen`, `onRemoteScreen`, `onScreenEnded` and `onScreenError` options.
+  - `mintCallTokens` takes `screen: true` and returns `screenSelf`. Mint both sides with it.
+  
+  Additive only: a call whose credentials carry no `screen` behaves as before.
+
 ## 0.5.0
 
 ### Minor Changes
