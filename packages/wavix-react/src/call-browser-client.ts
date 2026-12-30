@@ -7,7 +7,7 @@ import {
   Session,
   UnsupportedBrowserError,
 } from "@softistx/wavix-client";
-import { asVoiceError, type Contexts, createContexts, microphone, runAll } from "./browser-client";
+import { asVoiceError, type Contexts, createContexts, microphone, runAll } from "./browser-media";
 import {
   type CallClient,
   type CallConnection,
