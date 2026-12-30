@@ -1,5 +1,14 @@
 # @softistx/wavix-client
 
+## 0.6.1
+
+### Patch Changes
+
+- 35f1cc5: Works around a Chromium crash that killed the tab just after the relay closed a session ([#74](https://github.com/softistx/wavix/issues/74)). Measured on Chromium 161: 9 of 10 runs crashed before, 0 of 13 now. Chromium 160 gets the same workaround but was not run again.
+  
+  - The transport library's polling of `WebTransport.getStats()` triggers the crash. On Chromium the client now hides `getStats` on its own transport.
+  - The relay gets no bandwidth estimate from these browsers, as from Chrome 159. Other browsers, and the transports your application opens itself, are unchanged.
+
 ## 0.6.0
 
 ### Minor Changes
