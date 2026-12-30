@@ -9,8 +9,10 @@ import {
   type TransportTokens,
 } from "./race";
 import { RemoteBroadcast } from "./remote";
+import { StatsGuard } from "./stats-guard";
 
 const memory = new RaceMemory();
+const statsGuard = new StatsGuard();
 
 export interface ConnectOptions {
   /** The relay's https URL. */
@@ -70,23 +72,25 @@ export class Session {
       webTransportSupported: typeof WebTransport !== "undefined",
       memory,
     });
-    const connection = await Moq.Connection.connect({
-      url: plan.url,
-      websocket: {
-        enabled: plan.websocket.enabled,
-        url: plan.websocket.url,
-        delay: Moq.Time.Milli(plan.websocket.delay),
-      },
-      publish: publishOrigin.consume(),
-      consume: consumeOrigin,
-      ...(fingerprint
-        ? {
-            webtransport: {
-              serverCertificateHashes: [{ algorithm: "sha-256", value: hexToBytes(fingerprint) }],
-            },
-          }
-        : {}),
-    });
+    const connection = await statsGuard.run(plan.url, () =>
+      Moq.Connection.connect({
+        url: plan.url,
+        websocket: {
+          enabled: plan.websocket.enabled,
+          url: plan.websocket.url,
+          delay: Moq.Time.Milli(plan.websocket.delay),
+        },
+        publish: publishOrigin.consume(),
+        consume: consumeOrigin,
+        ...(fingerprint
+          ? {
+              webtransport: {
+                serverCertificateHashes: [{ algorithm: "sha-256", value: hexToBytes(fingerprint) }],
+              },
+            }
+          : {}),
+      }),
+    );
     const transport: TransportName = connection.transport;
     memory.remember(base, transport);
     const info: TransportInfo = {
