@@ -24,18 +24,16 @@
  * without publishing, so the guest subscribes to a broadcast that never
  * comes); SCREEN_CANVAS=1 (a screen canvas per peer, as `room.screenRef`);
  * CAMERA_OPTS=1 (camera constraints configured, the camera never started);
- * METERS=1 (the level meters read on every animation frame, as `useRoom`).
+ * METERS=1 (the level meters read on every animation frame, as `useRoom`);
+ * INIT (a script file run in the page before the client loads).
  *
- * Issue #74, as measured with CAMERA=both CANVAS=0 CLOSES=40 GAP_MS=300
- * RUNS=8: Chrome 159 never crashes; headless Chromium 160 and 161 crash the
- * renderer (SIGSEGV, null read on CrRendererMain) right after the relay ends
- * the session, in about half or more of the runs, and also with ENC_OUT=drop,
- * NO_MSTP, DGRAM=off and CANVAS=0, never with MODE=synthetic. Without a camera
- * this harness has not reproduced it (Chromium 161, CLOSES=1, 5 runs each:
- * HOST_PUBLISH=0 with GUEST=publish or listen, SCREEN_CANVAS=1 CAMERA_OPTS=1,
- * METERS=1, all 0 crashes), but a full React app crashed the same way on 161
- * with no camera on either side: the camera raises the odds, it is not
- * required. No wavix-client call precedes it: a Chromium regression, see
+ * Issue #74, as measured with CAMERA=both CANVAS=0 CLOSES=40 GAP_MS=300 on
+ * headless Chromium 161: the renderer crashed (SIGSEGV, null read on
+ * CrRendererMain) in 9 of 10 runs. @moq/net polls `getStats()` every 100 ms;
+ * with it hidden (`stats-guard.ts` in wavix-client), 0 of 13 full runs crashed,
+ * nor did a 14th cut short by its time limit after 39 closes. A bare
+ * WebTransport polled in a loop does not crash, so the exact Chromium fault is
+ * not known. Chrome 159 has no `getStats` and never crashed. See
  * docs/troubleshooting.md.
  */
 import { type ChildProcess, spawn } from "node:child_process";
@@ -224,6 +222,10 @@ try {
       await page.addInitScript(
         `Object.defineProperty(WebTransportDatagramDuplexStream.prototype, "maxDatagramSize", { get: () => 0 })`,
       );
+    }
+    if (process.env.INIT) {
+      // Bisection knob: any script file, run in the page before the client loads.
+      await page.addInitScript(await Bun.file(process.env.INIT).text());
     }
     if (process.env.ENC_OUT === "drop") {
       // Bisection knob: the camera's VideoEncoder still encodes, but its chunks never reach the transport.

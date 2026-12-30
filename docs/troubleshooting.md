@@ -187,21 +187,22 @@ first.
 
 ### The tab crashes ("Aw, Snap!", Playwright `Target crashed`) right after a close
 
-This is a Chromium regression, not a wavix fault
-([#74](https://github.com/softistx/wavix/issues/74)). Chromium 160 and 161 can
-crash the renderer (a null read in the page's main thread) a fraction of a
-second after the relay ends a WebTransport session. Chrome 159 does not crash.
-The crash comes before any wavix-client teardown call, so there is no ordering
-the client could change to avoid it.
+Upgrade `@softistx/wavix-client` to 0.6.1 or later
+([#74](https://github.com/softistx/wavix/issues/74)).
 
-A camera encoding with WebCodecs makes it much more likely, but it is not
-required: a full app crashed the same way on Chromium 161 with no camera on
-either side (a guest publishing its microphone, or not publishing at all, and a
-host publishing nothing). Leaving the camera off is not a workaround.
+Chromium 160 and 161 can crash the renderer (a null read in the page's main
+thread) a fraction of a second after the relay ends a session, with or without a
+camera. `WebTransport.getStats()` triggers it: the transport library calls it
+every 100 ms while the relay asks for bandwidth probes, and the crash is gone
+without it. Chrome 159 does not have the method. The exact Chromium fault is not
+known: polling `getStats()` on a bare WebTransport that the server closes does
+not crash.
 
-Until Chromium fixes it, run end-to-end tests that close a session on Chrome
-159. Reproduce it with `scripts/e2e-room-close-browser.ts`
-(`CAMERA=both CLOSES=40`).
+On Chromium the client now hides `getStats` on its own transport, so it sends
+the relay no bandwidth estimate, exactly as on Chrome 159. Nothing changes in
+other browsers, nor for a WebTransport your application opens itself.
+
+`scripts/e2e-room-close-browser.ts` (`CAMERA=both CLOSES=40`) checks it.
 
 ## Relay limits
 
