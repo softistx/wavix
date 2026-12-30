@@ -215,29 +215,33 @@ impl Manager {
             .connect(request)
             .await
             .map_err(|e| StartError::Connect(e.to_string()))?;
+        let parts = Parts {
+            vad,
+            stt,
+            brain,
+            tts,
+            context,
+            user,
+            metrics: self.metrics.clone(),
+        };
+        self.spawn_voice(reservation, link, parts);
+        Ok(id)
+    }
+
+    /// Hands the slot over to the task that runs the session and frees it.
+    fn spawn_voice(&self, reservation: Reservation, link: Link, parts: Parts) {
+        let id = reservation.id.clone();
         let stop = self.stop_signal(&id);
         let live = self.live.clone();
         let ended = self.ended.clone();
         let clock = self.clock.clone();
         let options = self.options;
-        let metrics = self.metrics.clone();
-        let task_id = id.clone();
         reservation.hand_over();
         tokio::spawn(async move {
-            let parts = Parts {
-                vad,
-                stt,
-                brain,
-                tts,
-                context,
-                user,
-                metrics,
-            };
             let reason = run(link, parts, clock, options, stop).await;
-            live.lock().expect("sessions lock").remove(&task_id);
-            record_end(&ended, task_id, reason);
+            live.lock().expect("sessions lock").remove(&id);
+            record_end(&ended, id, reason);
         });
-        Ok(id)
     }
 
     /// The brain and the voice a voice session asked for.
