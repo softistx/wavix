@@ -5,6 +5,7 @@ import {
   type RemoteBroadcast,
   UnsupportedBrowserError,
 } from "@softistx/wavix-client";
+import { connectOptionsOf, rootOf } from "./browser-dial";
 import { asVoiceError, type Contexts, message, rms, runAll } from "./browser-media";
 import type { BrowserClientDeps, BrowserClientOptions, SessionLike } from "./browser-session";
 import {
@@ -40,13 +41,7 @@ interface Opening {
 
 async function dial(deps: BrowserClientDeps, credentials: VoiceCredentials): Promise<SessionLike> {
   try {
-    return await deps.connect({
-      url: credentials.url,
-      ...(credentials.token ? { token: credentials.token } : {}),
-      ...(credentials.certificateFingerprint
-        ? { certificateFingerprint: credentials.certificateFingerprint }
-        : {}),
-    });
+    return await deps.connect(connectOptionsOf(credentials));
   } catch (cause) {
     throw new VoiceSessionError("connect-failed", `could not reach the relay: ${message(cause)}`, {
       cause,
@@ -63,9 +58,7 @@ export async function open(
   options: BrowserClientOptions,
 ): Promise<VoiceConnection> {
   const session = await dial(deps, credentials);
-  // The relay roots a session at the room it was dialled at, so names are
-  // relative to it: the default is "" and `credentials.root` only adds a prefix.
-  const root = (credentials.root ?? "").replace(/^\/+|\/+$/g, "");
+  const root = rootOf(credentials);
   const opening: Opening = {
     session,
     credentials,
