@@ -18,6 +18,8 @@ mod serve;
 
 /// Loads everything the configuration names, then serves until stopped.
 pub async fn run(args: impl Iterator<Item = String>) -> anyhow::Result<()> {
+    // First: a stop asked for at any point of the start-up must not kill the process.
+    let shutdown = serve::Shutdown::listen()?;
     let config = config::parse(args, &|n| std::env::var(n).ok())?;
     let secret = config::read_secret(&config.secret_file)?;
     rustls::crypto::aws_lc_rs::default_provider()
@@ -38,7 +40,7 @@ pub async fn run(args: impl Iterator<Item = String>) -> anyhow::Result<()> {
         listener.local_addr()?,
         config.max_sessions
     );
-    serve::until_stopped(listener, app, &manager).await
+    serve::until_stopped(listener, app, &manager, shutdown).await
 }
 
 /// The sessions, voice and transcribe, over one connection to the relay.

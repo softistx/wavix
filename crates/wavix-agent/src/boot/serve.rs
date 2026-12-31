@@ -6,11 +6,12 @@ use axum::Router;
 use tokio::net::TcpListener;
 use wavix_agent::manager::Manager;
 
-/// Serves `app` until a shutdown signal, then drains the sessions.
+/// Serves `app` until `shutdown` is requested, then drains the sessions.
 pub async fn until_stopped(
     listener: TcpListener,
     app: Router,
     manager: &Manager,
+    mut shutdown: Shutdown,
 ) -> anyhow::Result<()> {
     // Shutdown starts when the signal arrives, not once the server returns:
     // a request still in flight (a `POST /sessions` dialling the relay) keeps
@@ -35,7 +36,7 @@ pub async fn until_stopped(
                 Err(joined) => Err(anyhow::Error::from(joined)),
             };
         }
-        () = shutdown_signal() => {}
+        () = shutdown.requested() => {}
     }
     let _ = stop_serving.send(());
     // Sessions end on their own task: wait for them (bounded) so each room's
@@ -51,25 +52,39 @@ pub async fn until_stopped(
     server_result
 }
 
-/// Ctrl-C, or SIGTERM (what `docker stop` and a deploy send).
-async fn shutdown_signal() {
+/// Ctrl-C, or SIGTERM (what `docker stop` and a deploy send). Listening starts
+/// when this is made, not when it is first awaited, so a signal that arrives
+/// while the agent is still starting is kept and honoured once it serves.
+pub struct Shutdown {
     #[cfg(unix)]
-    {
+    term: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+}
+
+impl Shutdown {
+    #[cfg(unix)]
+    pub fn listen() -> std::io::Result<Self> {
         use tokio::signal::unix::{SignalKind, signal};
-        match signal(SignalKind::terminate()) {
-            Ok(mut term) => {
-                tokio::select! {
-                    _ = term.recv() => {}
-                    _ = tokio::signal::ctrl_c() => {}
-                }
-            }
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
-            }
-        }
+        Ok(Self {
+            term: signal(SignalKind::terminate())?,
+            interrupt: signal(SignalKind::interrupt())?,
+        })
     }
+
     #[cfg(not(unix))]
-    {
+    pub fn listen() -> std::io::Result<Self> {
+        Ok(Self {})
+    }
+
+    /// Waits for the first of the two.
+    async fn requested(&mut self) {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = self.term.recv() => {}
+            _ = self.interrupt.recv() => {}
+        }
+        #[cfg(not(unix))]
         let _ = tokio::signal::ctrl_c().await;
     }
 }
