@@ -28,11 +28,7 @@ export class BrowserMedia implements RoomMedia {
   stopCamera(): void {
     const stream = this.cameraStream;
     this.cameraStream = undefined;
-    runAll([
-      () => {
-        for (const track of stream?.getTracks() ?? []) track.stop();
-      },
-    ]);
+    stopTracks(stream);
   }
   release(): void {
     if (this.#released) return;
@@ -40,9 +36,7 @@ export class BrowserMedia implements RoomMedia {
     runAll([
       () => this.stopCamera(),
       () => this.stopScreen(),
-      () => {
-        for (const track of this.stream?.getTracks() ?? []) track.stop();
-      },
+      () => stopTracks(this.stream),
       () => this.contexts.playout.close(),
       () => this.contexts.capture.close(),
     ]);
@@ -119,7 +113,7 @@ export function discardAfterFailure(
   }
   if (!ownsMedia && request.microphone && media.stream && cause instanceof Error) {
     // Keep the contexts; a refused publish must not keep the microphone lit.
-    for (const track of media.stream.getTracks()) track.stop();
+    stopTracks(media.stream);
     media.stream = undefined;
   }
 }

@@ -8,6 +8,7 @@ import {
 import { connectOptionsOf, rootOf } from "./browser-dial";
 import { asVoiceError, type Contexts, message, rms, runAll } from "./browser-media";
 import type { BrowserClientDeps, BrowserClientOptions, SessionLike } from "./browser-session";
+import { stopTracks } from "./screen-capture";
 import {
   type VoiceConnection,
   type VoiceCredentials,
@@ -193,9 +194,7 @@ function connectionOf(
         () => mic?.stop(),
         () => meterSource.disconnect(),
         () => session.close(),
-        () => {
-          for (const track of stream.getTracks()) track.stop();
-        },
+        () => stopTracks(stream),
         () => contexts.playout.close(),
         () => contexts.capture.close(),
       ]);

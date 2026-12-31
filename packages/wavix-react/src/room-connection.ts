@@ -10,7 +10,7 @@ import {
   type RoomHandlers,
   RoomSessionError,
 } from "./room-types";
-import { captureFailure, screenEncodeFailure } from "./screen-capture";
+import { captureFailure, screenEncodeFailure, stopTracks } from "./screen-capture";
 
 /** Everything the steps of one `open` share. */
 export interface RoomOpening {
@@ -94,7 +94,7 @@ function cameraSwitch(
     const stream = media.cameraStream ?? (await openCamera(options.camera, cameraFailure));
     if (opening.closing) {
       // The room was left while the prompt was open: do not keep the camera lit.
-      for (const track of stream.getTracks()) track.stop();
+      stopTracks(stream);
       throw new RoomSessionError("camera-unavailable", "the room was left");
     }
     media.cameraStream = stream;

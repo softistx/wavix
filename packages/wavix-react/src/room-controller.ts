@@ -1,64 +1,16 @@
-import { screenName, screenOwner } from "@softistx/wavix-client";
+import { screenName } from "@softistx/wavix-client";
 import { normaliseLevel } from "./levels";
+import { fail, finish, open, teardown } from "./room-controller-connection";
+import { applyCamera, applyPublishing, applyScreen } from "./room-controller-devices";
 import {
-  type RoomClient,
-  type RoomConnection,
-  type RoomCredentials,
-  type RoomError,
-  type RoomErrorCode,
-  type RoomMedia,
-  type RoomOptions,
-  RoomSessionError,
-  type RoomSnapshot,
-} from "./room-types";
-
-const ACTIVE = new Set(["connecting", "live", "reconnecting"]);
-
-const INITIAL: RoomSnapshot = {
-  state: "idle",
-  publishing: false,
-  muted: false,
-  transport: undefined,
-  reconnects: 0,
-  error: undefined,
-  endReason: undefined,
-  subscriptions: [],
-  peers: [],
-  cameras: [],
-  screens: [],
-  sharing: false,
-  cameraOn: false,
-  localPreview: undefined,
-  cameraError: undefined,
-  screenError: undefined,
-  publishError: undefined,
-  subscribeErrors: {},
-};
-
-/** Codes a retry cannot fix. */
-const FINAL: ReadonlySet<RoomErrorCode> = new Set([
-  "mic-denied",
-  "mic-unavailable",
-  "unsupported-browser",
-  "publish-refused",
-  "screen-denied",
-  "camera-denied",
-]);
-
-const KNOWN: ReadonlySet<string> = new Set<RoomErrorCode>([
-  "get-credentials-failed",
-  "mic-denied",
-  "mic-unavailable",
-  "unsupported-browser",
-  "connect-failed",
-  "connection-lost",
-  "room-full",
-  "publish-refused",
-  "screen-denied",
-  "screen-unavailable",
-  "camera-denied",
-  "camera-unavailable",
-]);
+  active,
+  INITIAL,
+  initialRoomState,
+  type RoomControllerState,
+  toError,
+} from "./room-controller-state";
+import type { RoomClient, RoomOptions, RoomSnapshot } from "./room-types";
+import { set, subscribe } from "./session-store";
 
 export interface RoomController {
   getSnapshot(): RoomSnapshot;
@@ -112,32 +64,53 @@ export interface RoomController {
   release(): void;
 }
 
-function toError(cause: unknown, fallback: RoomErrorCode): RoomError {
-  if (cause instanceof RoomSessionError) return { code: cause.code, message: cause.message };
-  const message = cause instanceof Error ? cause.message : String(cause);
-  const code = (cause as { code?: unknown } | null)?.code;
-  return {
-    code: typeof code === "string" && KNOWN.has(code) ? (code as RoomErrorCode) : fallback,
-    message,
-  };
+async function join(state: RoomControllerState): Promise<void> {
+  if (active(state)) return;
+  teardown(state);
+  const controller = new AbortController();
+  state.run = controller;
+  state.snapshot = { ...INITIAL, muted: state.muted, subscriptions: state.wanted };
+  state.previous = undefined;
+  state.wantPublish = false;
+  state.wantScreen = false;
+  state.wantCamera = false;
+  set(state, { state: "connecting" });
+  try {
+    await open(state, controller.signal, false, { publish: false, screen: false, camera: false });
+  } catch (error) {
+    if (controller.signal.aborted) return;
+    fail(state, toError(error, "connect-failed"));
+  }
 }
 
-const sleep = (ms: number, signal: AbortSignal) =>
-  new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    signal.addEventListener(
-      "abort",
-      () => {
-        clearTimeout(timer);
-        resolve();
-      },
-      { once: true },
-    );
-  });
+async function setCamera(state: RoomControllerState, on: boolean): Promise<void> {
+  if (!active(state)) return;
+  state.wantCamera = on;
+  await applyCamera(state);
+}
 
-const without = (names: readonly string[], name: string) => names.filter((n) => n !== name);
-const withName = (names: readonly string[], name: string) =>
-  names.includes(name) ? names : [...names, name];
+function setMuted(state: RoomControllerState, value: boolean): void {
+  state.muted = value;
+  state.connection?.setMuted(value);
+  if (state.snapshot.muted !== value) set(state, { muted: value });
+}
+
+function attachCanvas(
+  state: RoomControllerState,
+  name: string,
+  canvas: HTMLCanvasElement | null,
+): void {
+  if (canvas) state.canvases.set(name, canvas);
+  else state.canvases.delete(name);
+  state.connection?.setCanvas(name, canvas);
+}
+
+function levels(state: RoomControllerState): Map<string, number> {
+  const out = new Map<string, number>();
+  if (!state.connection) return out;
+  for (const [name, level] of state.connection.levels()) out.set(name, normaliseLevel(level));
+  return out;
+}
 
 /**
  * The room's state machine, free of React: `useRoom` subscribes to it.
@@ -147,470 +120,48 @@ export function createRoomController(
   initial: RoomOptions,
   defaultClient: () => RoomClient,
 ): RoomController {
-  let options = initial;
-  let snapshot = INITIAL;
-  const listeners = new Set<() => void>();
-  let connection: RoomConnection | undefined;
-  let media: RoomMedia | undefined;
-  let run: AbortController | undefined;
-  let muted = false;
-  let wantPublish = false;
-  let wantScreen = false;
-  let wantCamera = false;
-  let wanted: readonly string[] = [];
-  let previous: RoomCredentials | undefined;
-  const canvases = new Map<string, HTMLCanvasElement>();
-  /** Serialises publish changes so a quick double toggle cannot interleave. */
-  let publishQueue: Promise<void> = Promise.resolve();
-
-  const set = (patch: Partial<RoomSnapshot>) => {
-    snapshot = { ...snapshot, ...patch };
-    for (const listener of listeners) listener();
-  };
-  const active = () => ACTIVE.has(snapshot.state);
-
-  function teardown(keepMedia = false): void {
-    run?.abort();
-    run = undefined;
-    const open = connection;
-    connection = undefined;
-    open?.close(keepMedia);
-    if (!keepMedia) {
-      media?.release();
-      media = undefined;
-    }
-  }
-
-  /** What a closed or lost connection leaves behind. */
-  const gone = {
-    publishing: false,
-    sharing: false,
-    cameraOn: false,
-    localPreview: undefined,
-    peers: [],
-    cameras: [],
-    screens: [],
-  } as const;
-
-  function fail(error: RoomError): void {
-    teardown();
-    set({ ...gone, state: "error", error });
-    options.onError?.(error);
-  }
-
-  function finish(endReason: RoomSnapshot["endReason"]): void {
-    teardown();
-    set({ ...gone, state: "ended", endReason });
-    if (endReason) options.onEnded?.(endReason);
-  }
-
-  /** One connection attempt; resolves once the connection is open, or throws the failure. */
-  async function open(
-    signal: AbortSignal,
-    reconnect: boolean,
-    publish: boolean,
-    screen: boolean,
-    camera: boolean,
-  ): Promise<void> {
-    const client = options.client ?? defaultClient();
-    const getCredentials = async (): Promise<RoomCredentials> => {
-      try {
-        const next = await options.getCredentials({
-          publish: publish || camera,
-          camera,
-          screen,
-          reconnect,
-          previous,
-        });
-        previous = next;
-        return next;
-      } catch (cause) {
-        throw new RoomSessionError(
-          "get-credentials-failed",
-          toError(cause, "get-credentials-failed").message,
-          { cause },
-        );
-      }
-    };
-    let early: { reason: Error | null } | undefined;
-    const next = await client.connect(
-      getCredentials,
-      {
-        signal,
-        onPeerJoined: (name) => {
-          // A screen broadcast is not a participant: it shows in `screens`.
-          if (!signal.aborted && screenOwner(name) === undefined)
-            set({ peers: withName(snapshot.peers, name) });
-        },
-        onPeerLeft: (name) => {
-          if (signal.aborted) return;
-          const owner = screenOwner(name);
-          if (owner !== undefined) set({ screens: without(snapshot.screens, owner) });
-          else
-            set({ peers: without(snapshot.peers, name), cameras: without(snapshot.cameras, name) });
-        },
-        onPeerScreen: (name, on) => {
-          if (signal.aborted) return;
-          set({ screens: on ? withName(snapshot.screens, name) : without(snapshot.screens, name) });
-        },
-        onScreenEnded: (error) => {
-          if (signal.aborted) return;
-          wantScreen = false;
-          set(error ? { sharing: false, screenError: error } : { sharing: false });
-          if (error) options.onScreenError?.(error);
-        },
-        onPeerCamera: (name, on) => {
-          if (signal.aborted) return;
-          set({ cameras: on ? withName(snapshot.cameras, name) : without(snapshot.cameras, name) });
-        },
-        onCameraEnded: (error) => {
-          if (signal.aborted) return;
-          wantCamera = false;
-          cameraFailed(error);
-        },
-        onSubscribeError: (name, error) => {
-          if (signal.aborted) return;
-          set({ subscribeErrors: { ...snapshot.subscribeErrors, [name]: error } });
-        },
-        onClosed: (reason) => {
-          if (signal.aborted) return;
-          if (connection) void dropped(reason, signal);
-          else early = { reason };
-        },
-      },
-      {
-        publish: publish || camera,
-        microphone: publish,
-        camera,
-        screen,
-        screenAudio: options.screenAudio ?? false,
-        ...(media ? { reuse: media } : {}),
-      },
-    );
-    media = next.media;
-    if (signal.aborted) {
-      next.close();
-      media = undefined;
-      return;
-    }
-    if (early) {
-      next.close(true);
-      throw new RoomSessionError(
-        "connection-lost",
-        early.reason?.message || "the connection dropped while opening",
-      );
-    }
-    connection = next;
-    next.setMuted(muted);
-    for (const [name, canvas] of canvases) next.setCanvas(name, canvas);
-    next.setSubscriptions(wanted);
-    set({
-      state: "live",
-      transport: next.transport,
-      error: undefined,
-      publishing: next.publishing,
-      sharing: next.sharing,
-      cameraOn: next.cameraOn ?? false,
-      localPreview: next.cameraOn ? next.localPreview?.() : undefined,
-      peers: [],
-      cameras: [],
-      screens: [],
-    });
-  }
-
-  async function dropped(reason: Error | null, signal: AbortSignal): Promise<void> {
-    const lost = connection;
-    connection = undefined;
-    lost?.close(true);
-    if (reason === null) {
-      finish("closed");
-      return;
-    }
-    await retry(
-      { code: "connection-lost", message: reason.message || "the connection dropped" },
-      signal,
-    );
-  }
-
-  /** Reconnects with a new `getCredentials({ reconnect: true, previous })`, or fails once the attempts run out. */
-  async function retry(cause: RoomError, signal: AbortSignal): Promise<void> {
-    const policy = options.reconnect === false ? { attempts: 0 } : (options.reconnect ?? {});
-    const attempts = policy.attempts ?? 2;
-    const delayMs = policy.delayMs ?? 500;
-    let last = cause;
-    for (let attempt = 1; attempt <= attempts && !FINAL.has(last.code); attempt++) {
-      if (signal.aborted) return;
-      set({
-        state: "reconnecting",
-        reconnects: snapshot.reconnects + 1,
-        peers: [],
-        cameras: [],
-        screens: [],
-      });
-      await sleep(delayMs * attempt, signal);
-      if (signal.aborted) return;
-      try {
-        await open(signal, true, wantPublish, wantScreen, wantCamera);
-        return;
-      } catch (error) {
-        if (signal.aborted) return;
-        last = toError(error, "connect-failed");
-        // New credentials with no `me` no longer allow publishing: the microphone and
-        // the camera stop (and are reported), and the room goes on listening.
-        if (last.code === "publish-refused" && !previous?.me && (wantPublish || wantCamera)) {
-          const refusal = last;
-          if (wantPublish) publishFailed(refusal);
-          if (wantCamera) {
-            wantCamera = false;
-            cameraFailed(refusal);
-          }
-          try {
-            await open(signal, true, false, wantScreen, false);
-            return;
-          } catch (again) {
-            if (signal.aborted) return;
-            last = toError(again, "connect-failed");
-          }
-        }
-      }
-    }
-    if (!signal.aborted) fail(last);
-  }
-
-  function cameraFailed(error: RoomError): void {
-    wantCamera = false;
-    set({ cameraOn: false, localPreview: undefined, cameraError: error });
-    options.onCameraError?.(error);
-  }
-
-  function publishFailed(error: RoomError): void {
-    wantPublish = false;
-    set({ publishing: false, publishError: error });
-    options.onPublishError?.(error);
-  }
-
-  /** Brings the room's publishing to `wantPublish`; a failure is reported, never thrown. */
-  function applyPublishing(): Promise<void> {
-    publishQueue = publishQueue.then(async () => {
-      const signal = run?.signal;
-      if (!signal || !connection) return;
-      const want = wantPublish;
-      if (want === snapshot.publishing) return;
-      if (!want) {
-        const open = connection;
-        try {
-          await open.setPublishing(false);
-        } catch {
-          // already stopped
-        }
-        if (connection === open) set({ publishing: false });
-        return;
-      }
-      // Starting needs a token with a publish grant: reconnect with a new one.
-      const old = connection;
-      connection = undefined;
-      old.close(true);
-      set({ peers: [], cameras: [], screens: [], publishError: undefined });
-      try {
-        await open(signal, false, true, wantScreen, wantCamera);
-      } catch (cause) {
-        if (signal.aborted) return;
-        const error = toError(cause, "connect-failed");
-        publishFailed(error);
-        // Back to listening: a failure to publish never costs the room.
-        try {
-          await open(signal, false, false, wantScreen, wantCamera);
-        } catch (again) {
-          if (!signal.aborted) fail(toError(again, "connect-failed"));
-        }
-      }
-    });
-    return publishQueue;
-  }
-
-  function screenFailed(error: RoomError): void {
-    wantScreen = false;
-    set({ sharing: false, screenError: error });
-    options.onScreenError?.(error);
-  }
-
-  /** Brings the screen share to `wantScreen`; a failure is reported, never thrown. */
-  function applyScreen(): Promise<void> {
-    publishQueue = publishQueue.then(async () => {
-      const signal = run?.signal;
-      const current = connection;
-      if (!signal || !current) return;
-      const want = wantScreen;
-      if (want === snapshot.sharing) return;
-      if (!want) {
-        try {
-          await current.setScreen(false);
-        } catch {
-          // already stopped
-        }
-        if (connection === current) set({ sharing: false });
-        return;
-      }
-      set({ screenError: undefined });
-      if (current.screenAllowed) {
-        try {
-          await current.setScreen(true);
-          if (connection === current) set({ sharing: true });
-        } catch (cause) {
-          screenFailed(toError(cause, "screen-unavailable"));
-        }
-        return;
-      }
-      // The token has no screen grant: reconnect with one (the picker comes first).
-      connection = undefined;
-      current.close(true);
-      set({ ...gone });
-      try {
-        await open(signal, false, wantPublish, true, wantCamera);
-      } catch (cause) {
-        if (signal.aborted) return;
-        screenFailed(toError(cause, "screen-unavailable"));
-        try {
-          await open(signal, false, wantPublish, false, wantCamera);
-        } catch (again) {
-          if (!signal.aborted) fail(toError(again, "connect-failed"));
-        }
-      }
-    });
-    return publishQueue;
-  }
-
-  /** Brings the camera to `wantCamera`; a failure is reported, never thrown. */
-  function applyCamera(): Promise<void> {
-    publishQueue = publishQueue.then(async () => {
-      const signal = run?.signal;
-      const current = connection;
-      if (!signal || !current) return;
-      const want = wantCamera;
-      if (want === snapshot.cameraOn) return;
-      if (!want) {
-        try {
-          await current.setCamera?.(false);
-        } catch {
-          // already stopped
-        }
-        if (connection === current) set({ cameraOn: false, localPreview: undefined });
-        return;
-      }
-      set({ cameraError: undefined });
-      if (current.cameraAllowed && current.setCamera) {
-        try {
-          await current.setCamera(true);
-          if (connection === current) {
-            set({ cameraOn: true, localPreview: current.localPreview?.() });
-          }
-        } catch (cause) {
-          if (connection === current) cameraFailed(toError(cause, "camera-unavailable"));
-        }
-        return;
-      }
-      // The token has no publish grant: reconnect with one (the camera prompt comes first).
-      connection = undefined;
-      current.close(true);
-      set({ ...gone });
-      try {
-        await open(signal, false, wantPublish, wantScreen, true);
-      } catch (cause) {
-        if (signal.aborted) return;
-        cameraFailed(toError(cause, "camera-unavailable"));
-        try {
-          await open(signal, false, wantPublish, wantScreen, false);
-        } catch (again) {
-          if (!signal.aborted) fail(toError(again, "connect-failed"));
-        }
-      }
-    });
-    return publishQueue;
-  }
-
-  async function setCamera(on: boolean): Promise<void> {
-    if (!active()) return;
-    wantCamera = on;
-    await applyCamera();
-  }
-
-  function setMuted(value: boolean): void {
-    muted = value;
-    connection?.setMuted(value);
-    if (snapshot.muted !== value) set({ muted: value });
-  }
-
-  function attachCanvas(name: string, canvas: HTMLCanvasElement | null): void {
-    if (canvas) canvases.set(name, canvas);
-    else canvases.delete(name);
-    connection?.setCanvas(name, canvas);
-  }
-
+  const state = initialRoomState(initial, defaultClient);
   return {
-    getSnapshot: () => snapshot,
-    subscribe(listener) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    async join() {
-      if (active()) return;
-      teardown();
-      const controller = new AbortController();
-      run = controller;
-      snapshot = { ...INITIAL, muted, subscriptions: wanted };
-      previous = undefined;
-      wantPublish = false;
-      wantScreen = false;
-      wantCamera = false;
-      set({ state: "connecting" });
-      try {
-        await open(controller.signal, false, false, false, false);
-      } catch (error) {
-        if (controller.signal.aborted) return;
-        fail(toError(error, "connect-failed"));
-      }
-    },
+    getSnapshot: () => state.snapshot,
+    subscribe: (listener) => subscribe(state, listener),
+    join: () => join(state),
     leave() {
-      if (!active()) return;
-      finish("left");
+      if (!active(state)) return;
+      finish(state, "left");
     },
     setSubscriptions(names) {
-      wanted = [...new Set(names)];
-      set({ subscriptions: wanted });
-      connection?.setSubscriptions(wanted);
+      state.wanted = [...new Set(names)];
+      set(state, { subscriptions: state.wanted });
+      state.connection?.setSubscriptions(state.wanted);
     },
     async setPublishing(on) {
-      if (!active()) return;
-      wantPublish = on;
-      await applyPublishing();
+      if (!active(state)) return;
+      state.wantPublish = on;
+      await applyPublishing(state);
     },
     async setScreenShare(on) {
-      if (!active()) return;
-      wantScreen = on;
-      await applyScreen();
+      if (!active(state)) return;
+      state.wantScreen = on;
+      await applyScreen(state);
     },
-    setCamera,
-    toggleCamera: () => setCamera(!wantCamera),
-    attachScreenCanvas: (name, canvas) => attachCanvas(screenName(name), canvas),
-    setMuted,
-    toggleMute: () => setMuted(!muted),
-    attachCanvas,
+    setCamera: (on) => setCamera(state, on),
+    toggleCamera: () => setCamera(state, !state.wantCamera),
+    attachScreenCanvas: (name, canvas) => attachCanvas(state, screenName(name), canvas),
+    setMuted: (muted) => setMuted(state, muted),
+    toggleMute: () => setMuted(state, !state.muted),
+    attachCanvas: (name, canvas) => attachCanvas(state, name, canvas),
     localLevel() {
-      return connection ? normaliseLevel(connection.localLevel()) : 0;
+      return state.connection ? normaliseLevel(state.connection.localLevel()) : 0;
     },
-    levels() {
-      const out = new Map<string, number>();
-      if (!connection) return out;
-      for (const [name, level] of connection.levels()) out.set(name, normaliseLevel(level));
-      return out;
-    },
-    activeSpeaker: () => connection?.activeSpeaker(),
+    levels: () => levels(state),
+    activeSpeaker: () => state.connection?.activeSpeaker(),
     configure(next) {
-      options = next;
+      state.options = next;
     },
     release() {
-      teardown();
-      if (active()) set({ ...INITIAL, muted, subscriptions: wanted });
+      teardown(state);
+      if (active(state))
+        set(state, { ...INITIAL, muted: state.muted, subscriptions: state.wanted });
     },
   };
 }

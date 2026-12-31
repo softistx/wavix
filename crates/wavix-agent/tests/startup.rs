@@ -3,7 +3,7 @@
 
 #![cfg(unix)]
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
@@ -71,6 +71,14 @@ impl Agent {
                 return lines;
             }
         }
+    }
+
+    fn terminate(&self) {
+        let killed = Command::new("/bin/kill")
+            .args(["-TERM", &self.child.id().to_string()])
+            .status()
+            .expect("run kill");
+        assert!(killed.success());
     }
 
     fn exit(&mut self) -> ExitStatus {
@@ -160,13 +168,48 @@ fn it_starts_says_what_it_uses_answers_health_and_stops_on_sigterm() {
     let (code, errors) = Agent::spawn(&["health", "--listen", address]).finish();
     assert_eq!((code, errors.as_str()), (Some(0), ""));
 
-    let killed = Command::new("/bin/kill")
-        .args(["-TERM", &agent.child.id().to_string()])
-        .status()
-        .expect("run kill");
-    assert!(killed.success());
+    agent.terminate();
     let (code, rest) = agent.finish();
     assert_eq!((code, rest.as_str()), (Some(0), ""));
+}
+
+/// The secret file is a FIFO: opening it for writing returns only once the
+/// agent has opened it to read, so the signal arrives in the middle of the
+/// start-up, before anything is announced or listening.
+#[test]
+fn a_sigterm_during_start_up_still_drains_and_exits_0() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = dir.path().join("control");
+    let made = Command::new("mkfifo")
+        .arg(&secret)
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success());
+    let agent = Agent::spawn(&[
+        "--secret-file",
+        path(&secret),
+        "--allow-relay",
+        "relay.test",
+        "--listen",
+        "127.0.0.1:0",
+    ]);
+
+    let (send, opened) = channel();
+    let fifo = secret.clone();
+    std::thread::spawn(move || {
+        let _ = send.send(std::fs::OpenOptions::new().write(true).open(fifo));
+    });
+    let mut writer = opened
+        .recv_timeout(TIMEOUT)
+        .expect("the agent never opened the secret file")
+        .expect("open the fifo");
+    agent.terminate();
+    // A killed agent has no reader left: the exit status below says so.
+    let _ = writer.write_all(b"not-a-real-secret-0123456789\n");
+    drop(writer);
+
+    let (code, errors) = agent.finish();
+    assert_eq!(code, Some(0), "{errors}");
 }
 
 #[test]
