@@ -2,6 +2,7 @@ import { assertBrowserSupport, Session } from "@softistx/wavix-client";
 import { asVoiceError, type Contexts, createContexts, microphone, runAll } from "./browser-media";
 import { open } from "./browser-open";
 import type { BrowserClientDeps, BrowserClientOptions } from "./browser-session";
+import { stopTracks } from "./screen-capture";
 import type { VoiceClient } from "./types";
 
 export { runAll } from "./browser-media";
@@ -39,9 +40,7 @@ export function createClient(deps: BrowserClientDeps, options: BrowserClientOpti
         return connection;
       } catch (cause) {
         runAll([
-          () => {
-            for (const track of stream?.getTracks() ?? []) track.stop();
-          },
+          () => stopTracks(stream),
           () => contexts.playout.close(),
           () => contexts.capture.close(),
         ]);

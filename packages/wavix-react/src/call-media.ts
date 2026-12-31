@@ -39,9 +39,7 @@ export class BrowserMedia implements CallMedia {
     runAll([
       () => this.stopCamera(),
       () => this.stopScreen(),
-      () => {
-        for (const track of this.stream.getTracks()) track.stop();
-      },
+      () => stopTracks(this.stream),
       () => this.contexts.playout.close(),
       () => this.contexts.capture.close(),
     ]);
