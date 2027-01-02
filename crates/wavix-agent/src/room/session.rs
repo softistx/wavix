@@ -23,7 +23,7 @@ use crate::transcribe::SpeakerInbound;
 use crate::transcribe::delivery::{Delivery, FLUSH, Posting, Utterance};
 use crate::transcribe::roster::{Models, Roster};
 use crate::transcribe::speaker::{Heard, Out};
-use crate::tts::{Language, TextToSpeech};
+use crate::tts::{Language, Natural, TextToSpeech};
 
 /// Reports from every listener waiting for the session.
 const HEARD_QUEUE: usize = 1_024;
@@ -34,6 +34,7 @@ pub struct RoomParts {
     pub stts: Arc<dyn SttFactory>,
     pub brain: Arc<dyn Brain>,
     pub tts: Option<Arc<dyn TextToSpeech>>,
+    pub natural: Option<Arc<Natural>>,
     /// Gets every final utterance, addressed or not.
     pub sink: Option<Arc<dyn Sink>>,
     pub context: SessionContext,
@@ -110,6 +111,7 @@ pub async fn run(
         responder: Responder {
             brain: parts.brain,
             tts: parts.tts,
+            natural: parts.natural,
             language: Language::from_tag(&language).unwrap_or(Language::En),
             media: Arc::new(MediaClock::new()),
             events: link.events.clone(),

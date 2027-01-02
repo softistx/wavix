@@ -116,6 +116,7 @@ impl Session {
             stt,
             brain,
             tts,
+            natural,
             context,
             user,
             metrics,
@@ -123,6 +124,7 @@ impl Session {
         let responder = Responder {
             brain,
             tts,
+            natural,
             language: Language::from_tag(&context.language).unwrap_or(Language::En),
             media: Arc::new(MediaClock::new()),
             events: link.events.clone(),

@@ -367,6 +367,10 @@ the `latency` event: `stt_final`, `brain_first_delta`, `first_clause`,
 client schedules frames with a pure jitter-buffer scheduler (`Playout`) and
 restarts the buffer after an underrun.
 
+A session may ask for a hosted voice instead: its audio is streamed, and the
+local voice says any sentence it fails to
+([ADR 0010](adr/0010-hosted-natural-voice.md)).
+
 ### 7.5 The transcript sink
 
 A session started with `mode: "transcribe"` runs only the first half of the

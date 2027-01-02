@@ -76,6 +76,7 @@ fn rig_paced(
         stt,
         brain: Arc::new(brain),
         tts,
+        natural: None,
         context: SessionContext {
             session: "s-1".into(),
             room: "room".into(),

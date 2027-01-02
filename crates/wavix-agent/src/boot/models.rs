@@ -5,13 +5,15 @@ use std::sync::Arc;
 
 use wavix_agent::config::Config;
 use wavix_agent::manager::{NoSttFactory, RmsFactory, SttFactory, VadFactory};
-use wavix_agent::tts::Voices;
+use wavix_agent::tts::{ElevenLabs, Voices};
 
 /// What a session listens and speaks with.
 pub struct Models {
     pub vads: Arc<dyn VadFactory>,
     pub stts: Arc<dyn SttFactory>,
     pub voices: Voices,
+    /// The hosted natural voices, when the environment holds a key.
+    pub elevenlabs: Option<Arc<ElevenLabs>>,
 }
 
 pub fn load(config: &Config) -> anyhow::Result<Models> {
@@ -19,6 +21,7 @@ pub fn load(config: &Config) -> anyhow::Result<Models> {
         vads: vads(config)?,
         stts: stts(config)?,
         voices: voices(config)?,
+        elevenlabs: elevenlabs()?,
     })
 }
 
@@ -79,4 +82,12 @@ fn voices(config: &Config) -> anyhow::Result<Voices> {
             Voices::new()
         }
     })
+}
+
+fn elevenlabs() -> anyhow::Result<Option<Arc<ElevenLabs>>> {
+    let service = ElevenLabs::from_env(&|n| std::env::var(n).ok())?;
+    if service.is_some() {
+        eprintln!("wavix-agent: natural voices from ElevenLabs on request");
+    }
+    Ok(service.map(Arc::new))
 }

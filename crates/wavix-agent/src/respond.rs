@@ -12,7 +12,7 @@ use crate::brain::{Brain, BrainRequest};
 use crate::metrics::Metrics;
 use crate::publish::MediaClock;
 use crate::reply::{ActiveReply, ReplySlot};
-use crate::tts::{Language, TextToSpeech};
+use crate::tts::{Language, Natural, TextToSpeech};
 use crate::turn::{AbortOnDrop, AudioOut, Speech, relay_reply};
 
 /// What answers a turn, for the whole session.
@@ -20,6 +20,8 @@ pub(crate) struct Responder {
     pub brain: Arc<dyn Brain>,
     /// None: replies are text only.
     pub tts: Option<Arc<dyn TextToSpeech>>,
+    /// The natural voice the session asked for, in front of `tts`.
+    pub natural: Option<Arc<Natural>>,
     pub language: Language,
     pub media: Arc<MediaClock>,
     pub events: mpsc::Sender<Event>,
@@ -54,6 +56,7 @@ impl Responder {
         let speech = match (&self.tts, &self.audio) {
             (Some(tts), Some(audio)) => Some(Speech {
                 tts: tts.clone(),
+                natural: self.natural.clone(),
                 audio: audio.clone(),
                 clock: self.media.clone(),
                 group,

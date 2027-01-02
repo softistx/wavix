@@ -39,6 +39,7 @@ Flags and the environment variables that stand for them (a flag wins):
 | `--espeak-ng` | `WAVIX_AGENT_ESPEAK_NG` | the phonemizer program (default `espeak-ng` on the PATH) |
 | `--relay-connect-timeout` | `WAVIX_AGENT_RELAY_CONNECT_TIMEOUT` | seconds the agent waits to join the relay before answering `502 relay-unreachable` (default 3, 1 to 30) |
 | `--insecure-tls`, `--anonymous` | none | local `wavix-relay --dev` only |
+| none | `ELEVENLABS_API_KEY` | the key for [natural voices](#natural-voices); unset or empty, every session speaks with the local voice |
 
 ## Voices and phonemization
 
@@ -65,6 +66,44 @@ University of Edinburgh; attribution required); Kokoro-82M is Apache-2.0. See
 default, which crashed the Piper decoder on outputs longer than about 1.3 s.
 The TTS sessions pin the CPU provider (`AutoDevicePolicy::PreferCPU`).
 
+## Natural voices
+
+A session may ask for a hosted voice of ElevenLabs in its start request:
+
+```json
+{ "token": "…", "relay": "https://…", "room": "…", "user": "u-1",
+  "brain": "main", "language": "fr",
+  "naturalVoice": { "voiceId": "…", "modelId": "eleven_flash_v2_5" } }
+```
+
+`voiceId` and `modelId` are 1 to 64 ASCII letters, digits, `-` or `_`.
+`modelId` defaults to `eleven_flash_v2_5`, the low-latency model. The key is
+the agent's `ELEVENLABS_API_KEY`: it is never part of a request, and appears in
+no log, error, event or metric. Without `naturalVoice`, nothing changes.
+
+- **What leaves the agent**: the sentence to speak, the model id and, for
+  `…_v2_5` models, the session's language. Never the user's audio or transcript.
+  The reply text does go to the provider: say so to your users.
+- **Streaming**: audio (`pcm_24000`) is published as it arrives. A barge-in or
+  the end of the session closes the request in flight.
+- **Fallback**: a sentence the provider does not speak is spoken by the local
+  voice of the language, and the session goes on. After a refused key, plan,
+  quota, voice or model (`401`, `402`, `403`, `404`, quota codes) the session
+  stays local. After anything else (rate limit, `5xx`, unreachable, no audio
+  within 3 s) the next sentence asks again. A sentence whose audio had started
+  to play is not said twice: it is cut there.
+- **The `voice` event** on `agent/events`:
+  `{ "type": "voice", "natural": true, "characters": 128 }`, sent when either
+  value changes. `natural` says whether the next sentence is asked of the
+  provider; when `false`, `reason` is `stopped` (the application), `refused`
+  (the provider) or `unavailable` (the agent has no key).
+- **Characters**: those of the texts sent to the provider, also when the
+  request then fails or is interrupted; a request that never connected does not
+  count. The provider bills credits, whose rate depends on the model, so this is
+  not its invoice.
+- **Allowance**: to stop a running session from using the natural voice, call
+  `DELETE /sessions/{id}/natural-voice`. It holds from the next sentence.
+
 ## Control API
 
 All calls carry `Authorization: Bearer <secret>`.
@@ -81,6 +120,13 @@ All calls carry `Authorization: Bearer <secret>`.
 - `POST /sessions` with `mode: "transcribe"`: see
   [transcribe sessions](#transcribe-sessions).
 - `DELETE /sessions/{id}`: `204` or `404`.
+- `GET /sessions/{id}`: `200 { "naturalVoice": { "active", "characters",
+  "reason"? } | null, "ended" }`, or `404`. `naturalVoice` is `null` when the
+  session asked for none. The counts of the last ended sessions are kept, so the
+  total can still be read after `DELETE`.
+- `DELETE /sessions/{id}/natural-voice`: the session keeps its local voice from
+  its next sentence; `200 { "characters" }`, or `404` when there is no running
+  session with a [natural voice](#natural-voices).
 - `GET /health`: `200` when the agent is up.
 - `GET /metrics` (no bearer: keep the port internal): Prometheus text with
   `wavix_agent_sessions` (voice sessions), `wavix_agent_transcribe_sessions`,
@@ -88,6 +134,7 @@ All calls carry `Authorization: Bearer <secret>`.
   `wavix_agent_speakers_refused_total`, `wavix_agent_stage_ms{stage}` and
   `wavix_agent_first_audio_ms` (histograms, buckets 10 ms to 5 s),
   `wavix_agent_barge_in_total`, `wavix_agent_brain_errors_total{code}`,
+  `wavix_agent_natural_voice_failures_total{kind}` (`transient`, `refused`),
   `wavix_agent_stt_dropped_total` (audio dropped because the speech-to-text
   fell behind) and `wavix_agent_stt_backlog_max_ms` (the peak backlog).
   The real-time factor of the speech-to-text model is logged, not exported.

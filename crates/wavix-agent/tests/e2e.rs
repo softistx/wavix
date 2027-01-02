@@ -63,6 +63,7 @@ fn request(h: &Harness) -> StartRequest {
             sink: None,
             brain: "main".into(),
             language: "fr".into(),
+            natural_voice: None,
         },
         &[format!("127.0.0.1:{}", h.quic.port())],
     )

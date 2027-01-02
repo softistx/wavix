@@ -19,7 +19,11 @@ impl Manager {
         };
         let reservation = self.reserve(self.max, false)?;
         let id = reservation.id.clone();
-        let (brain, tts) = self.answerers(&request)?;
+        let super::Answerers {
+            brain,
+            tts,
+            natural,
+        } = self.answerers(&id, &request)?;
         // One of each up front: a model that cannot load refuses the start
         // instead of leaving a session that hears nobody.
         self.vads
@@ -49,19 +53,21 @@ impl Manager {
             stts: self.stts.clone(),
             brain,
             tts,
+            natural,
             sink,
             context,
             metrics: self.metrics.clone(),
         };
         let live = self.live.clone();
         let ended = self.ended.clone();
+        let spoken = self.spoken.clone();
         let clock = self.clock.clone();
         let options = self.options;
         let task_id = id.clone();
         reservation.hand_over();
         tokio::spawn(async move {
             let reason = run(link, parts, rules, clock, options, stop).await;
-            live.lock().expect("sessions lock").remove(&task_id);
+            super::natural::finish(&live, &spoken, &task_id);
             record_end(&ended, task_id, reason);
         });
         Ok(id)

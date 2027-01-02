@@ -75,4 +75,9 @@ export {
   transcriptSegmentProblem,
 } from "./transcript";
 export { DEFAULT_SKEW_SECONDS, type VerifyOptions, verifyToken } from "./verify";
-export type { VoiceAddress, VoiceSessionEar, VoiceSessionStart } from "./voice";
+export type {
+  NaturalVoice,
+  VoiceAddress,
+  VoiceSessionEar,
+  VoiceSessionStart,
+} from "./voice";

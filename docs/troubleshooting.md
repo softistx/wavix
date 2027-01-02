@@ -241,7 +241,7 @@ with a status.
 | `503 busy` | the agent holds `--max-sessions` (4) sessions already, or, for a transcribe request, `--max-transcribe-sessions` (2). Stop idle ones (`DELETE /sessions/{id}`) or add an agent. |
 | `502 relay-unreachable` | the agent could not join the relay (its log line says why: a refused token, a wrong `relay`, TLS). The agent's token is single use: do not reuse one. The agent gives up dialling after `--relay-connect-timeout` seconds (default 3, `WAVIX_AGENT_RELAY_CONNECT_TIMEOUT`, 1 to 30): a relay across a slow link needs a higher value. |
 | `503 vad-unavailable`, `503 stt-unavailable` | a model failed to load. Run `scripts/fetch-models.ts` and check `--models-dir`. |
-| `404 no-such-session` | `DELETE /sessions/{id}` for a session that already ended. Harmless. |
+| `404 no-such-session` | `DELETE /sessions/{id}` for a session that already ended. Harmless. `DELETE /sessions/{id}/natural-voice` also answers it for a session with no natural voice. |
 
 A voice session with `address` that never answers: the name must be among the
 first 4 words of an utterance, as the speech to text spells it. Give the
@@ -249,6 +249,21 @@ spellings it produces as further `names` (up to 4).
 
 A session also ends by itself with the reason `alone` (30 s with nobody in the
 room), `link-closed` (the relay dropped) or `vad-failed`.
+
+### A session asked for a natural voice and speaks with the local one
+
+The `voice` event's `reason`, or `GET /sessions/{id}`, says why
+([natural voices](../crates/wavix-agent/README.md#natural-voices)).
+
+- `unavailable`: the agent has no `ELEVENLABS_API_KEY`. Set it and restart.
+- `refused`: the provider refused the key, the plan, the quota, the voice or the
+  model. The agent logs `wavix-agent: the natural voice failed on turn <n>: …`
+  with the status. Fix the account or the ids and start a new session.
+- `stopped`: your application called `DELETE /sessions/{id}/natural-voice`.
+- `natural: true` but some sentences are local: a transient failure (rate limit,
+  concurrency limit, `5xx`, unreachable, no audio within 3 s). Check the
+  agent's egress to `api.elevenlabs.io:443` and
+  `wavix_agent_natural_voice_failures_total`.
 
 ## In the browser (React hooks)
 

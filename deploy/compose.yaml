@@ -77,6 +77,8 @@ services:
       WAVIX_AGENT_SINK_SECRETS: ${WAVIX_AGENT_SINK_SECRETS:-}
       WAVIX_AGENT_SINK_PLAINTEXT_HOSTS: ${WAVIX_AGENT_SINK_PLAINTEXT_HOSTS:-}
       WAVIX_AGENT_MAX_TRANSCRIBE_SESSIONS: ${WAVIX_AGENT_MAX_TRANSCRIBE_SESSIONS:-2}
+      # Natural voices (ElevenLabs), for sessions that ask for one. Empty: local voices only.
+      ELEVENLABS_API_KEY: ${ELEVENLABS_API_KEY:-}
     ports:
       - "127.0.0.1:7451:7451/tcp"
     volumes:

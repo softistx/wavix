@@ -180,6 +180,15 @@ impl Encoder {
         })
     }
 
+    /// The samples pushed from now on are at `rate`: a reply may mix two
+    /// voices.
+    pub fn set_rate(&mut self, rate: u32) {
+        if self.up.from != u64::from(rate) {
+            self.up.finish(&mut self.pending);
+            self.up = Upsampler::new(rate);
+        }
+    }
+
     /// The frame the next object will carry.
     pub fn next_frame(&self) -> u32 {
         self.frame

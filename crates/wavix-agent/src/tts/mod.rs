@@ -10,21 +10,30 @@
 //! - French: Piper (`piper`), the SIWIS voice, over ONNX Runtime.
 //! - English: Kokoro 82M (`kokoro`), over ONNX Runtime.
 //!
+//! A session may also ask for a natural voice, hosted by ElevenLabs
+//! (`elevenlabs`), with the local voice of its language behind it (`natural`).
+//!
 //! Both need phonemes, which `phonemize` gets from the `espeak-ng` program
 //! run as a separate process (see there for the licence reasoning).
 
+pub mod elevenlabs;
 #[cfg(feature = "kokoro")]
 mod kokoro;
+mod natural;
 pub mod phonemize;
 #[cfg(feature = "piper")]
 mod piper;
+mod stream;
 
 use std::sync::Arc;
 
+pub use elevenlabs::ElevenLabs;
 #[cfg(feature = "kokoro")]
 pub use kokoro::{KOKORO_FILES, Kokoro};
+pub use natural::{Natural, Off};
 #[cfg(feature = "piper")]
 pub use piper::{PIPER_FILES, Piper};
+pub use stream::{Failure, SpeechStream};
 
 /// The languages the agent speaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -58,6 +67,14 @@ pub trait TextToSpeech: Send + Sync {
 
     /// Speaks `text` (one sentence or clause). Blocking.
     fn synthesize(&self, text: &str) -> anyhow::Result<Vec<f32>>;
+
+    /// Speaks `text` as audio that arrives in chunks, for a voice that has
+    /// some before the sentence is done; dropping the stream abandons the
+    /// work. None (the default): the voice only has [`synthesize`](Self::synthesize).
+    /// Called from a tokio runtime.
+    fn stream(&self, _text: &str) -> Option<SpeechStream> {
+        None
+    }
 }
 
 /// The voice of each language an agent can speak.
