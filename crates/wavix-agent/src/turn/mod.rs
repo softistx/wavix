@@ -16,8 +16,9 @@ use crate::brain::{BrainEvent, BrainStream};
 use crate::metrics::Metrics;
 use crate::publish::MediaClock;
 use crate::split::SentenceSplitter;
-use crate::tts::{Language, TextToSpeech};
+use crate::tts::{Language, Natural, TextToSpeech};
 
+mod natural;
 mod pacer;
 mod speak;
 
@@ -51,6 +52,8 @@ impl Drop for AbortOnDrop {
 /// How a reply is spoken.
 pub struct Speech {
     pub tts: Arc<dyn TextToSpeech>,
+    /// The natural voice the session asked for; `tts` stands behind it.
+    pub natural: Option<Arc<Natural>>,
     pub audio: mpsc::Sender<AudioOut>,
     pub clock: Arc<MediaClock>,
     /// The audio group of this reply.

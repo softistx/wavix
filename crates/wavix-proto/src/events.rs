@@ -80,6 +80,15 @@ pub enum Event {
         ms: u32,
         turn: bool,
     },
+    /// A session that asked for a natural voice: whether the next sentence
+    /// uses it, how many characters of text were sent to its provider so far,
+    /// and why not any more (`stopped`, `refused`, `unavailable`).
+    Voice {
+        natural: bool,
+        characters: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
 }
 
 #[cfg(test)]
@@ -127,7 +136,8 @@ mod tests {
                 "reply",
                 "speech",
                 "state",
-                "transcript"
+                "transcript",
+                "voice"
             ]
         );
     }

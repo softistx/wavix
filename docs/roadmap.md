@@ -46,6 +46,12 @@ said before: `listen`, `address` and `contextUtterances` on a voice run
 ([agent's README](../crates/wavix-agent/README.md#voice-sessions-in-a-room)).
 Later: a reply in the language each turn was spoken in.
 
+### A natural voice
+
+A voice run may ask for a hosted voice; the local one takes over when the
+provider fails, and the application can read the characters sent and stop it
+([ADR 0010](adr/0010-hosted-natural-voice.md), #93).
+
 ## Next
 
 ### Peer-to-peer media for calls

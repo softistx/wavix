@@ -10,7 +10,7 @@ use wavix_proto::Event;
 use crate::brain::Brain;
 use crate::metrics::Metrics;
 use crate::stt::SpeechToText;
-use crate::tts::TextToSpeech;
+use crate::tts::{Natural, TextToSpeech};
 use crate::turn::AudioOut;
 use crate::vad::{TurnRules, Vad};
 
@@ -108,6 +108,8 @@ pub struct Parts {
     pub brain: Arc<dyn Brain>,
     /// The voice of the session's language; none: replies are text only.
     pub tts: Option<Arc<dyn TextToSpeech>>,
+    /// The natural voice asked for, in front of `tts`.
+    pub natural: Option<Arc<Natural>>,
     pub context: SessionContext,
     /// The participant listened to, `u-<id>`.
     pub user: String,

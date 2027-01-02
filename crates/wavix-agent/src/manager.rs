@@ -7,9 +7,11 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
 
+mod natural;
 mod room;
 mod transcribe;
 
+pub use natural::VoiceStatus;
 pub use transcribe::Transcribe;
 
 use crate::brain::{Brain, BrainDirectory};
@@ -19,7 +21,7 @@ use crate::request::{Ear, StartRequest};
 use crate::session::Clock;
 use crate::session::{EndReason, Link, Options, Parts, SessionContext, run};
 use crate::stt::SpeechToText;
-use crate::tts::{TextToSpeech, Voices};
+use crate::tts::{ElevenLabs, Natural, TextToSpeech, Voices};
 use crate::vad::Vad;
 
 /// Opens the link to a room. A port, so the manager's specs need no relay.
@@ -71,6 +73,7 @@ struct Entry {
     /// Transcribe sessions have their own cap.
     transcribe: bool,
     stop: Arc<Notify>,
+    natural: Option<Arc<Natural>>,
 }
 
 /// Most finished sessions kept for `ended()`; older ones are dropped.
@@ -137,10 +140,18 @@ pub struct Manager {
     live: Arc<Mutex<HashMap<String, Entry>>>,
     ended: Arc<Mutex<Vec<(String, EndReason)>>>,
     transcribe: Option<Transcribe>,
+    elevenlabs: Option<Arc<ElevenLabs>>,
+    /// The natural voices of finished sessions, for their character counts.
+    spoken: Arc<Mutex<natural::Finished>>,
 }
 
-/// The brain of a voice session and the voice of its language, if any.
-type Answerers = (Arc<dyn Brain>, Option<Arc<dyn TextToSpeech>>);
+/// The brain of a voice session, the voice of its language if any, and the
+/// natural voice in front of it if one was asked for.
+struct Answerers {
+    brain: Arc<dyn Brain>,
+    tts: Option<Arc<dyn TextToSpeech>>,
+    natural: Option<Arc<Natural>>,
+}
 
 impl Manager {
     #[allow(clippy::too_many_arguments)] // one port per collaborator, wired once in main
@@ -168,6 +179,8 @@ impl Manager {
             live: Arc::default(),
             ended: Arc::default(),
             transcribe: None,
+            elevenlabs: None,
+            spoken: Arc::default(),
         }
     }
 
@@ -196,7 +209,11 @@ impl Manager {
         }
         let reservation = self.reserve(self.max, false)?;
         let id = reservation.id.clone();
-        let (brain, tts) = self.answerers(&request)?;
+        let Answerers {
+            brain,
+            tts,
+            natural,
+        } = self.answerers(&id, &request)?;
         let vad = self
             .vads
             .make()
@@ -220,6 +237,7 @@ impl Manager {
             stt,
             brain,
             tts,
+            natural,
             context,
             user,
             metrics: self.metrics.clone(),
@@ -234,18 +252,19 @@ impl Manager {
         let stop = self.stop_signal(&id);
         let live = self.live.clone();
         let ended = self.ended.clone();
+        let spoken = self.spoken.clone();
         let clock = self.clock.clone();
         let options = self.options;
         reservation.hand_over();
         tokio::spawn(async move {
             let reason = run(link, parts, clock, options, stop).await;
-            live.lock().expect("sessions lock").remove(&id);
+            natural::finish(&live, &spoken, &id);
             record_end(&ended, id, reason);
         });
     }
 
     /// The brain and the voice a voice session asked for.
-    fn answerers(&self, request: &StartRequest) -> Result<Answerers, StartError> {
+    fn answerers(&self, id: &str, request: &StartRequest) -> Result<Answerers, StartError> {
         let brain = self
             .brains
             .get(&request.brain)
@@ -258,7 +277,12 @@ impl Manager {
             let voice = self.voices.for_tag(&request.language);
             Some(voice.ok_or(StartError::NoVoice)?)
         };
-        Ok((brain, tts))
+        let natural = self.natural(id, request);
+        Ok(Answerers {
+            brain,
+            tts,
+            natural,
+        })
     }
 
     /// Takes a slot under the cap of its kind and names the session.
@@ -275,6 +299,7 @@ impl Manager {
             Entry {
                 transcribe,
                 stop: Arc::new(Notify::new()),
+                natural: None,
             },
         );
         Ok(Reservation {
@@ -420,6 +445,7 @@ mod tests {
             sink: None,
             brain: "main".into(),
             language: "fr".into(),
+            natural_voice: None,
         }
     }
 

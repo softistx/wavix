@@ -65,6 +65,7 @@ fn manager(
         Arc::new(SystemClock::new()),
         Options::default(),
     )
+    .with_elevenlabs(models.elevenlabs)
     .with_transcribe(Transcribe {
         max: config.max_transcribe_sessions,
         connector,

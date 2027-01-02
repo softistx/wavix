@@ -1,5 +1,5 @@
-//! The control HTTP API: `POST /sessions`, `DELETE /sessions/:id`, `/health`
-//! and `/metrics`.
+//! The control HTTP API: `POST /sessions`, `DELETE /sessions/:id`, the natural
+//! voice of a session (`voice`), `/health` and `/metrics`.
 //! The application's back end calls it with a bearer secret.
 
 use std::sync::Arc;
@@ -14,6 +14,8 @@ use serde_json::json;
 use crate::manager::{Manager, StartError};
 use crate::request::{StartBody, StartRequest};
 use crate::transcribe::{TranscribeBody, TranscribeRequest};
+
+mod voice;
 
 /// Largest body `POST /sessions` takes.
 const MAX_BODY: usize = 8 * 1024;
@@ -38,7 +40,8 @@ impl Control {
     pub fn router(self) -> Router {
         Router::new()
             .route("/sessions", post(start))
-            .route("/sessions/{id}", delete(stop))
+            .route("/sessions/{id}", get(voice::status).delete(stop))
+            .route("/sessions/{id}/natural-voice", delete(voice::stop))
             .route("/health", get(health))
             .route("/metrics", get(metrics))
             .layer(DefaultBodyLimit::max(MAX_BODY))
@@ -188,7 +191,7 @@ async fn stop(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::manager::{Connector, VadFactory};
     use crate::session::{Link, Options, SystemClock};
@@ -229,7 +232,7 @@ mod tests {
         }
     }
 
-    const SECRET: &str = "s3cret-for-tests";
+    pub(super) const SECRET: &str = "s3cret-for-tests";
 
     #[test]
     fn a_bearer_256_bytes_longer_than_the_secret_is_refused_and_the_secret_accepted() {
@@ -247,7 +250,7 @@ mod tests {
         assert!(authorized(SECRET, &headers));
     }
 
-    fn app(max: usize) -> (Router, Arc<Manager>) {
+    pub(super) fn app(max: usize) -> (Router, Arc<Manager>) {
         let manager = Arc::new(Manager::new(
             max,
             Arc::new(Quiet),

@@ -84,6 +84,7 @@ fn rig(address: bool, hang: bool, words: &[&'static str]) -> Rig {
         stts: Arc::new(Words(Mutex::new(words.iter().copied().collect()))),
         brain: Arc::new(brain.clone()),
         tts: None,
+        natural: None,
         sink: Some(sink.clone()),
         context: SessionContext {
             session: "s-1".into(),

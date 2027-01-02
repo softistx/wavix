@@ -104,6 +104,8 @@ pub struct Metrics {
     speakers_refused: AtomicU64,
     stt_backlog_max_ms: AtomicU64,
     brain_errors: Vec<AtomicU64>,
+    natural_failed: AtomicU64,
+    natural_refused: AtomicU64,
 }
 
 impl Default for Metrics {
@@ -119,6 +121,8 @@ impl Default for Metrics {
             speakers_refused: AtomicU64::new(0),
             stt_backlog_max_ms: AtomicU64::new(0),
             brain_errors: BRAIN_CODES.iter().map(|_| AtomicU64::new(0)).collect(),
+            natural_failed: AtomicU64::new(0),
+            natural_refused: AtomicU64::new(0),
         }
     }
 }
@@ -190,6 +194,17 @@ impl Metrics {
     /// the largest value seen is exported.
     pub fn stt_backlog(&self, ms: u64) {
         self.stt_backlog_max_ms.fetch_max(ms, Ordering::Relaxed);
+    }
+
+    /// A sentence the natural voice did not finish; `lasting`: the session
+    /// gave it up.
+    pub fn natural_failure(&self, lasting: bool) {
+        let counter = if lasting {
+            &self.natural_refused
+        } else {
+            &self.natural_failed
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn brain_error(&self, code: &str) {
@@ -281,6 +296,19 @@ impl Metrics {
             "wavix_agent_stt_backlog_max_ms {}\n",
             self.stt_backlog_max_ms.load(Ordering::Relaxed)
         ));
+        out.push_str(
+            "# HELP wavix_agent_natural_voice_failures_total Sentences the natural voice did not finish.\n",
+        );
+        out.push_str("# TYPE wavix_agent_natural_voice_failures_total counter\n");
+        for (kind, n) in [
+            ("transient", &self.natural_failed),
+            ("refused", &self.natural_refused),
+        ] {
+            out.push_str(&format!(
+                "wavix_agent_natural_voice_failures_total{{kind=\"{kind}\"}} {}\n",
+                n.load(Ordering::Relaxed)
+            ));
+        }
         out.push_str("# HELP wavix_agent_brain_errors_total Brain turns that ended in an error.\n");
         out.push_str("# TYPE wavix_agent_brain_errors_total counter\n");
         for (code, n) in BRAIN_CODES.iter().zip(&self.brain_errors) {

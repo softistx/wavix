@@ -74,6 +74,7 @@ describe("events", () => {
       "speech",
       "state",
       "transcript",
+      "voice",
     ]);
   });
 

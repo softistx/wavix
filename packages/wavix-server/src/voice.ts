@@ -12,6 +12,16 @@ export interface VoiceAddress {
   followUpMs?: number;
 }
 
+/**
+ * A hosted voice for the session's replies (ElevenLabs), 1 to 64 ASCII
+ * letters, digits, `-` or `_` each. The agent holds the provider's key.
+ */
+export interface NaturalVoice {
+  voiceId: string;
+  /** The provider's low-latency model when left out. */
+  modelId?: string;
+}
+
 /** Exactly one of `user` and `listen`. */
 export type VoiceSessionEar =
   { user: string; listen?: never } | { listen: "all" | string[]; user?: never };
@@ -29,4 +39,6 @@ export type VoiceSessionStart = VoiceSessionEar & {
   contextUtterances?: number;
   /** A sink's name: every final utterance is posted there too. */
   sink?: string;
+  /** Without it, the replies are spoken by the agent's local voice. */
+  naturalVoice?: NaturalVoice;
 };

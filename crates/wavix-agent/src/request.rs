@@ -34,6 +34,25 @@ pub struct StartBody {
     pub sink: Option<String>,
     pub brain: String,
     pub language: String,
+    #[serde(rename = "naturalVoice")]
+    pub natural_voice: Option<NaturalVoiceBody>,
+}
+
+/// `naturalVoice` in the body.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct NaturalVoiceBody {
+    pub voice_id: String,
+    pub model_id: Option<String>,
+}
+
+/// The natural voice a session asked for: the provider's ids, both plain
+/// identifiers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NaturalVoice {
+    pub voice_id: String,
+    /// None: the provider's low-latency model.
+    pub model_id: Option<String>,
 }
 
 /// `address` in the body.
@@ -72,6 +91,8 @@ pub struct StartRequest {
     /// The application's brain, by the name the operator configured.
     pub brain: String,
     pub language: String,
+    /// A natural voice to use instead of the local one, while it answers.
+    pub natural_voice: Option<NaturalVoice>,
 }
 
 impl fmt::Debug for StartRequest {
@@ -86,6 +107,7 @@ impl fmt::Debug for StartRequest {
             .field("sink", &self.sink)
             .field("brain", &self.brain)
             .field("language", &self.language)
+            .field("natural_voice", &self.natural_voice)
             .finish()
     }
 }
@@ -200,6 +222,7 @@ impl StartRequest {
             return Err(Invalid("brain"));
         }
         check_language(&body.language)?;
+        let natural_voice = body.natural_voice.map(parse_natural_voice).transpose()?;
         let relay = check_relay(&body.relay, &body.room, allowed_relays)?;
         Ok(Self {
             token: body.token,
@@ -211,6 +234,7 @@ impl StartRequest {
             sink: body.sink,
             brain: body.brain,
             language: body.language,
+            natural_voice,
         })
     }
 
@@ -230,6 +254,17 @@ impl StartRequest {
             Ear::Room(listen) => listen.clone(),
         }
     }
+}
+
+fn parse_natural_voice(body: NaturalVoiceBody) -> Result<NaturalVoice, Invalid> {
+    let model_ok = body.model_id.as_ref().is_none_or(|m| ident(m, 64, &[]));
+    if !ident(&body.voice_id, 64, &[]) || !model_ok {
+        return Err(Invalid("naturalVoice"));
+    }
+    Ok(NaturalVoice {
+        voice_id: body.voice_id,
+        model_id: body.model_id,
+    })
 }
 
 fn parse_address(body: AddressBody) -> Result<Address, Invalid> {
@@ -266,6 +301,7 @@ mod tests {
             sink: None,
             brain: "main".into(),
             language: "fr".into(),
+            natural_voice: None,
         }
     }
 
@@ -373,6 +409,31 @@ mod tests {
                 Some(Invalid(field))
             );
         }
+    }
+
+    #[test]
+    fn a_natural_voice_is_optional_and_its_ids_are_plain() {
+        let mut raw = serde_json::json!({
+            "token": "a.b.c",
+            "relay": "https://relay.test/wavix/pilot/r-1",
+            "room": "r-1", "user": "u-1", "brain": "main", "language": "fr",
+            "naturalVoice": { "voiceId": "Ab12", "modelId": "eleven_flash_v2_5" },
+        });
+        let parse = |v: &serde_json::Value| {
+            StartRequest::parse(serde_json::from_value(v.clone()).unwrap(), &allowed())
+        };
+        let voice = parse(&raw).unwrap().natural_voice.unwrap();
+        assert_eq!(voice.voice_id, "Ab12");
+        assert_eq!(voice.model_id.as_deref(), Some("eleven_flash_v2_5"));
+        for bad in ["", "../voices", "a b", "a?x=1"] {
+            raw["naturalVoice"] = serde_json::json!({ "voiceId": bad });
+            assert_eq!(parse(&raw).err(), Some(Invalid("naturalVoice")), "{bad}");
+        }
+        raw["naturalVoice"] = serde_json::json!({ "voiceId": "a", "apiKey": "x" });
+        assert!(
+            serde_json::from_value::<StartBody>(raw).is_err(),
+            "no key in a request"
+        );
     }
 
     #[test]

@@ -62,10 +62,18 @@ pub struct Progress {
     inner: Mutex<Inner>,
 }
 
+#[derive(Debug)]
+struct Said {
+    text: String,
+    ms: u32,
+    /// While the audio is still arriving: how long the whole should be.
+    estimate: Option<u32>,
+}
+
 #[derive(Debug, Default)]
 struct Inner {
-    /// Each spoken piece with the length of its audio.
-    pieces: Vec<(String, u32)>,
+    /// Each spoken piece with the length of its audio so far.
+    pieces: Vec<Said>,
     /// When the first audio of the reply plays (the pacer's anchor).
     play0: Option<Instant>,
 }
@@ -73,11 +81,35 @@ struct Inner {
 impl Progress {
     /// A piece was synthesized: `ms` of audio for `text`.
     pub fn spoken(&self, text: &str, ms: u32) {
-        self.inner
-            .lock()
-            .expect("progress lock")
-            .pieces
-            .push((text.to_string(), ms));
+        self.add(text, ms, None);
+    }
+
+    /// A piece whose audio arrives in parts begins; `estimate` is a guess of
+    /// its whole length.
+    pub fn begin(&self, text: &str, estimate: u32) {
+        self.add(text, 0, Some(estimate));
+    }
+
+    /// `ms` more of the piece begun last.
+    pub fn grow(&self, ms: u32) {
+        if let Some(said) = self.inner.lock().expect("progress lock").pieces.last_mut() {
+            said.ms += ms;
+        }
+    }
+
+    /// All of the piece begun last has arrived.
+    pub fn complete(&self) {
+        if let Some(said) = self.inner.lock().expect("progress lock").pieces.last_mut() {
+            said.estimate = None;
+        }
+    }
+
+    fn add(&self, text: &str, ms: u32, estimate: Option<u32>) {
+        self.inner.lock().expect("progress lock").pieces.push(Said {
+            text: text.to_string(),
+            ms,
+            estimate,
+        });
     }
 
     /// Where playout of the reply stands: its first frame plays at `play0`.
@@ -106,7 +138,7 @@ impl Progress {
 
 fn played(inner: &Inner, now: Instant) -> u32 {
     let Some(play0) = inner.play0 else { return 0 };
-    let total: u32 = inner.pieces.iter().map(|(_, ms)| ms).sum();
+    let total: u32 = inner.pieces.iter().map(|said| said.ms).sum();
     let elapsed = now.saturating_duration_since(play0);
     u32::try_from(elapsed.as_millis()).map_or(total, |ms| ms.min(total))
 }
@@ -114,13 +146,14 @@ fn played(inner: &Inner, now: Instant) -> u32 {
 fn heard(inner: &Inner, played_ms: u32) -> String {
     let mut out = String::new();
     let mut at = 0u32;
-    for (text, ms) in &inner.pieces {
+    for Said { text, ms, estimate } in &inner.pieces {
         let end = at + ms;
-        if end <= played_ms {
+        if estimate.is_none() && end <= played_ms {
             push(&mut out, text);
         } else if played_ms > at && *ms > 0 {
             let words: Vec<&str> = text.split_whitespace().collect();
-            let share = f64::from(played_ms - at) / f64::from(*ms);
+            let whole = estimate.map_or(*ms, |guess| guess.max(*ms));
+            let share = f64::from((played_ms - at).min(*ms)) / f64::from(whole);
             let keep = (words.len() as f64 * share).floor() as usize;
             if keep > 0 {
                 push(&mut out, &words[..keep].join(" "));

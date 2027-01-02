@@ -7,9 +7,11 @@ use bytes::Bytes;
 use tokio::sync::mpsc;
 use wavix_proto::{AgentState, Event};
 
+use super::natural::{self, Said};
 use super::pacer::Pacer;
 use super::{AudioOut, Piece, Speech};
 use crate::bargein::{Progress, audio_ms};
+use crate::metrics::Metrics;
 use crate::publish::Encoder;
 use crate::tts::TextToSpeech;
 
@@ -26,6 +28,88 @@ impl Drop for CloseGroup {
     }
 }
 
+/// The reply can go no further: the room left or the encoder failed.
+pub(super) struct Over;
+
+/// Where one reply's audio goes: encoded, paced, published.
+pub(super) struct Output {
+    encoder: Encoder,
+    pacer: Pacer,
+    announced: bool,
+    audio: mpsc::Sender<AudioOut>,
+    group: u64,
+    pub(super) events: mpsc::Sender<Event>,
+    pub(super) turn: u32,
+    turn_end: Instant,
+    stt_final: Instant,
+    pub(super) progress: Arc<Progress>,
+    pub(super) metrics: Arc<Metrics>,
+}
+
+impl Output {
+    async fn failed(&self) -> Over {
+        let _ = self
+            .events
+            .send(Event::Error {
+                code: "tts-failed".into(),
+            })
+            .await;
+        Over
+    }
+
+    /// Publishes `samples` of `piece`'s audio, at `rate`.
+    pub(super) async fn play(
+        &mut self,
+        samples: &[f32],
+        rate: u32,
+        piece: &Piece,
+    ) -> Result<(), Over> {
+        let synthesized = Instant::now();
+        let mut objects = Vec::new();
+        self.encoder.set_rate(rate);
+        if self.encoder.push(samples, &mut objects).is_err() {
+            return Err(self.failed().await);
+        }
+        if !objects.is_empty() && !self.announced {
+            self.announced = true;
+            let sent = Instant::now();
+            self.pacer.start();
+            self.pacer.anchor(&self.progress);
+            let stages = stages(self.turn_end, self.stt_final, piece, synthesized, sent);
+            self.metrics.stages(&stages);
+            announce(&self.events, self.turn, &stages)
+                .await
+                .map_err(|_| Over)?;
+        }
+        self.publish(objects).await
+    }
+
+    /// Publishes the objects, paced.
+    async fn publish(&mut self, objects: Vec<Bytes>) -> Result<(), Over> {
+        for object in objects {
+            self.pacer.wait().await;
+            self.pacer.anchor(&self.progress);
+            let group = self.group;
+            self.audio
+                .send(AudioOut::Object { group, object })
+                .await
+                .map_err(|_| Over)?;
+        }
+        Ok(())
+    }
+
+    /// A whole piece in the local voice.
+    async fn local(&mut self, tts: &Arc<dyn TextToSpeech>, piece: &Piece) -> Result<(), Over> {
+        let Some(samples) = synthesize(tts, &piece.text, self.turn, &self.events).await else {
+            return Ok(());
+        };
+        let rate = tts.sample_rate();
+        self.progress
+            .spoken(&piece.text, audio_ms(samples.len(), rate));
+        self.play(&samples, rate, piece).await
+    }
+}
+
 /// Synthesizes the pieces in order and publishes them, paced.
 pub(super) async fn speak(
     mut pieces: mpsc::Receiver<Piece>,
@@ -35,6 +119,7 @@ pub(super) async fn speak(
 ) {
     let Speech {
         tts,
+        natural,
         audio,
         clock,
         group,
@@ -48,8 +133,7 @@ pub(super) async fn speak(
         audio: audio.clone(),
         group,
     };
-    let rate = tts.sample_rate();
-    let Ok(mut encoder) = Encoder::new(rate, clock.begin()) else {
+    let Ok(encoder) = Encoder::new(tts.sample_rate(), clock.begin()) else {
         let _ = events
             .send(Event::Error {
                 code: "tts-failed".into(),
@@ -57,53 +141,39 @@ pub(super) async fn speak(
             .await;
         return;
     };
-    let mut pacer = Pacer::new(lead);
-    let mut announced = false;
+    let mut output = Output {
+        encoder,
+        pacer: Pacer::new(lead),
+        announced: false,
+        audio,
+        group,
+        events,
+        turn,
+        turn_end,
+        stt_final,
+        progress,
+        metrics,
+    };
     while let Some(piece) = pieces.recv().await {
         if !piece.text.chars().any(char::is_alphanumeric) {
             continue;
         }
-        let Some(samples) = synthesize(&tts, &piece.text, turn, &events).await else {
-            continue;
-        };
-        let synthesized = Instant::now();
-        progress.spoken(&piece.text, audio_ms(samples.len(), rate));
-        let mut objects = Vec::new();
-        if encoder.push(&samples, &mut objects).is_err() {
-            let _ = events
-                .send(Event::Error {
-                    code: "tts-failed".into(),
-                })
-                .await;
-            return;
-        }
-        if !objects.is_empty() && !announced {
-            announced = true;
-            let sent = Instant::now();
-            pacer.start();
-            pacer.anchor(&progress);
-            let stages = stages(turn_end, stt_final, &piece, synthesized, sent);
-            metrics.stages(&stages);
-            if announce(&events, turn, &stages).await.is_err() {
-                return;
+        if let Some(natural) = &natural {
+            match natural::say(&mut output, natural, &piece).await {
+                Ok(Said::Done) => continue,
+                Ok(Said::Nothing) => {}
+                Err(Over) => return,
             }
         }
-        if publish(objects, &mut pacer, &progress, &audio, group)
-            .await
-            .is_err()
-        {
+        if output.local(&tts, &piece).await.is_err() {
             return;
         }
     }
     let mut tail = Vec::new();
-    if encoder.finish(&mut tail).is_ok()
-        && publish(tail, &mut pacer, &progress, &audio, group)
-            .await
-            .is_err()
-    {
+    if output.encoder.finish(&mut tail).is_ok() && output.publish(tail).await.is_err() {
         return;
     }
-    clock.end(encoder.next_frame());
+    clock.end(output.encoder.next_frame());
 }
 
 /// The piece's samples off the async threads; none when the voice failed.
@@ -165,20 +235,4 @@ async fn announce(
         })
         .await?;
     events.send(latency).await
-}
-
-/// Publishes the objects, paced. Fails when the room left.
-async fn publish(
-    objects: Vec<Bytes>,
-    pacer: &mut Pacer,
-    progress: &Progress,
-    audio: &mpsc::Sender<AudioOut>,
-    group: u64,
-) -> Result<(), mpsc::error::SendError<AudioOut>> {
-    for object in objects {
-        pacer.wait().await;
-        pacer.anchor(progress);
-        audio.send(AudioOut::Object { group, object }).await?;
-    }
-    Ok(())
 }

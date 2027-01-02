@@ -17,5 +17,7 @@
   { "json": "{\"type\":\"error\",\"code\":\"brain-unavailable\"}" },
   { "json": "{\"type\":\"speech\",\"phase\":\"start\",\"ms\":0,\"turn\":false}" },
   { "json": "{\"type\":\"speech\",\"phase\":\"end\",\"ms\":840,\"turn\":true}" },
-  { "json": "{\"type\":\"speech\",\"phase\":\"end\",\"ms\":128,\"turn\":false}" }
+  { "json": "{\"type\":\"speech\",\"phase\":\"end\",\"ms\":128,\"turn\":false}" },
+  { "json": "{\"type\":\"voice\",\"natural\":true,\"characters\":42}" },
+  { "json": "{\"type\":\"voice\",\"natural\":false,\"characters\":120,\"reason\":\"refused\"}" }
 ]

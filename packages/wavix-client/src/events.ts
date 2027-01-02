@@ -19,7 +19,13 @@ export type WavixEvent =
   | { type: "latency"; turn: number; stages: Record<string, number> }
   | { type: "error"; code: string }
   /** `turn` is true on an `end` long enough to be a turn; `ms` is the speech heard. */
-  | { type: "speech"; phase: "start" | "end"; ms: number; turn: boolean };
+  | { type: "speech"; phase: "start" | "end"; ms: number; turn: boolean }
+  /**
+   * Only in a session started with a natural voice. `natural` says whether the
+   * next sentence is asked of it, `characters` what it was sent so far;
+   * `reason` (`stopped`, `refused` or `unavailable`) says why it is off.
+   */
+  | { type: "voice"; natural: boolean; characters: number; reason?: string };
 
 type Fields = Record<string, unknown>;
 
@@ -83,6 +89,17 @@ export function parseEvent(value: unknown): WavixEvent | undefined {
     case "speech":
       return (v.phase === "start" || v.phase === "end") && int(v.ms) && typeof v.turn === "boolean"
         ? { type: "speech", phase: v.phase, ms: v.ms, turn: v.turn }
+        : undefined;
+    case "voice":
+      return typeof v.natural === "boolean" &&
+        int(v.characters) &&
+        (v.reason === undefined || str(v.reason))
+        ? {
+            type: "voice",
+            natural: v.natural,
+            characters: v.characters,
+            ...(v.reason === undefined ? {} : { reason: v.reason }),
+          }
         : undefined;
     default:
       return undefined;
