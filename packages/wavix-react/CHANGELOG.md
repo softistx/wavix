@@ -1,5 +1,15 @@
 # @softistx/wavix-react
 
+## 0.6.1
+
+### Patch Changes
+
+- 28ab19b: A track that throws on `stop()` no longer leaves the next ones running: the
+  camera and the microphone of a room, and the microphone of a call or a voice
+  session.
+- Updated dependencies [44eba9c]
+  - @softistx/wavix-client@0.7.0
+
 ## 0.6.0
 
 ### Minor Changes
