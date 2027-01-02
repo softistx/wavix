@@ -1,5 +1,13 @@
 # @softistx/wavix-client
 
+## 0.7.0
+
+### Minor Changes
+
+- 44eba9c: A voice session of the agent may ask for a natural voice: `naturalVoice` on
+  `VoiceSessionStart`, and the `voice` event (`natural`, `characters`, `reason`)
+  in `WavixEvent` and `parseEvent`.
+
 ## 0.6.1
 
 ### Patch Changes
